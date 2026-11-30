@@ -428,7 +428,8 @@ def gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
     configuration (gemm_triton, bias before the single rounding), otherwise F.linear"""
     N, K = weight.shape
     i = x.device.index
-    if i not in _ready:
+    use_l2_table = os.environ.get("ATTPATT_V100_GEMM") == "1"
+    if use_l2_table and i not in _ready:
         if torch.cuda.is_current_stream_capturing():
             _log("table not ready under graph capture -> F.linear")
             return F.linear(x, weight, bias)
@@ -440,8 +441,8 @@ def gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
                              or not bias.is_contiguous()):
         return F.linear(x, weight, bias)
     M = x.numel() // K
-    # Layer 2: optional offline table entry (requires 256-byte alignment for cuBLASLt)
-    row = _table.get((i, M, N, K, bias is not None))
+    # Layer 2: optional offline table entry (only when ATTPATT_V100_GEMM=1; requires 256-byte alignment)
+    row = _table.get((i, M, N, K, bias is not None)) if use_l2_table else None
     if row is not None and (x.data_ptr() % ALIGN == 0 and weight.data_ptr() % ALIGN == 0
                             and (bias is None or bias.data_ptr() % ALIGN == 0)):
         y = torch.empty((*x.shape[:-1], N), dtype=x.dtype, device=x.device)

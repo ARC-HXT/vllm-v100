@@ -196,7 +196,7 @@ __global__ void __launch_bounds__(NW * SG_WARP, 4) skinny_gemm_m4_smem_kernel(
 //   - BM=32, BN=64, 8 warps (WM=2, WN=4): 27.6 KiB SMEM -> 3 CTAs/SM
 // ---------------------------------------------------------------------------
 template <int BM, int BN, int WM_WARPS, int WN_WARPS, bool HAS_BIAS, bool SPLIT_K>
-__global__ void __launch_bounds__(WM_WARPS * WN_WARPS * 32, 3) skinny_gemm_wmma_2stage_kernel(
+__global__ void __launch_bounds__(WM_WARPS * WN_WARPS * 32, (WM_WARPS * WN_WARPS >= 8 ? 2 : 3)) skinny_gemm_wmma_2stage_kernel(
     const half* __restrict__ x,
     const half* __restrict__ w,
     const half* __restrict__ bias,
@@ -753,8 +753,13 @@ at::Tensor skinny_gemm_fp16(
     const int32_t sk = choose_split_k_wmma(M, N, K, 16, 64);
     TORCH_CHECK(sk == 1 || ws.numel() >= static_cast<int64_t>(sk) * M * N);
     launch_wmma_2stage<16, 64, 1, 4>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, M, N, K, sk, has_bias, stream);
+  } else if (M <= 32 && N <= 8192) {
+    // Narrow projections at M=17..32: BM=32, BN=64 2-stage avoids 50% M-padding waste and doubles N-blocks
+    const int32_t sk = choose_split_k_wmma(M, N, K, 32, 64);
+    TORCH_CHECK(sk == 1 || ws.numel() >= static_cast<int64_t>(sk) * M * N);
+    launch_wmma_2stage<32, 64, 2, 4>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, M, N, K, sk, has_bias, stream);
   } else {
-    // M = 17..128: wide BM=64, BN=128, BK=64 (2x2 WMMA/warp) beats BM=32,BN=64 even at M=32!
+    // Wide projections (M=17..32, N>8192) and all M=33..128: wide BM=64, BN=128, BK=64 (2x2 WMMA/warp)
     const int32_t sk = choose_split_k_wmma(M, N, K, 64, 128);
     TORCH_CHECK(sk == 1 || ws.numel() >= static_cast<int64_t>(sk) * M * N);
     launch_wmma_64x128(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, M, N, K, sk, has_bias, stream);

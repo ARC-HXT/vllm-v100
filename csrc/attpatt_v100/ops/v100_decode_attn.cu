@@ -586,9 +586,14 @@ at::Tensor decode_attn_fp16(
   const int32_t gq = nq / hkv;
   TORCH_CHECK(gq >= 1 && gq <= 8, "decode_attn_fp16 supports G in 1..8");
 
-  // Adaptive target: 320 CTAs (4/SM) keeps tmp_out L2-resident (<=1 MB); short windows use min_seg=64
-  const int32_t target = (window > 0 && window <= 1024) ? 512 : 320;
-  const int32_t min_seg = (window > 0 && window <= 1024) ? 64 : 128;
+  // Adaptive wave-balanced target:
+  //   - Low batch (B*hkv <= 32): target=320 (1 full wave of 4 CTAs/SM) keeps tmp_out L2-resident (<=1 MB)
+  //     and keeps combine nseg small (~40-80). Short sliding window <=1024 uses 512 / min_seg=64.
+  //   - Medium/high batch (B*hkv > 32): target=1280 (4 full waves = 16*80 CTAs) eliminates the 1.2-1.6x
+  //     wave-quantization tail loss measured by ncu on Qwen3-4B B=16 (dram 52.4% -> ~78%+).
+  const bool short_win = (window > 0 && window <= 1024);
+  const int32_t target = (static_cast<int64_t>(B) * hkv > 32) ? 1280 : (short_win ? 512 : 320);
+  const int32_t min_seg = short_win ? 64 : 128;
   const int32_t max_items = (target + hkv - 1) / hkv + B;
 
   const int64_t tmp_elems = static_cast<int64_t>(max_items) * nq * D;

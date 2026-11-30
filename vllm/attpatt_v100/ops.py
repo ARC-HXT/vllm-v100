@@ -190,8 +190,10 @@ def decode_attn_route(
 
 
 def decode_attn_scratch_floats(max_rows: int, num_q_heads: int, head_dim: int, num_kv_heads: int) -> int:
-    # Worst-case target=512 (short sliding window) so one buffer covers full & windowed layers
-    max_items = (512 + max(1, num_kv_heads) - 1) // max(1, num_kv_heads) + max_rows
+    # Matches v100_decode_attn.cu: target=1280 when B*hkv > 32 (wave-balanced 4 waves), else 512 worst-case
+    hkv = max(1, num_kv_heads)
+    target = 1280 if (max_rows * hkv > 32) else 512
+    max_items = (target + hkv - 1) // hkv + max_rows
     return max_items * num_q_heads * (head_dim + 2) + 2 * max_rows + 16
 
 
