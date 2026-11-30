@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// V100 (sm_70) V3 Zero-Table Skinny-GEMM for decode M = 1..128 (FP16 inputs/output, FP32 accum).
+// V100 (sm_70) V4 Zero-Table Skinny-GEMM for decode M = 1..128 (FP16 inputs/output, FP32 accum).
 //
-// Iteration 3 upgrades driven by V2 GPU 6 measurements:
-//   - M = 1: Zero-SMEM UNROLL_K=2 FMA (already hit 831-865 GB/s = 97-101% V100 HBM PHY!).
-//   - M = 2..4: Restore V1's SMEM-staged x FMA (hit 831 GB/s on gateup M=4 vs V2's 782 GB/s)
-//               while keeping RPT=2 for small N <= 8192 (SK=1).
-//   - M = 5..128: Rewrite Volta WMMA (HMMA.884) with BK=64 (8 contiguous uint4 threads = full
-//               128-byte cache line per row!), 8 warps (256 threads/CTA, ~56-64 regs -> 4x higher
-//               occupancy than V2's 108-reg 4-warp BK=32!), and 1-stage SMEM + register prefetch
-//               (18.4 KiB SMEM -> 4-5 CTAs/SM, 2x fewer __syncthreads(), 4x bytes in flight).
+// Iteration 4 upgrades driven by ncu_v3.csv:
+//   - M = 1: Zero-SMEM UNROLL_K=2 FMA (800-865 GB/s = 94-101% HBM PHY!).
+//   - M = 2..4: SMEM-staged x FMA (776-835 GB/s = 91-98% HBM!).
+//   - M = 5..32: 2-stage SMEM ping-pong Volta WMMA (BK=64, 128 B full cache lines, 1 __syncthreads()
+//                per K=64 tile -> fixes V3's 62% long-scoreboard / 15% barrier stall!).
+//   - M = 33..128: BM=64, BN=128, BK=64 (8 warps, 2x2 WMMA tiles/warp -> 2x arithmetic intensity per
+//                SMEM load, 2x fewer CTAs / half A traffic, 32.8 KiB SMEM <= 48 KiB!).
 #include <torch/all.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
@@ -42,7 +41,7 @@ __device__ __forceinline__ float sg_dot8(const uint4& a, const uint4& b) {
 }
 
 // ---------------------------------------------------------------------------
-// Regime 1a: M = 1 Zero-SMEM, Zero-__syncthreads() FMA (831-865 GB/s measured)
+// Regime 1a: M = 1 Zero-SMEM FMA (800-865 GB/s measured)
 // ---------------------------------------------------------------------------
 template <int NW, int RPT, bool HAS_BIAS, bool SPLIT_K>
 __global__ void __launch_bounds__(NW * SG_WARP, 4) skinny_gemm_m1_kernel(
@@ -85,9 +84,7 @@ __global__ void __launch_bounds__(NW * SG_WARP, 4) skinny_gemm_m1_kernel(
       w1[r] = (nr < N) ? __ldg(w_u4 + row + kv + 32) : make_uint4(0, 0, 0, 0);
     }
 #pragma unroll
-    for (int r = 0; r < RPT; ++r) {
-      acc[r] += sg_dot8(xv0, w0[r]) + sg_dot8(xv1, w1[r]);
-    }
+    for (int r = 0; r < RPT; ++r) acc[r] += sg_dot8(xv0, w0[r]) + sg_dot8(xv1, w1[r]);
   }
   if (kv < kv1) {
     const uint4 xv0 = __ldg(x_u4 + kv);
@@ -105,18 +102,15 @@ __global__ void __launch_bounds__(NW * SG_WARP, 4) skinny_gemm_m1_kernel(
       const float bval = (!SPLIT_K && HAS_BIAS && lane == 0) ? __half2float(__ldg(bias + nr)) : 0.0f;
       const float v = sg_warp_sum(acc[r]);
       if (lane == 0) {
-        if constexpr (!SPLIT_K) {
-          y[nr] = __float2half(v + bval);
-        } else {
-          ws[static_cast<int64_t>(pid_k) * N + nr] = v;
-        }
+        if constexpr (!SPLIT_K) y[nr] = __float2half(v + bval);
+        else ws[static_cast<int64_t>(pid_k) * N + nr] = v;
       }
     }
   }
 }
 
 // ---------------------------------------------------------------------------
-// Regime 1b: M = 2..4 SMEM-staged x FMA (831 GB/s measured on gateup M=4)
+// Regime 1b: M = 2..4 SMEM-staged x FMA (776-835 GB/s measured)
 // ---------------------------------------------------------------------------
 template <int BM, int NW, int RPT, bool HAS_BIAS, bool SPLIT_K>
 __global__ void __launch_bounds__(NW * SG_WARP, 4) skinny_gemm_m4_smem_kernel(
@@ -187,11 +181,8 @@ __global__ void __launch_bounds__(NW * SG_WARP, 4) skinny_gemm_m4_smem_kernel(
         if (m < M) {
           const float v = sg_warp_sum(acc[r][m]);
           if (lane == 0) {
-            if constexpr (!SPLIT_K) {
-              y[static_cast<int64_t>(m) * N + nr] = __float2half(v + bval);
-            } else {
-              ws[(static_cast<int64_t>(pid_k) * M + m) * N + nr] = v;
-            }
+            if constexpr (!SPLIT_K) y[static_cast<int64_t>(m) * N + nr] = __float2half(v + bval);
+            else ws[(static_cast<int64_t>(pid_k) * M + m) * N + nr] = v;
           }
         }
       }
@@ -200,28 +191,25 @@ __global__ void __launch_bounds__(NW * SG_WARP, 4) skinny_gemm_m4_smem_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Regime 2: M = 5..128 High-Occupancy Volta WMMA (HMMA.884) Skinny-GEMM V3
-// BK = 64 -> 8 contiguous uint4 threads = FULL 128-byte cache line per row!
-// 1-stage SMEM + register prefetch -> ~11-18 KiB SMEM, 4-8 CTAs/SM!
-//   - BM=16, BN=64, 4 warps (WM=1, WN=4): 1x1 tile/warp (~56 regs, 11.5 KiB SMEM)
-//   - BM=32, BN=64, 8 warps (WM=2, WN=4): 1x1 tile/warp (~56 regs, 13.8 KiB SMEM)
-//   - BM=64, BN=64, 8 warps (WM=2, WN=4): 2x1 tile/warp (~68 regs, 18.4 KiB SMEM)
+// Regime 2a: M = 5..32 2-Stage SMEM Ping-Pong Volta WMMA (BK=64, 1 sync/tile!)
+//   - BM=16, BN=64, 4 warps (WM=1, WN=4): 23.0 KiB SMEM -> 4 CTAs/SM
+//   - BM=32, BN=64, 8 warps (WM=2, WN=4): 27.6 KiB SMEM -> 3 CTAs/SM
 // ---------------------------------------------------------------------------
 template <int BM, int BN, int WM_WARPS, int WN_WARPS, bool HAS_BIAS, bool SPLIT_K>
-__global__ void __launch_bounds__(WM_WARPS * WN_WARPS * 32, (BM >= 64 ? 2 : 3)) skinny_gemm_wmma_v3_kernel(
-    const half* __restrict__ x,      // [M, K]
-    const half* __restrict__ w,      // [N, K]
-    const half* __restrict__ bias,   // [N] or nullptr
-    half* __restrict__ y,            // [M, N]
-    float* __restrict__ ws,          // [SK, M, N]
+__global__ void __launch_bounds__(WM_WARPS * WN_WARPS * 32, 3) skinny_gemm_wmma_2stage_kernel(
+    const half* __restrict__ x,
+    const half* __restrict__ w,
+    const half* __restrict__ bias,
+    half* __restrict__ y,
+    float* __restrict__ ws,
     int32_t M,
     int32_t N,
     int32_t K,
     int32_t k_per_split) {
   constexpr int NT = WM_WARPS * WN_WARPS * 32;
   constexpr int BK = 64;
-  constexpr int BK_PAD = 72;  // 64 + 8 halves = 144 B (16-byte aligned, bank-conflict free)
-  constexpr int K_VECS_TILE = BK / 8;  // 8 uint4 per row = 128 bytes = 1 full cache line!
+  constexpr int BK_PAD = 72;
+  constexpr int K_VECS_TILE = BK / 8;
   constexpr int WARP_M_TILES = (BM / 16) / WM_WARPS;
   constexpr int WARP_N_TILES = (BN / 16) / WN_WARPS;
 
@@ -239,20 +227,17 @@ __global__ void __launch_bounds__(WM_WARPS * WN_WARPS * 32, (BM >= 64 ? 2 : 3)) 
 
   __shared__ __align__(16) union {
     struct {
-      half A[BM][BK_PAD];
-      half B[BN][BK_PAD];
+      half A[2][BM][BK_PAD];
+      half B[2][BN][BK_PAD];
     } ab;
     float C[BM][BN];
   } smem;
 
   wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[WARP_M_TILES][WARP_N_TILES];
 #pragma unroll
-  for (int i = 0; i < WARP_M_TILES; ++i) {
+  for (int i = 0; i < WARP_M_TILES; ++i)
 #pragma unroll
-    for (int j = 0; j < WARP_N_TILES; ++j) {
-      wmma::fill_fragment(acc[i][j], 0.0f);
-    }
-  }
+    for (int j = 0; j < WARP_N_TILES; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
 
   const int k_vecs = K >> 3;
   const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
@@ -263,21 +248,21 @@ __global__ void __launch_bounds__(WM_WARPS * WN_WARPS * 32, (BM >= 64 ? 2 : 3)) 
   constexpr int A_ITERS = (A_VECS + NT - 1) / NT;
   constexpr int B_ITERS = (B_VECS + NT - 1) / NT;
 
-  // Initial tile load directly into SMEM
+  int stage = 0;
   {
     const int kv_base = k_start >> 3;
 #pragma unroll
     for (int t = 0; t < A_ITERS; ++t) {
       const int idx = tid + t * NT;
       if (idx < A_VECS) {
-        const int r = idx >> 3;  // / 8
-        const int c = idx & 7;   // 0..7 -> 8 contiguous threads = 128 B cache line!
+        const int r = idx >> 3;
+        const int c = idx & 7;
         const int gm = m0 + r;
         const int gkv = kv_base + c;
         const uint4 val = (gm < M && (gkv << 3) < k_end)
                               ? __ldg(x_u4 + static_cast<int64_t>(gm) * k_vecs + gkv)
                               : make_uint4(0, 0, 0, 0);
-        reinterpret_cast<uint4*>(&smem.ab.A[r][c * 8])[0] = val;
+        reinterpret_cast<uint4*>(&smem.ab.A[0][r][c * 8])[0] = val;
       }
     }
 #pragma unroll
@@ -291,7 +276,7 @@ __global__ void __launch_bounds__(WM_WARPS * WN_WARPS * 32, (BM >= 64 ? 2 : 3)) 
         const uint4 val = (gn < N && (gkv << 3) < k_end)
                               ? __ldg(w_u4 + static_cast<int64_t>(gn) * k_vecs + gkv)
                               : make_uint4(0, 0, 0, 0);
-        reinterpret_cast<uint4*>(&smem.ab.B[r][c * 8])[0] = val;
+        reinterpret_cast<uint4*>(&smem.ab.B[0][r][c * 8])[0] = val;
       }
     }
   }
@@ -299,9 +284,9 @@ __global__ void __launch_bounds__(WM_WARPS * WN_WARPS * 32, (BM >= 64 ? 2 : 3)) 
 
   for (int k = k_start; k < k_end; k += BK) {
     const int next_k = k + BK;
+    const int next_stage = stage ^ 1;
     uint4 reg_a[A_ITERS];
     uint4 reg_b[B_ITERS];
-    // Prefetch NEXT tile from HBM into registers BEFORE HMMA -> overlaps HBM latency with 4x HMMA!
     if (next_k < k_end) {
       const int kv_base = next_k >> 3;
 #pragma unroll
@@ -332,40 +317,33 @@ __global__ void __launch_bounds__(WM_WARPS * WN_WARPS * 32, (BM >= 64 ? 2 : 3)) 
       }
     }
 
-    // Compute 4 K-subtiles of 16 on Volta Tensor Cores (HMMA.884)
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
       const int k_sub = ks * 16;
       wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa[WARP_M_TILES];
       wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb[WARP_N_TILES];
 #pragma unroll
-      for (int i = 0; i < WARP_M_TILES; ++i) {
-        const int sm_r = (warp_m * WARP_M_TILES + i) * 16;
-        wmma::load_matrix_sync(fa[i], &smem.ab.A[sm_r][k_sub], BK_PAD);
-      }
+      for (int i = 0; i < WARP_M_TILES; ++i)
+        wmma::load_matrix_sync(fa[i], &smem.ab.A[stage][(warp_m * WARP_M_TILES + i) * 16][k_sub], BK_PAD);
 #pragma unroll
-      for (int j = 0; j < WARP_N_TILES; ++j) {
-        const int sm_n = (warp_n * WARP_N_TILES + j) * 16;
-        wmma::load_matrix_sync(fb[j], &smem.ab.B[sm_n][k_sub], BK_PAD);
-      }
+      for (int j = 0; j < WARP_N_TILES; ++j)
+        wmma::load_matrix_sync(fb[j], &smem.ab.B[stage][(warp_n * WARP_N_TILES + j) * 16][k_sub], BK_PAD);
 #pragma unroll
-      for (int i = 0; i < WARP_M_TILES; ++i) {
+      for (int i = 0; i < WARP_M_TILES; ++i)
 #pragma unroll
-        for (int j = 0; j < WARP_N_TILES; ++j) {
+        for (int j = 0; j < WARP_N_TILES; ++j)
           wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
-        }
-      }
     }
 
+    // 2-stage ping-pong: NO pre-write __syncthreads() needed -> only ONE sync per K=64 tile!
     if (next_k < k_end) {
-      __syncthreads();  // Wait until all warps finish reading current smem.ab
 #pragma unroll
       for (int t = 0; t < A_ITERS; ++t) {
         const int idx = tid + t * NT;
         if (idx < A_VECS) {
           const int r = idx >> 3;
           const int c = idx & 7;
-          reinterpret_cast<uint4*>(&smem.ab.A[r][c * 8])[0] = reg_a[t];
+          reinterpret_cast<uint4*>(&smem.ab.A[next_stage][r][c * 8])[0] = reg_a[t];
         }
       }
 #pragma unroll
@@ -374,29 +352,200 @@ __global__ void __launch_bounds__(WM_WARPS * WN_WARPS * 32, (BM >= 64 ? 2 : 3)) 
         if (idx < B_VECS) {
           const int r = idx >> 3;
           const int c = idx & 7;
-          reinterpret_cast<uint4*>(&smem.ab.B[r][c * 8])[0] = reg_b[t];
+          reinterpret_cast<uint4*>(&smem.ab.B[next_stage][r][c * 8])[0] = reg_b[t];
         }
       }
       __syncthreads();
+      stage = next_stage;
     }
   }
 
   __syncthreads();
 #pragma unroll
-  for (int i = 0; i < WARP_M_TILES; ++i) {
-    const int sm_r = (warp_m * WARP_M_TILES + i) * 16;
+  for (int i = 0; i < WARP_M_TILES; ++i)
 #pragma unroll
-    for (int j = 0; j < WARP_N_TILES; ++j) {
-      const int sm_n = (warp_n * WARP_N_TILES + j) * 16;
-      wmma::store_matrix_sync(&smem.C[sm_r][sm_n], acc[i][j], BN, wmma::mem_row_major);
-    }
-  }
+    for (int j = 0; j < WARP_N_TILES; ++j)
+      wmma::store_matrix_sync(&smem.C[(warp_m * WARP_M_TILES + i) * 16][(warp_n * WARP_N_TILES + j) * 16],
+                              acc[i][j], BN, wmma::mem_row_major);
   __syncthreads();
 
   constexpr int TOTAL_C = BM * BN;
   for (int idx = tid; idx < TOTAL_C; idx += NT) {
     const int r = idx / BN;
     const int c = idx - r * BN;
+    const int gm = m0 + r;
+    const int gn = n0 + c;
+    if (gm < M && gn < N) {
+      float val = smem.C[r][c];
+      if constexpr (!SPLIT_K) {
+        if constexpr (HAS_BIAS) val += __half2float(__ldg(bias + gn));
+        y[static_cast<int64_t>(gm) * N + gn] = __float2half(val);
+      } else {
+        ws[(static_cast<int64_t>(pid_k) * M + gm) * N + gn] = val;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Regime 2b: M = 33..128 Wide-Tile BM=64, BN=128, BK=64 (8 warps, 2x2 WMMA/warp!)
+//   - 2x arithmetic intensity per SMEM load vs BN=64 (cuts LDS/HMMA ratio in half!)
+//   - Half the CTAs -> cuts A[M, K] HBM reads in half!
+//   - 1-stage SMEM + register prefetch: max(27.6 KiB ab, 32.8 KiB C) = 32.8 KiB <= 48 KiB
+// ---------------------------------------------------------------------------
+template <bool HAS_BIAS, bool SPLIT_K>
+__global__ void __launch_bounds__(256, 2) skinny_gemm_wmma_64x128_kernel(
+    const half* __restrict__ x,
+    const half* __restrict__ w,
+    const half* __restrict__ bias,
+    half* __restrict__ y,
+    float* __restrict__ ws,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t k_per_split) {
+  constexpr int BM = 64;
+  constexpr int BN = 128;
+  constexpr int BK = 64;
+  constexpr int BK_PAD = 72;
+  constexpr int NT = 256;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int warp_m = warp >> 2;  // 0..1 (each covers 32 M rows = 2 WMMA tiles)
+  const int warp_n = warp & 3;   // 0..3 (each covers 32 N cols = 2 WMMA tiles)
+
+  const int m0 = blockIdx.z * BM;
+  const int n0 = blockIdx.x * BN;
+  const int pid_k = blockIdx.y;
+  const int k_start = pid_k * k_per_split;
+  const int k_end = min(k_start + k_per_split, K);
+  if (m0 >= M || n0 >= N || k_start >= k_end) return;
+
+  __shared__ __align__(16) union {
+    struct {
+      half A[BM][BK_PAD];
+      half B[BN][BK_PAD];
+    } ab;
+    float C[BM][BN];
+  } smem;
+
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i)
+#pragma unroll
+    for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
+
+  const int k_vecs = K >> 3;
+  const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+  const uint4* w_u4 = reinterpret_cast<const uint4*>(w);
+
+  // Initial tile load: A = 512 uint4 (2/thread), B = 1024 uint4 (4/thread)
+  {
+    const int kv_base = k_start >> 3;
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      const int idx = tid + t * NT;
+      const int r = idx >> 3;
+      const int c = idx & 7;
+      const int gm = m0 + r;
+      const int gkv = kv_base + c;
+      const uint4 val = (gm < M && (gkv << 3) < k_end)
+                            ? __ldg(x_u4 + static_cast<int64_t>(gm) * k_vecs + gkv)
+                            : make_uint4(0, 0, 0, 0);
+      reinterpret_cast<uint4*>(&smem.ab.A[r][c * 8])[0] = val;
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const int idx = tid + t * NT;
+      const int r = idx >> 3;
+      const int c = idx & 7;
+      const int gn = n0 + r;
+      const int gkv = kv_base + c;
+      const uint4 val = (gn < N && (gkv << 3) < k_end)
+                            ? __ldg(w_u4 + static_cast<int64_t>(gn) * k_vecs + gkv)
+                            : make_uint4(0, 0, 0, 0);
+      reinterpret_cast<uint4*>(&smem.ab.B[r][c * 8])[0] = val;
+    }
+  }
+  __syncthreads();
+
+  for (int k = k_start; k < k_end; k += BK) {
+    const int next_k = k + BK;
+    uint4 reg_a[2];
+    uint4 reg_b[4];
+    if (next_k < k_end) {
+      const int kv_base = next_k >> 3;
+#pragma unroll
+      for (int t = 0; t < 2; ++t) {
+        const int idx = tid + t * NT;
+        const int r = idx >> 3;
+        const int c = idx & 7;
+        const int gm = m0 + r;
+        const int gkv = kv_base + c;
+        reg_a[t] = (gm < M && (gkv << 3) < k_end)
+                       ? __ldg(x_u4 + static_cast<int64_t>(gm) * k_vecs + gkv)
+                       : make_uint4(0, 0, 0, 0);
+      }
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const int idx = tid + t * NT;
+        const int r = idx >> 3;
+        const int c = idx & 7;
+        const int gn = n0 + r;
+        const int gkv = kv_base + c;
+        reg_b[t] = (gn < N && (gkv << 3) < k_end)
+                       ? __ldg(w_u4 + static_cast<int64_t>(gn) * k_vecs + gkv)
+                       : make_uint4(0, 0, 0, 0);
+      }
+    }
+
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      const int k_sub = ks * 16;
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa[2];
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb[2];
+      wmma::load_matrix_sync(fa[0], &smem.ab.A[warp_m * 32][k_sub], BK_PAD);
+      wmma::load_matrix_sync(fa[1], &smem.ab.A[warp_m * 32 + 16][k_sub], BK_PAD);
+      wmma::load_matrix_sync(fb[0], &smem.ab.B[warp_n * 32][k_sub], BK_PAD);
+      wmma::load_matrix_sync(fb[1], &smem.ab.B[warp_n * 32 + 16][k_sub], BK_PAD);
+      wmma::mma_sync(acc[0][0], fa[0], fb[0], acc[0][0]);
+      wmma::mma_sync(acc[0][1], fa[0], fb[1], acc[0][1]);
+      wmma::mma_sync(acc[1][0], fa[1], fb[0], acc[1][0]);
+      wmma::mma_sync(acc[1][1], fa[1], fb[1], acc[1][1]);
+    }
+
+    if (next_k < k_end) {
+      __syncthreads();
+#pragma unroll
+      for (int t = 0; t < 2; ++t) {
+        const int idx = tid + t * NT;
+        const int r = idx >> 3;
+        const int c = idx & 7;
+        reinterpret_cast<uint4*>(&smem.ab.A[r][c * 8])[0] = reg_a[t];
+      }
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const int idx = tid + t * NT;
+        const int r = idx >> 3;
+        const int c = idx & 7;
+        reinterpret_cast<uint4*>(&smem.ab.B[r][c * 8])[0] = reg_b[t];
+      }
+      __syncthreads();
+    }
+  }
+
+  __syncthreads();
+  wmma::store_matrix_sync(&smem.C[warp_m * 32][warp_n * 32], acc[0][0], BN, wmma::mem_row_major);
+  wmma::store_matrix_sync(&smem.C[warp_m * 32][warp_n * 32 + 16], acc[0][1], BN, wmma::mem_row_major);
+  wmma::store_matrix_sync(&smem.C[warp_m * 32 + 16][warp_n * 32], acc[1][0], BN, wmma::mem_row_major);
+  wmma::store_matrix_sync(&smem.C[warp_m * 32 + 16][warp_n * 32 + 16], acc[1][1], BN, wmma::mem_row_major);
+  __syncthreads();
+
+  constexpr int TOTAL_C = BM * BN;
+  for (int idx = tid; idx < TOTAL_C; idx += NT) {
+    const int r = idx >> 7;
+    const int c = idx & 127;
     const int gm = m0 + r;
     const int gn = n0 + c;
     if (gm < M && gn < N) {
@@ -466,17 +615,11 @@ static void launch_reduce(
   if ((N & 3) == 0) {
     const int32_t MN4 = MN >> 2;
     const int32_t N4 = N >> 2;
-    if (has_bias) {
-      skinny_gemm_reduce_vec4_kernel<true><<<(MN4 + 255) / 256, 256, 0, stream>>>(ws, bias, y, MN4, N4, SK);
-    } else {
-      skinny_gemm_reduce_vec4_kernel<false><<<(MN4 + 255) / 256, 256, 0, stream>>>(ws, bias, y, MN4, N4, SK);
-    }
+    if (has_bias) skinny_gemm_reduce_vec4_kernel<true><<<(MN4 + 255) / 256, 256, 0, stream>>>(ws, bias, y, MN4, N4, SK);
+    else skinny_gemm_reduce_vec4_kernel<false><<<(MN4 + 255) / 256, 256, 0, stream>>>(ws, bias, y, MN4, N4, SK);
   } else {
-    if (has_bias) {
-      skinny_gemm_reduce_scalar_kernel<true><<<(MN + 255) / 256, 256, 0, stream>>>(ws, bias, y, MN, N, SK);
-    } else {
-      skinny_gemm_reduce_scalar_kernel<false><<<(MN + 255) / 256, 256, 0, stream>>>(ws, bias, y, MN, N, SK);
-    }
+    if (has_bias) skinny_gemm_reduce_scalar_kernel<true><<<(MN + 255) / 256, 256, 0, stream>>>(ws, bias, y, MN, N, SK);
+    else skinny_gemm_reduce_scalar_kernel<false><<<(MN + 255) / 256, 256, 0, stream>>>(ws, bias, y, MN, N, SK);
   }
 }
 
@@ -504,11 +647,8 @@ static void launch_m1(
   const int32_t kvps = (((k_vecs + SK - 1) / SK) + 31) & ~31;
   dim3 grid(n_blocks, SK);
   if (SK == 1) {
-    if (has_bias) {
-      skinny_gemm_m1_kernel<NW, RPT, true, false><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, N, K, kvps);
-    } else {
-      skinny_gemm_m1_kernel<NW, RPT, false, false><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, N, K, kvps);
-    }
+    if (has_bias) skinny_gemm_m1_kernel<NW, RPT, true, false><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, N, K, kvps);
+    else skinny_gemm_m1_kernel<NW, RPT, false, false><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, N, K, kvps);
   } else {
     skinny_gemm_m1_kernel<NW, RPT, false, true><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, N, K, kvps);
     launch_reduce(ws, bias, y, 1, N, SK, has_bias, stream);
@@ -525,41 +665,44 @@ static void launch_m4(
   const int32_t kvps = (((k_vecs + SK - 1) / SK) + 31) & ~31;
   dim3 grid(n_blocks, SK);
   if (SK == 1) {
-    if (has_bias) {
-      skinny_gemm_m4_smem_kernel<4, NW, RPT, true, false><<<grid, NW * SG_WARP, 0, stream>>>(
-          x, w, bias, y, ws, M, N, K, kvps);
-    } else {
-      skinny_gemm_m4_smem_kernel<4, NW, RPT, false, false><<<grid, NW * SG_WARP, 0, stream>>>(
-          x, w, bias, y, ws, M, N, K, kvps);
-    }
+    if (has_bias) skinny_gemm_m4_smem_kernel<4, NW, RPT, true, false><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, M, N, K, kvps);
+    else skinny_gemm_m4_smem_kernel<4, NW, RPT, false, false><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, M, N, K, kvps);
   } else {
-    skinny_gemm_m4_smem_kernel<4, NW, RPT, false, true><<<grid, NW * SG_WARP, 0, stream>>>(
-        x, w, bias, y, ws, M, N, K, kvps);
+    skinny_gemm_m4_smem_kernel<4, NW, RPT, false, true><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, M, N, K, kvps);
     launch_reduce(ws, bias, y, M, N, SK, has_bias, stream);
   }
 }
 
 template <int BM, int BN, int WM_WARPS, int WN_WARPS>
-static void launch_wmma(
+static void launch_wmma_2stage(
     const half* x, const half* w, const half* bias, half* y, float* ws,
     int32_t M, int32_t N, int32_t K, int32_t SK, bool has_bias, cudaStream_t stream) {
   constexpr int NT = WM_WARPS * WN_WARPS * 32;
   const int32_t n_blocks = (N + BN - 1) / BN;
   const int32_t m_blocks = (M + BM - 1) / BM;
-  // Round k_per_split up to multiple of 64 (BK=64)
   const int32_t kps = (((K + SK - 1) / SK) + 63) & ~63;
   dim3 grid(n_blocks, SK, m_blocks);
   if (SK == 1) {
-    if (has_bias) {
-      skinny_gemm_wmma_v3_kernel<BM, BN, WM_WARPS, WN_WARPS, true, false><<<grid, NT, 0, stream>>>(
-          x, w, bias, y, ws, M, N, K, kps);
-    } else {
-      skinny_gemm_wmma_v3_kernel<BM, BN, WM_WARPS, WN_WARPS, false, false><<<grid, NT, 0, stream>>>(
-          x, w, bias, y, ws, M, N, K, kps);
-    }
+    if (has_bias) skinny_gemm_wmma_2stage_kernel<BM, BN, WM_WARPS, WN_WARPS, true, false><<<grid, NT, 0, stream>>>(x, w, bias, y, ws, M, N, K, kps);
+    else skinny_gemm_wmma_2stage_kernel<BM, BN, WM_WARPS, WN_WARPS, false, false><<<grid, NT, 0, stream>>>(x, w, bias, y, ws, M, N, K, kps);
   } else {
-    skinny_gemm_wmma_v3_kernel<BM, BN, WM_WARPS, WN_WARPS, false, true><<<grid, NT, 0, stream>>>(
-        x, w, bias, y, ws, M, N, K, kps);
+    skinny_gemm_wmma_2stage_kernel<BM, BN, WM_WARPS, WN_WARPS, false, true><<<grid, NT, 0, stream>>>(x, w, bias, y, ws, M, N, K, kps);
+    launch_reduce(ws, bias, y, M, N, SK, has_bias, stream);
+  }
+}
+
+static void launch_wmma_64x128(
+    const half* x, const half* w, const half* bias, half* y, float* ws,
+    int32_t M, int32_t N, int32_t K, int32_t SK, bool has_bias, cudaStream_t stream) {
+  const int32_t n_blocks = (N + 127) / 128;
+  const int32_t m_blocks = (M + 63) / 64;
+  const int32_t kps = (((K + SK - 1) / SK) + 63) & ~63;
+  dim3 grid(n_blocks, SK, m_blocks);
+  if (SK == 1) {
+    if (has_bias) skinny_gemm_wmma_64x128_kernel<true, false><<<grid, 256, 0, stream>>>(x, w, bias, y, ws, M, N, K, kps);
+    else skinny_gemm_wmma_64x128_kernel<false, false><<<grid, 256, 0, stream>>>(x, w, bias, y, ws, M, N, K, kps);
+  } else {
+    skinny_gemm_wmma_64x128_kernel<false, true><<<grid, 256, 0, stream>>>(x, w, bias, y, ws, M, N, K, kps);
     launch_reduce(ws, bias, y, M, N, SK, has_bias, stream);
   }
 }
@@ -609,15 +752,15 @@ at::Tensor skinny_gemm_fp16(
   } else if (M <= 16) {
     const int32_t sk = choose_split_k_wmma(M, N, K, 16, 64);
     TORCH_CHECK(sk == 1 || ws.numel() >= static_cast<int64_t>(sk) * M * N);
-    launch_wmma<16, 64, 1, 4>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, M, N, K, sk, has_bias, stream);
+    launch_wmma_2stage<16, 64, 1, 4>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, M, N, K, sk, has_bias, stream);
   } else if (M <= 32) {
     const int32_t sk = choose_split_k_wmma(M, N, K, 32, 64);
     TORCH_CHECK(sk == 1 || ws.numel() >= static_cast<int64_t>(sk) * M * N);
-    launch_wmma<32, 64, 2, 4>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, M, N, K, sk, has_bias, stream);
+    launch_wmma_2stage<32, 64, 2, 4>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, M, N, K, sk, has_bias, stream);
   } else {
-    const int32_t sk = choose_split_k_wmma(M, N, K, 64, 64);
+    const int32_t sk = choose_split_k_wmma(M, N, K, 64, 128);
     TORCH_CHECK(sk == 1 || ws.numel() >= static_cast<int64_t>(sk) * M * N);
-    launch_wmma<64, 64, 2, 4>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, M, N, K, sk, has_bias, stream);
+    launch_wmma_64x128(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, M, N, K, sk, has_bias, stream);
   }
   return y;
 }
