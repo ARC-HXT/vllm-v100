@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-// V100 (sm_70) zero-padding FP16 Fused MoE decode kernels (strict FP32 accumulation, deterministic).
+// V100 (sm_70) V2 Zero-Padding FP16 Fused MoE Decode Kernels (strict FP32 accumulation, deterministic).
 //
-// Targets long-sequence decode where M = 1..128 tokens are routed across E = 64..512 experts (avg 1..8
-// tokens per active expert). Eliminates:
-//   1. Stock Triton's BLOCK_SIZE_M=32/64 row-padding waste (up to 16-32x wasted M rows)
-//   2. Volta register/SMEM bloat from num_stages=3/4 without cp.async
-//   3. Separate intermediate_cache1 HBM round-trip (w1 gate+up and SiLU*mul are fused in one pass)
-//   4. Uncoalesced loads: 100% 128-bit LDG.E.128 (uint4) along K (w1) and N (w2), reusing each
-//      loaded weight vector across all active tokens of that expert chunk.
+// Iteration 2 upgrades driven by V1 GPU 6 A/B measurements:
+//   1. M=1 ultra-fast 2-kernel path: eliminates moe_group_tokens_kernel, eliminates cache3 HBM
+//      round-trip, eliminates moe_sum_vec8_kernel! Only 2 kernels total (w1_silu + fused w2_sum),
+//      zero SMEM, zero __syncthreads(), UNROLL_K=2 LDG.E.128 prefetch, 512 CTAs (6.4/SM).
+//   2. M=2..32 zero-SMEM, zero-__syncthreads() K/N loops reading L1/L2-resident x/inter via __ldg
+//      with UNROLL_K=2 weight prefetching and double-CTA sizing at low M.
+//   3. M=33..128 TM=8 zero-sync path: eliminates weight re-reads for experts with 5..8 tokens
+//      (which caused V1's TM=4 bandwidth drop at M=128).
 #include <torch/all.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
@@ -49,12 +50,123 @@ __device__ __forceinline__ float dot8_fp16_fp32(const uint4& a, const uint4& b) 
 }
 
 // ---------------------------------------------------------------------------
-// 1. Single-CTA grouping kernel (CUDA-graph safe, zero host sync, E <= 512).
-// Produces:
-//   active_experts[0..num_active) : expert IDs with count > 0
-//   active_offsets[0..num_active] : start/end indices into sorted_pairs
-//   num_active_ptr[0]             : number of active experts (<= min(E, M*topk))
-//   sorted_pairs[0..M*topk)       : pair_idx = token_id * topk + slot_id
+// M=1 Fast Path (2 kernels total: w1_silu + fused w2_sum; zero grouping, zero cache3)
+// ---------------------------------------------------------------------------
+// Grid: (ceil(N / 2), topk), Block: 64 threads (2 warps), 1 output row per warp.
+// For N=128, topk=8 -> 64 * 8 = 512 CTAs (6.4 CTAs/SM), 0 SMEM, 0 __syncthreads().
+__global__ void __launch_bounds__(64, 8) moe_m1_w1_silu_kernel(
+    const half* __restrict__ x,          // [1, K]
+    const half* __restrict__ w1,         // [E, 2*N, K]
+    half* __restrict__ inter,            // [topk, N]
+    const int32_t* __restrict__ topk_ids,
+    int32_t N,
+    int32_t K) {
+  const int slot = blockIdx.y;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int nr = blockIdx.x * 2 + warp;
+  if (nr >= N) return;
+
+  const int32_t e = __ldg(topk_ids + slot);
+  const int k_vecs = K >> 3;
+  const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+  const uint4* wg_row = reinterpret_cast<const uint4*>(
+      w1 + (static_cast<int64_t>(e) * (2LL * N) + nr) * K);
+  const uint4* wu_row = wg_row + static_cast<int64_t>(N) * k_vecs;
+
+  float g_acc = 0.0f;
+  float u_acc = 0.0f;
+
+  int kv = lane;
+  // Unroll by 2 (64 uint4 = 512 fp16 per iter) to overlap 4x LDG.E.128 per thread
+  for (; kv + 32 < k_vecs; kv += 64) {
+    const uint4 xv0 = __ldg(x_u4 + kv);
+    const uint4 wg0 = __ldg(wg_row + kv);
+    const uint4 wu0 = __ldg(wu_row + kv);
+    const uint4 xv1 = __ldg(x_u4 + kv + 32);
+    const uint4 wg1 = __ldg(wg_row + kv + 32);
+    const uint4 wu1 = __ldg(wu_row + kv + 32);
+    g_acc += dot8_fp16_fp32(xv0, wg0);
+    u_acc += dot8_fp16_fp32(xv0, wu0);
+    g_acc += dot8_fp16_fp32(xv1, wg1);
+    u_acc += dot8_fp16_fp32(xv1, wu1);
+  }
+  if (kv < k_vecs) {
+    const uint4 xv0 = __ldg(x_u4 + kv);
+    const uint4 wg0 = __ldg(wg_row + kv);
+    const uint4 wu0 = __ldg(wu_row + kv);
+    g_acc += dot8_fp16_fp32(xv0, wg0);
+    u_acc += dot8_fp16_fp32(xv0, wu0);
+  }
+
+  const float g = warp_reduce_sum(g_acc);
+  const float u = warp_reduce_sum(u_acc);
+  if (lane == 0) {
+    const float silu = g / (1.0f + __expf(-g));
+    inter[static_cast<int64_t>(slot) * N + nr] = __float2half(silu * u);
+  }
+}
+
+// Fused w2 + topk_weights + deterministic sum across all topk slots -> out[K]
+// Block: 64 threads = 4 half-warps, Grid: (ceil(K / 4)).
+// For K=2048 -> 512 CTAs (6.4 CTAs/SM), 0 SMEM, 0 __syncthreads(), 0 cache3 traffic!
+__global__ void __launch_bounds__(64, 8) moe_m1_w2_sum_kernel(
+    const half* __restrict__ inter,          // [topk, N]
+    const half* __restrict__ w2,             // [E, K, N]
+    const float* __restrict__ topk_weights,  // [topk]
+    const int32_t* __restrict__ topk_ids,    // [topk]
+    half* __restrict__ out,                  // [K]
+    int32_t N,
+    int32_t K,
+    int32_t topk) {
+  const int hw = threadIdx.x >> 4;     // 0..3
+  const int hlane = threadIdx.x & 15;  // 0..15
+  const int kr = blockIdx.x * 4 + hw;
+  if (kr >= K) return;
+
+  const int n_vecs = N >> 3;
+  const uint4* inter_u4 = reinterpret_cast<const uint4*>(inter);
+  const uint4* w2_u4 = reinterpret_cast<const uint4*>(w2);
+
+  float acc = 0.0f;
+  // Unroll by 2 experts in flight when possible
+  int s = 0;
+  for (; s + 1 < topk; s += 2) {
+    const int32_t e0 = __ldg(topk_ids + s);
+    const int32_t e1 = __ldg(topk_ids + s + 1);
+    const float tw0 = __ldg(topk_weights + s);
+    const float tw1 = __ldg(topk_weights + s + 1);
+    const uint4* i0 = inter_u4 + static_cast<int64_t>(s) * n_vecs;
+    const uint4* i1 = inter_u4 + static_cast<int64_t>(s + 1) * n_vecs;
+    const uint4* w0 = w2_u4 + (static_cast<int64_t>(e0) * K + kr) * n_vecs;
+    const uint4* w1 = w2_u4 + (static_cast<int64_t>(e1) * K + kr) * n_vecs;
+    for (int nv = hlane; nv < n_vecs; nv += 16) {
+      const uint4 iv0 = __ldg(i0 + nv);
+      const uint4 wv0 = __ldg(w0 + nv);
+      const uint4 iv1 = __ldg(i1 + nv);
+      const uint4 wv1 = __ldg(w1 + nv);
+      acc = fmaf(tw0, dot8_fp16_fp32(iv0, wv0), acc);
+      acc = fmaf(tw1, dot8_fp16_fp32(iv1, wv1), acc);
+    }
+  }
+  if (s < topk) {
+    const int32_t e0 = __ldg(topk_ids + s);
+    const float tw0 = __ldg(topk_weights + s);
+    const uint4* i0 = inter_u4 + static_cast<int64_t>(s) * n_vecs;
+    const uint4* w0 = w2_u4 + (static_cast<int64_t>(e0) * K + kr) * n_vecs;
+    for (int nv = hlane; nv < n_vecs; nv += 16) {
+      acc = fmaf(tw0, dot8_fp16_fp32(__ldg(i0 + nv), __ldg(w0 + nv)), acc);
+    }
+  }
+
+  const float total = halfwarp_reduce_sum(acc);
+  if (hlane == 0) {
+    out[kr] = __float2half(total);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Single-CTA grouping kernel (CUDA-graph safe, zero host sync, E <= 512)
 // ---------------------------------------------------------------------------
 template <int MAX_E>
 __global__ void __launch_bounds__(256) moe_group_tokens_kernel(
@@ -66,51 +178,36 @@ __global__ void __launch_bounds__(256) moe_group_tokens_kernel(
     int32_t total_pairs,
     int32_t E) {
   __shared__ int32_t counts[MAX_E];
-  __shared__ int32_t offsets[MAX_E];
   __shared__ int32_t write_pos[MAX_E];
-  __shared__ int32_t active_idx[MAX_E];
-  __shared__ int32_t s_num_active;
 
   const int tid = threadIdx.x;
-  for (int e = tid; e < E; e += blockDim.x) {
-    counts[e] = 0;
-  }
+  for (int e = tid; e < E; e += blockDim.x) counts[e] = 0;
   __syncthreads();
 
-  // Histogram over all M * top_k pairs
   for (int p = tid; p < total_pairs; p += blockDim.x) {
     const int32_t e = topk_ids[p];
-    if (e >= 0 && e < E) {
-      atomicAdd(&counts[e], 1);
-    }
+    if (e >= 0 && e < E) atomicAdd(&counts[e], 1);
   }
   __syncthreads();
 
-  // Prefix sum + active-expert compaction (E <= 512, fast single-thread scan takes < 0.8 us)
   if (tid == 0) {
     int32_t pair_acc = 0;
     int32_t act = 0;
     for (int e = 0; e < E; ++e) {
       const int32_t c = counts[e];
-      offsets[e] = pair_acc;
       write_pos[e] = pair_acc;
       if (c > 0) {
         active_experts[act] = e;
         active_offsets[act] = pair_acc;
-        active_idx[e] = act;
         act++;
-      } else {
-        active_idx[e] = -1;
       }
       pair_acc += c;
     }
     active_offsets[act] = pair_acc;
-    s_num_active = act;
     num_active_ptr[0] = act;
   }
   __syncthreads();
 
-  // Scatter pair indices into contiguous per-expert slices
   for (int p = tid; p < total_pairs; p += blockDim.x) {
     const int32_t e = topk_ids[p];
     if (e >= 0 && e < E) {
@@ -121,15 +218,12 @@ __global__ void __launch_bounds__(256) moe_group_tokens_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Fused Stage 1: w1 (gate + up) + SiLU*mul -> inter[pair_idx, N] (FP16)
-// w1 layout: [E, 2*N, K] contiguous fp16 (rows 0..N-1 = gate, rows N..2N-1 = up)
-// Grid: (ceil(N / (NW * RPT)), max_active_experts)
-// Block: NW * 32 threads (128 threads = 4 warps).
-// Each warp handles RPT output rows (gate+up pair), reading each weight uint4 ONCE
-// and reusing it across up to TM tokens staged in shared memory per K-tile of 256.
+// 2. V2 Zero-SMEM, Zero-__syncthreads() Fused Stage 1: w1 + SiLU*mul -> inter
+// Each warp computes 1 output row (nr), reusing each loaded weight uint4 across
+// up to TM tokens whose x rows are L1/L2-resident. UNROLL_K=2 overlaps weight loads.
 // ---------------------------------------------------------------------------
-template <int TM, int NW, int RPT>
-__global__ void __launch_bounds__(NW * WARP_SIZE, 4) moe_w1_silu_kernel(
+template <int TM, int NW, int UNROLL_K>
+__global__ void __launch_bounds__(NW * WARP_SIZE, 4) moe_w1_silu_nosync_kernel(
     const half* __restrict__ x,          // [M, K]
     const half* __restrict__ w1,         // [E, 2*N, K]
     half* __restrict__ inter,            // [M*topk, N]
@@ -141,119 +235,118 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, 4) moe_w1_silu_kernel(
     int32_t K,
     int32_t topk) {
   const int act_id = blockIdx.y;
-  if (act_id >= num_active_ptr[0]) return;
+  if (act_id >= __ldg(num_active_ptr)) return;
 
-  const int32_t e = active_experts[act_id];
-  const int32_t p_start = active_offsets[act_id];
-  const int32_t p_end = active_offsets[act_id + 1];
+  const int32_t e = __ldg(active_experts + act_id);
+  const int32_t p_start = __ldg(active_offsets + act_id);
+  const int32_t p_end = __ldg(active_offsets + act_id + 1);
   const int32_t cnt = p_end - p_start;
   if (cnt <= 0) return;
 
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int nr = blockIdx.x * NW + warp;
+  if (nr >= N) return;
 
-  const int n_base = (blockIdx.x * NW + warp) * RPT;
-  if (n_base >= N) return;
+  const int k_vecs = K >> 3;
+  const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+  const uint4* wg_row = reinterpret_cast<const uint4*>(
+      w1 + (static_cast<int64_t>(e) * (2LL * N) + nr) * K);
+  const uint4* wu_row = wg_row + static_cast<int64_t>(N) * k_vecs;
 
-  // Shared memory caches TM tokens x 256 fp16 elements (32 uint4 per token) per K-step
-  // Size: TM * 32 * 16 B = TM * 512 B (for TM=8: 4 KiB -> tiny, allows 8+ blocks/SM!)
-  constexpr int K_TILE_VEC = 32;  // 32 * 8 = 256 fp16 per warp step
-  __shared__ uint4 s_x[TM][K_TILE_VEC];
-  __shared__ int32_t s_pair[TM];
-  __shared__ int32_t s_tok[TM];
-
-  const int k_vecs = K >> 3;  // K / 8
-  const uint4* w1_e = reinterpret_cast<const uint4*>(w1 + static_cast<int64_t>(e) * (2LL * N) * K);
-
-  // Process expert's assigned tokens in chunks of TM
   for (int c0 = 0; c0 < cnt; c0 += TM) {
     const int tc = min(TM, cnt - c0);
-    if (tid < tc) {
-      const int32_t p = sorted_pairs[p_start + c0 + tid];
-      s_pair[tid] = p;
-      s_tok[tid] = p / topk;
-    }
-    __syncthreads();
-
-    float g_acc[RPT][TM];
-    float u_acc[RPT][TM];
+    int32_t pairs[TM];
+    int32_t toks[TM];
 #pragma unroll
-    for (int r = 0; r < RPT; ++r) {
-#pragma unroll
-      for (int m = 0; m < TM; ++m) {
-        g_acc[r][m] = 0.0f;
-        u_acc[r][m] = 0.0f;
+    for (int m = 0; m < TM; ++m) {
+      if (m < tc) {
+        const int32_t p = __ldg(sorted_pairs + p_start + c0 + m);
+        pairs[m] = p;
+        toks[m] = p / topk;
+      } else {
+        pairs[m] = 0;
+        toks[m] = 0;
       }
     }
 
-    for (int kv = 0; kv < k_vecs; kv += K_TILE_VEC) {
-      // Cooperative coalesced load of x[tc, kv..kv+31] into s_x
-      // 128 threads = 4 warps; each warp loads 1 token row (32 uint4 = 512 B) per pass
-      for (int m = warp; m < tc; m += NW) {
-        const uint4* xm = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(s_tok[m]) * K);
-        s_x[m][lane] = (kv + lane < k_vecs) ? __ldg(xm + kv + lane) : make_uint4(0, 0, 0, 0);
-      }
-      __syncthreads();
-
-      const int idx_k = kv + lane;
-      if (idx_k < k_vecs) {
+    float g_acc[TM];
+    float u_acc[TM];
 #pragma unroll
-        for (int r = 0; r < RPT; ++r) {
-          const int nr = n_base + r;
-          if (nr < N) {
-            const uint4 wg = __ldg(w1_e + static_cast<int64_t>(nr) * k_vecs + idx_k);
-            const uint4 wu = __ldg(w1_e + static_cast<int64_t>(N + nr) * k_vecs + idx_k);
-#pragma unroll
-            for (int m = 0; m < TM; ++m) {
-              if (m < tc) {
-                const uint4 xv = s_x[m][lane];
-                g_acc[r][m] += dot8_fp16_fp32(xv, wg);
-                u_acc[r][m] += dot8_fp16_fp32(xv, wu);
-              }
-            }
-          }
-        }
-      }
-      __syncthreads();
+    for (int m = 0; m < TM; ++m) {
+      g_acc[m] = 0.0f;
+      u_acc[m] = 0.0f;
     }
 
-    // Reduce along K within warp & fuse SiLU(gate) * up -> FP16 store
-#pragma unroll
-    for (int r = 0; r < RPT; ++r) {
-      const int nr = n_base + r;
-      if (nr < N) {
+    if constexpr (UNROLL_K == 2) {
+      int kv = lane;
+      for (; kv + 32 < k_vecs; kv += 64) {
+        const uint4 wg0 = __ldg(wg_row + kv);
+        const uint4 wu0 = __ldg(wu_row + kv);
+        const uint4 wg1 = __ldg(wg_row + kv + 32);
+        const uint4 wu1 = __ldg(wu_row + kv + 32);
 #pragma unroll
         for (int m = 0; m < TM; ++m) {
           if (m < tc) {
-            const float g = warp_reduce_sum(g_acc[r][m]);
-            const float u = warp_reduce_sum(u_acc[r][m]);
-            if (lane == 0) {
-              const float silu = g / (1.0f + __expf(-g));
-              inter[static_cast<int64_t>(s_pair[m]) * N + nr] = __float2half(silu * u);
-            }
+            const uint4* xm = x_u4 + static_cast<int64_t>(toks[m]) * k_vecs;
+            const uint4 xv0 = __ldg(xm + kv);
+            const uint4 xv1 = __ldg(xm + kv + 32);
+            g_acc[m] += dot8_fp16_fp32(xv0, wg0) + dot8_fp16_fp32(xv1, wg1);
+            u_acc[m] += dot8_fp16_fp32(xv0, wu0) + dot8_fp16_fp32(xv1, wu1);
+          }
+        }
+      }
+      if (kv < k_vecs) {
+        const uint4 wg0 = __ldg(wg_row + kv);
+        const uint4 wu0 = __ldg(wu_row + kv);
+#pragma unroll
+        for (int m = 0; m < TM; ++m) {
+          if (m < tc) {
+            const uint4 xv0 = __ldg(x_u4 + static_cast<int64_t>(toks[m]) * k_vecs + kv);
+            g_acc[m] += dot8_fp16_fp32(xv0, wg0);
+            u_acc[m] += dot8_fp16_fp32(xv0, wu0);
+          }
+        }
+      }
+    } else {
+      for (int kv = lane; kv < k_vecs; kv += 32) {
+        const uint4 wg0 = __ldg(wg_row + kv);
+        const uint4 wu0 = __ldg(wu_row + kv);
+#pragma unroll
+        for (int m = 0; m < TM; ++m) {
+          if (m < tc) {
+            const uint4 xv0 = __ldg(x_u4 + static_cast<int64_t>(toks[m]) * k_vecs + kv);
+            g_acc[m] += dot8_fp16_fp32(xv0, wg0);
+            u_acc[m] += dot8_fp16_fp32(xv0, wu0);
           }
         }
       }
     }
-    __syncthreads();
+
+#pragma unroll
+    for (int m = 0; m < TM; ++m) {
+      if (m < tc) {
+        const float g = warp_reduce_sum(g_acc[m]);
+        const float u = warp_reduce_sum(u_acc[m]);
+        if (lane == 0) {
+          const float silu = g / (1.0f + __expf(-g));
+          inter[static_cast<int64_t>(pairs[m]) * N + nr] = __float2half(silu * u);
+        }
+      }
+    }
   }
 }
 
 // ---------------------------------------------------------------------------
-// 3. Stage 2: w2 + router topk_weights -> cache3[pair_idx, K] (FP16)
-// w2 layout: [E, K, N] contiguous fp16 (N % 128 == 0 or N % 8 == 0; 16 threads = 128 fp16 = 256 B)
-// Uses half-warp (16 threads) per output k-row so even N=128 (Qwen3.6-35B-A3B TP4) gets 100%
-// full 16-lane coalesced 128-bit LDG.E.128 with zero wasted lanes!
-// Block: 128 threads = 8 half-warps, each computing RPT rows of K.
-// Grid: (ceil(K / (8 * RPT)), max_active_experts)
+// 3. V2 Zero-SMEM, Zero-__syncthreads() Stage 2: w2 + topk_weights -> cache3
+// Half-warp (16 threads) per K row -> 100% coalesced LDG.E.128 even for N=128.
 // ---------------------------------------------------------------------------
-template <int TM, int RPT>
-__global__ void __launch_bounds__(128, 4) moe_w2_kernel(
-    const half* __restrict__ inter,       // [M*topk, N]
-    const half* __restrict__ w2,          // [E, K, N]
+template <int TM, int NHW, int RPT>
+__global__ void __launch_bounds__(NHW * 16, 4) moe_w2_nosync_kernel(
+    const half* __restrict__ inter,          // [M*topk, N]
+    const half* __restrict__ w2,             // [E, K, N]
     const float* __restrict__ topk_weights,  // [M*topk]
-    half* __restrict__ cache3,            // [M*topk, K]
+    half* __restrict__ cache3,               // [M*topk, K]
     const int32_t* __restrict__ active_experts,
     const int32_t* __restrict__ active_offsets,
     const int32_t* __restrict__ num_active_ptr,
@@ -261,37 +354,38 @@ __global__ void __launch_bounds__(128, 4) moe_w2_kernel(
     int32_t N,
     int32_t K) {
   const int act_id = blockIdx.y;
-  if (act_id >= num_active_ptr[0]) return;
+  if (act_id >= __ldg(num_active_ptr)) return;
 
-  const int32_t e = active_experts[act_id];
-  const int32_t p_start = active_offsets[act_id];
-  const int32_t p_end = active_offsets[act_id + 1];
+  const int32_t e = __ldg(active_experts + act_id);
+  const int32_t p_start = __ldg(active_offsets + act_id);
+  const int32_t p_end = __ldg(active_offsets + act_id + 1);
   const int32_t cnt = p_end - p_start;
   if (cnt <= 0) return;
 
-  const int tid = threadIdx.x;
-  const int hw = tid >> 4;       // 0..7 half-warps
-  const int hlane = tid & 15;    // 0..15 lane within half-warp
-
-  const int k_base = (blockIdx.x * 8 + hw) * RPT;
+  const int hw = threadIdx.x >> 4;
+  const int hlane = threadIdx.x & 15;
+  const int k_base = (blockIdx.x * NHW + hw) * RPT;
   if (k_base >= K) return;
 
-  constexpr int N_TILE_VEC = 16;  // 16 * 8 = 128 fp16 per half-warp step
-  __shared__ uint4 s_in[TM][N_TILE_VEC];
-  __shared__ int32_t s_pair[TM];
-  __shared__ float s_w[TM];
-
-  const int n_vecs = N >> 3;  // N / 8
+  const int n_vecs = N >> 3;
+  const uint4* inter_u4 = reinterpret_cast<const uint4*>(inter);
   const uint4* w2_e = reinterpret_cast<const uint4*>(w2 + static_cast<int64_t>(e) * K * N);
 
   for (int c0 = 0; c0 < cnt; c0 += TM) {
     const int tc = min(TM, cnt - c0);
-    if (tid < tc) {
-      const int32_t p = sorted_pairs[p_start + c0 + tid];
-      s_pair[tid] = p;
-      s_w[tid] = topk_weights[p];
+    int32_t pairs[TM];
+    float tws[TM];
+#pragma unroll
+    for (int m = 0; m < TM; ++m) {
+      if (m < tc) {
+        const int32_t p = __ldg(sorted_pairs + p_start + c0 + m);
+        pairs[m] = p;
+        tws[m] = __ldg(topk_weights + p);
+      } else {
+        pairs[m] = 0;
+        tws[m] = 0.0f;
+      }
     }
-    __syncthreads();
 
     float acc[RPT][TM];
 #pragma unroll
@@ -300,31 +394,24 @@ __global__ void __launch_bounds__(128, 4) moe_w2_kernel(
       for (int m = 0; m < TM; ++m) acc[r][m] = 0.0f;
     }
 
-    for (int nv = 0; nv < n_vecs; nv += N_TILE_VEC) {
-      // Cooperative load of inter[tc, nv..nv+15]: 8 half-warps load up to 8 tokens simultaneously!
-      for (int m = hw; m < tc; m += 8) {
-        const uint4* im = reinterpret_cast<const uint4*>(inter + static_cast<int64_t>(s_pair[m]) * N);
-        s_in[m][hlane] = (nv + hlane < n_vecs) ? __ldg(im + nv + hlane) : make_uint4(0, 0, 0, 0);
+    for (int nv = hlane; nv < n_vecs; nv += 16) {
+      // Prefetch RPT weight vectors into registers to overlap HBM loads
+      uint4 wv[RPT];
+#pragma unroll
+      for (int r = 0; r < RPT; ++r) {
+        const int kr = k_base + r;
+        wv[r] = (kr < K) ? __ldg(w2_e + static_cast<int64_t>(kr) * n_vecs + nv) : make_uint4(0, 0, 0, 0);
       }
-      __syncthreads();
-
-      const int idx_n = nv + hlane;
-      if (idx_n < n_vecs) {
 #pragma unroll
-        for (int r = 0; r < RPT; ++r) {
-          const int kr = k_base + r;
-          if (kr < K) {
-            const uint4 wv = __ldg(w2_e + static_cast<int64_t>(kr) * n_vecs + idx_n);
+      for (int m = 0; m < TM; ++m) {
+        if (m < tc) {
+          const uint4 iv = __ldg(inter_u4 + static_cast<int64_t>(pairs[m]) * n_vecs + nv);
 #pragma unroll
-            for (int m = 0; m < TM; ++m) {
-              if (m < tc) {
-                acc[r][m] += dot8_fp16_fp32(s_in[m][hlane], wv);
-              }
-            }
+          for (int r = 0; r < RPT; ++r) {
+            acc[r][m] += dot8_fp16_fp32(iv, wv[r]);
           }
         }
       }
-      __syncthreads();
     }
 
 #pragma unroll
@@ -336,18 +423,17 @@ __global__ void __launch_bounds__(128, 4) moe_w2_kernel(
           if (m < tc) {
             const float val = halfwarp_reduce_sum(acc[r][m]);
             if (hlane == 0) {
-              cache3[static_cast<int64_t>(s_pair[m]) * K + kr] = __float2half(val * s_w[m]);
+              cache3[static_cast<int64_t>(pairs[m]) * K + kr] = __float2half(val * tws[m]);
             }
           }
         }
       }
     }
-    __syncthreads();
   }
 }
 
 // ---------------------------------------------------------------------------
-// 4. Vectorized deterministic FP32 reduction across top_k slots -> out[M, K] (FP16)
+// 4. Vectorized deterministic FP32 reduction across top_k slots -> out[M, K]
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) moe_sum_vec8_kernel(
     const half* __restrict__ cache3,  // [M, topk, K]
@@ -408,9 +494,27 @@ at::Tensor moe_decode_fp16(
   TORCH_CHECK(E <= 512, "moe_decode_fp16 supports E <= 512");
   TORCH_CHECK(K % 8 == 0 && N % 8 == 0, "K and N must be multiples of 8");
 
+  const half* x_ptr = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
+  const half* w1_ptr = reinterpret_cast<const half*>(w1.data_ptr<at::Half>());
+  const half* w2_ptr = reinterpret_cast<const half*>(w2.data_ptr<at::Half>());
+  half* inter_ptr = reinterpret_cast<half*>(inter.data_ptr<at::Half>());
+  half* cache3_ptr = reinterpret_cast<half*>(cache3.data_ptr<at::Half>());
+  half* out_ptr = reinterpret_cast<half*>(out.data_ptr<at::Half>());
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
+
+  // Ultra-fast M=1 2-kernel path: zero grouping, zero cache3, zero moe_sum!
+  if (M == 1) {
+    dim3 g1((N + 1) / 2, topk);
+    moe_m1_w1_silu_kernel<<<g1, 64, 0, stream>>>(
+        x_ptr, w1_ptr, inter_ptr, topk_ids.data_ptr<int32_t>(), N, K);
+    dim3 g2((K + 3) / 4);
+    moe_m1_w2_sum_kernel<<<g2, 64, 0, stream>>>(
+        inter_ptr, w2_ptr, topk_weights.data_ptr<float>(), topk_ids.data_ptr<int32_t>(), out_ptr, N, K, topk);
+    return out;
+  }
+
   const int32_t total_pairs = M * topk;
   const int32_t max_active = E < total_pairs ? E : total_pairs;
-  // scratch_i32 layout: active_experts[E] | active_offsets[E+1] | num_active[1] | sorted_pairs[total_pairs]
   const int64_t need_i32 = static_cast<int64_t>(2 * E + 2 + total_pairs);
   TORCH_CHECK(scratch_i32.numel() >= need_i32 && scratch_i32.dtype() == torch::kInt32);
 
@@ -418,8 +522,6 @@ at::Tensor moe_decode_fp16(
   int32_t* active_offsets = active_experts + E;
   int32_t* num_active_ptr = active_offsets + (E + 1);
   int32_t* sorted_pairs = num_active_ptr + 1;
-
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
 
   moe_group_tokens_kernel<512><<<1, 256, 0, stream>>>(
       topk_ids.data_ptr<int32_t>(),
@@ -430,32 +532,31 @@ at::Tensor moe_decode_fp16(
       total_pairs,
       E);
 
-  // Dispatch TM based on expected tokens per expert: small M uses TM=2 or 4 (lower regs, higher occupancy)
-  const half* x_ptr = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
-  const half* w1_ptr = reinterpret_cast<const half*>(w1.data_ptr<at::Half>());
-  const half* w2_ptr = reinterpret_cast<const half*>(w2.data_ptr<at::Half>());
-  half* inter_ptr = reinterpret_cast<half*>(inter.data_ptr<at::Half>());
-  half* cache3_ptr = reinterpret_cast<half*>(cache3.data_ptr<at::Half>());
-  half* out_ptr = reinterpret_cast<half*>(out.data_ptr<at::Half>());
-
-  if (M <= 16) {
-    // Low M: max_active is small (8..128), expose more N-blocks (RPT=1 -> 4 rows/CTA)
-    constexpr int TM = 2, NW = 4, RPT1 = 1, RPT2 = 2;
-    dim3 g1((N + NW * RPT1 - 1) / (NW * RPT1), max_active);
-    moe_w1_silu_kernel<TM, NW, RPT1><<<g1, NW * WARP_SIZE, 0, stream>>>(
+  if (M <= 8) {
+    constexpr int TM = 2, NW = 2, NHW = 4, RPT2 = 2;
+    dim3 g1((N + NW - 1) / NW, max_active);
+    moe_w1_silu_nosync_kernel<TM, NW, 2><<<g1, NW * WARP_SIZE, 0, stream>>>(
         x_ptr, w1_ptr, inter_ptr, active_experts, active_offsets, num_active_ptr, sorted_pairs, N, K, topk);
-    dim3 g2((K + 8 * RPT2 - 1) / (8 * RPT2), max_active);
-    moe_w2_kernel<TM, RPT2><<<g2, 128, 0, stream>>>(
+    dim3 g2((K + NHW * RPT2 - 1) / (NHW * RPT2), max_active);
+    moe_w2_nosync_kernel<TM, NHW, RPT2><<<g2, NHW * 16, 0, stream>>>(
+        inter_ptr, w2_ptr, topk_weights.data_ptr<float>(), cache3_ptr,
+        active_experts, active_offsets, num_active_ptr, sorted_pairs, N, K);
+  } else if (M <= 32) {
+    constexpr int TM = 4, NW = 4, NHW = 8, RPT2 = 2;
+    dim3 g1((N + NW - 1) / NW, max_active);
+    moe_w1_silu_nosync_kernel<TM, NW, 2><<<g1, NW * WARP_SIZE, 0, stream>>>(
+        x_ptr, w1_ptr, inter_ptr, active_experts, active_offsets, num_active_ptr, sorted_pairs, N, K, topk);
+    dim3 g2((K + NHW * RPT2 - 1) / (NHW * RPT2), max_active);
+    moe_w2_nosync_kernel<TM, NHW, RPT2><<<g2, NHW * 16, 0, stream>>>(
         inter_ptr, w2_ptr, topk_weights.data_ptr<float>(), cache3_ptr,
         active_experts, active_offsets, num_active_ptr, sorted_pairs, N, K);
   } else {
-    // Medium/High decode M (17..128): many active experts, TM=4 amortizes weights over up to 4 tokens
-    constexpr int TM = 4, NW = 4, RPT1 = 2, RPT2 = 4;
-    dim3 g1((N + NW * RPT1 - 1) / (NW * RPT1), max_active);
-    moe_w1_silu_kernel<TM, NW, RPT1><<<g1, NW * WARP_SIZE, 0, stream>>>(
+    constexpr int TM = 8, NW = 4, NHW = 8, RPT2 = 2;
+    dim3 g1((N + NW - 1) / NW, max_active);
+    moe_w1_silu_nosync_kernel<TM, NW, 1><<<g1, NW * WARP_SIZE, 0, stream>>>(
         x_ptr, w1_ptr, inter_ptr, active_experts, active_offsets, num_active_ptr, sorted_pairs, N, K, topk);
-    dim3 g2((K + 8 * RPT2 - 1) / (8 * RPT2), max_active);
-    moe_w2_kernel<TM, RPT2><<<g2, 128, 0, stream>>>(
+    dim3 g2((K + NHW * RPT2 - 1) / (NHW * RPT2), max_active);
+    moe_w2_nosync_kernel<TM, NHW, RPT2><<<g2, NHW * 16, 0, stream>>>(
         inter_ptr, w2_ptr, topk_weights.data_ptr<float>(), cache3_ptr,
         active_experts, active_offsets, num_active_ptr, sorted_pairs, N, K);
   }
