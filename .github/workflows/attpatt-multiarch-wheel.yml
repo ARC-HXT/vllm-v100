@@ -13,26 +13,35 @@ on:
         required: false
         default: '0.33.0+v100.13'
         type: string
+      only_shards:
+        description: 'Optional comma-separated subset of shards to compile (e.g. core-0,core-1,core-2)'
+        required: false
+        default: ''
+        type: string
+      reuse_shards_run_id:
+        description: 'Optional previous run ID whose multiarch-shard-* artifacts should be merged into package'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: multiarch-wheel-${{ github.ref }}
+  group: multiarch-wheel-${{ github.ref }}-${{ inputs.only_shards || 'all' }}
   cancel-in-progress: false
 
 # Parallel target-sharded multi-arch source build across Volta (sm_70, including
 # _attpatt_sm70_fa_C and _attpatt_v100_ops_C) plus modern GPUs (Ampere / Ada / Hopper /
 # Blackwell: FA2, FA3, DeepGEMM, FlashKDA, QuTLASS).
 #
-# Why sharded:
-#   Compiling all 6 architectures + FA2 + FA3 serially on a single 4-vCPU / 16 GiB runner
-#   takes 4-6 hours and risks runner OOM/swap starvation (run 46488531995 lost runner
-#   heartbeat at 1h04m with MAX_JOBS=3). Sharding the independent CMake targets across 5
-#   parallel runners at MAX_JOBS=2 + nice/ionice cuts wall-clock time to ~45-75 minutes
-#   while keeping each runner comfortably inside 16 GiB RAM. The final `package` job merges
-#   all 5 ccache tarballs and runs the exact standard `python -m build` pipeline at ~100%
-#   ccache hit rate.
+# Why 7 shards:
+#   _C_stable_libtorch contains heavy CUTLASS 3.x SM90/SM120 kernels (machete, scaled_mm_c3x,
+#   nvfp4) whose single cicc/ptxas jobs can peak at 8-12 GiB RAM; running _C_stable_libtorch at
+#   MAX_JOBS=2 on a 16 GiB runner starved the runner daemon at 1h07m (run 46500810611).
+#   Splitting _C_stable_libtorch into 3 parallel MAX_JOBS=1 object-file shards (core-0/1/2)
+#   keeps every runner comfortably inside 16 GiB physical RAM while giving 3x throughput.
 env:
   VLLM_TARGET_DEVICE: cuda
   TORCH_CUDA_ARCH_LIST: ${{ inputs.cuda_archs || '7.0;8.0;8.6;8.9;9.0;12.0' }}
@@ -48,29 +57,46 @@ env:
   CCACHE_KEY_PREFIX: ccache-v1-multiarch-cu12.8.1-torch2.14.0-py313-
 
 jobs:
+  plan:
+    name: Plan compile shards
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.build-matrix.outputs.matrix }}
+    steps:
+      - id: build-matrix
+        env:
+          ONLY_SHARDS: ${{ inputs.only_shards }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          all_shards = [
+              {"shard": "core-0", "targets": "", "slice_target": "_C_stable_libtorch", "slice_index": 0, "slice_total": 3, "max_jobs": 1},
+              {"shard": "core-1", "targets": "", "slice_target": "_C_stable_libtorch", "slice_index": 1, "slice_total": 3, "max_jobs": 1},
+              {"shard": "core-2", "targets": "", "slice_target": "_C_stable_libtorch", "slice_index": 2, "slice_total": 3, "max_jobs": 1},
+              {"shard": "moe", "targets": "_moe_C_stable_libtorch", "slice_target": "", "slice_index": 0, "slice_total": 0, "max_jobs": 2},
+              {"shard": "fa2", "targets": "_vllm_fa2_C", "slice_target": "", "slice_index": 0, "slice_total": 0, "max_jobs": 2},
+              {"shard": "fa3", "targets": "_vllm_fa3_C", "slice_target": "", "slice_index": 0, "slice_total": 0, "max_jobs": 1},
+              {"shard": "extras", "targets": "_attpatt_sm70_fa_C _attpatt_v100_ops_C _qutlass_C _flashkda_C cumem_allocator spinloop fs_io_C", "slice_target": "", "slice_index": 0, "slice_total": 0, "max_jobs": 2},
+          ]
+
+          only = [s.strip() for s in os.environ.get("ONLY_SHARDS", "").split(",") if s.strip()]
+          selected = [s for s in all_shards if not only or s["shard"] in only]
+          assert selected, f"No shards matched only_shards={only!r}"
+          payload = json.dumps({"include": selected}, separators=(",", ":"))
+          print("Selected shards:", [s["shard"] for s in selected])
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={payload}\n")
+          PY
+
   compile:
     name: Compile (${{ matrix.shard }})
+    needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - shard: core
-            targets: '_C_stable_libtorch'
-            max_jobs: 2
-          - shard: moe
-            targets: '_moe_C_stable_libtorch'
-            max_jobs: 2
-          - shard: fa2
-            targets: '_vllm_fa2_C'
-            max_jobs: 2
-          - shard: fa3
-            targets: '_vllm_fa3_C'
-            max_jobs: 1
-          - shard: extras
-            targets: '_attpatt_sm70_fa_C _attpatt_v100_ops_C _qutlass_C _flashkda_C cumem_allocator spinloop fs_io_C'
-            max_jobs: 2
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -83,8 +109,6 @@ jobs:
           mkdir -p dist
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
 
-          # Put modest 8 GiB safety swap + nvcc TMPDIR on /mnt when available so / stays clear
-          # and low swappiness avoids thrashing the runner daemon.
           mnt_avail_gb=$(df -BG --output=avail /mnt 2>/dev/null | tail -1 | tr -dc '0-9' || echo 0)
           if [ "${mnt_avail_gb:-0}" -ge 20 ]; then
             sudo fallocate -l 8G /mnt/swapfile
@@ -100,7 +124,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ccache libnuma-dev
           {
-            echo "shard=${{ matrix.shard }} targets=${{ matrix.targets }} MAX_JOBS=$MAX_JOBS"
+            echo "shard=${{ matrix.shard }} targets=${{ matrix.targets }} slice=${{ matrix.slice_target }}:${{ matrix.slice_index }}/${{ matrix.slice_total }} MAX_JOBS=$MAX_JOBS"
             echo "TORCH_CUDA_ARCH_LIST=$TORCH_CUDA_ARCH_LIST"
             g++ --version | head -1
             free -h
@@ -190,13 +214,27 @@ jobs:
           start=$(date +%s)
           cmake -S "$GITHUB_WORKSPACE" -B "$build_dir" "${cmake_args[@]}" 2>&1 | tee dist/configure.log
 
-          target_flags=()
-          for t in ${{ matrix.targets }}; do
-            target_flags+=("--target=$t")
-          done
-
-          # Run with lowered CPU/IO priority so the GitHub Actions runner daemon is never starved.
-          nice -n 10 ionice -c 3 cmake --build "$build_dir" "-j=$MAX_JOBS" "${target_flags[@]}" 2>&1 | tee dist/build.log
+          slice_target="${{ matrix.slice_target }}"
+          if [ -n "$slice_target" ]; then
+            mapfile -t all_objs < <(ninja -C "$build_dir" -t inputs "$slice_target" | grep '\.o$' | sort -u)
+            echo "Total objects for $slice_target: ${#all_objs[@]}"
+            test "${#all_objs[@]}" -gt 0
+            slice_objs=()
+            for idx in "${!all_objs[@]}"; do
+              if (( idx % ${{ matrix.slice_total }} == ${{ matrix.slice_index }} )); then
+                slice_objs+=("${all_objs[$idx]}")
+              fi
+            done
+            echo "Compiling slice ${{ matrix.slice_index }}/${{ matrix.slice_total }}: ${#slice_objs[@]} objects (MAX_JOBS=$MAX_JOBS)"
+            printf '%s\n' "${slice_objs[@]}" > dist/slice-objects.txt
+            nice -n 10 ionice -c 3 ninja -C "$build_dir" -j "$MAX_JOBS" "${slice_objs[@]}" 2>&1 | tee dist/build.log
+          else
+            target_flags=()
+            for t in ${{ matrix.targets }}; do
+              target_flags+=("--target=$t")
+            done
+            nice -n 10 ionice -c 3 cmake --build "$build_dir" "-j=$MAX_JOBS" "${target_flags[@]}" 2>&1 | tee dist/build.log
+          fi
           echo "compile_seconds=$(( $(date +%s) - start ))" | tee dist/compile-time.txt
 
       - name: Pack shard ccache and diagnostics
@@ -208,7 +246,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/shard-out"
           cp -r dist "$RUNNER_TEMP/shard-out/"
           if [ -d "$CCACHE_DIR" ]; then
-            # Content-addressed ccache objects are already compressed; exclude mutable stats/tmp.
             tar -cf "$RUNNER_TEMP/shard-out/ccache-${{ matrix.shard }}.tar" \
               -C "$CCACHE_DIR" \
               --exclude='tmp' --exclude='*/stats' --exclude='stats' --exclude='ccache.conf' .
@@ -227,7 +264,7 @@ jobs:
     name: Assemble and verify multi-arch wheel
     needs: compile
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -244,7 +281,31 @@ jobs:
           sudo apt-get install -y --no-install-recommends ccache libnuma-dev
           df -h / /mnt || df -h /
 
-      - name: Download compiled shard ccaches
+      - name: Wait for reused run to finish uploading shard artifacts
+        if: ${{ inputs.reuse_shards_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_RUN_ID: ${{ inputs.reuse_shards_run_id }}
+        run: |
+          while true; do
+            status=$(gh run view "$REUSE_RUN_ID" --repo "$GITHUB_REPOSITORY" --json status -q .status)
+            echo "Reused run $REUSE_RUN_ID status: $status"
+            if [ "$status" = "completed" ]; then
+              break
+            fi
+            sleep 30
+          done
+
+      - name: Download reused shard ccaches from previous run
+        if: ${{ inputs.reuse_shards_run_id != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ inputs.reuse_shards_run_id }}
+          github-token: ${{ github.token }}
+          pattern: multiarch-shard-*-${{ inputs.reuse_shards_run_id }}
+          path: ${{ runner.temp }}/shards-reused
+
+      - name: Download compiled shard ccaches from this run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: multiarch-shard-*-${{ github.run_id }}
@@ -253,9 +314,13 @@ jobs:
       - name: Merge shard ccaches
         run: |
           mkdir -p "$CCACHE_DIR"
-          for tarfile in "$RUNNER_TEMP"/shards/*/ccache-*.tar; do
-            echo "Unpacking $tarfile"
-            tar -xf "$tarfile" -C "$CCACHE_DIR"
+          for root in "$RUNNER_TEMP/shards-reused" "$RUNNER_TEMP/shards"; do
+            if [ -d "$root" ]; then
+              find "$root" -name 'ccache-*.tar' | sort | while read -r tarfile; do
+                echo "Unpacking $tarfile"
+                tar -xf "$tarfile" -C "$CCACHE_DIR"
+              done
+            fi
           done
           du -sh "$CCACHE_DIR"
 
