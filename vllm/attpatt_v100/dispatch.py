@@ -47,11 +47,19 @@ PREFILL_SHORT_WINDOW = 1024  # windows up to this many tokens: Triton for D >= 2
 # on Triton until measured
 PREFILL_CUTLASS_HEAD_DIMS = (64, 80, 96, 128, 256, 512)
 _MIN_CUTLASS_QUERY = {64: 512, 80: 128, 96: 128, 128: 128, 256: 256, 512: 1}
+# Bidirectional encoder attention (e.g. LLaDA / Dream DLM) has zero KV-page gather overhead, so CUTLASS tensor cores
+# beat stock Triton FFMA (~2.5-3 TFLOP/s on sm70) starting at shorter query lengths.
+_MIN_ENCODER_CUTLASS_QUERY = {64: 128, 80: 64, 96: 64, 128: 64, 256: 64, 512: 1}
 
 
 def _min_cutlass_query(head_dim):
     """chunks with fewer query tokens than this run on Triton"""
     return _MIN_CUTLASS_QUERY[head_dim]
+
+
+def _min_encoder_cutlass_query(head_dim):
+    """bidirectional encoder batches with max_query_len below this stay on Triton"""
+    return _MIN_ENCODER_CUTLASS_QUERY[head_dim]
 
 
 def window_tokens(sliding_window):
@@ -103,5 +111,21 @@ def prefill_kernel(*, kind, head_dim, sliding_window, max_query_len, splitd=Fals
     if w and w <= PREFILL_SHORT_WINDOW and (head_dim >= 256 or max_query_len < 2 * w):
         return "triton"
     if max_query_len < _min_cutlass_query(head_dim):
+        return "triton"
+    return "cutlass"
+
+
+def encoder_prefill_ok(*, num_q_heads, num_kv_heads, head_dim, sliding_window, softcap, alibi, sinks,
+                       chunk_lookback=-1):
+    """Whether full bidirectional encoder attention (no KV cache, e.g. LLaDA / Dream DLM) can run on torch's sm70
+    cutlass memory-efficient attention (custom_mask_type=0)."""
+    return (tuple(sliding_window) == (-1, -1) and head_dim in PREFILL_CUTLASS_HEAD_DIMS and not softcap
+            and not alibi and not sinks and chunk_lookback == -1 and num_kv_heads > 0
+            and num_q_heads % num_kv_heads == 0)
+
+
+def encoder_prefill_kernel(*, head_dim, max_query_len):
+    """'cutlass' or 'triton' for bidirectional encoder attention on an eligible layer."""
+    if max_query_len < _min_encoder_cutlass_query(head_dim):
         return "triton"
     return "cutlass"

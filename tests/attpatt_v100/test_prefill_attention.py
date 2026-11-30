@@ -146,3 +146,33 @@ def test_cutlass_prefill_does_not_copy_kv_per_query_head():
     torch.cuda.synchronize()
     extra_mib = (torch.cuda.max_memory_allocated() - base) / 2**20
     assert extra_mib < 256, extra_mib
+
+
+@pytest.mark.parametrize("hq,hkv,d,lens", [
+    (32, 32, 128, [256, 256]),          # LLaDA equal-length MHA fast path
+    (32, 32, 128, [192, 512, 320]),     # LLaDA variable-length MHA
+    (28, 4, 128, [256, 512]),           # Dream G7 GQA
+    (16, 4, 256, [128, 384]),           # D256 G4 GQA
+])
+def test_cutlass_encoder_attention_matches_fp32_reference(hq, hkv, d, lens):
+    dev, f16 = "cuda", torch.float16
+    g = torch.Generator(device="cpu").manual_seed(hq * 100 + d + sum(lens))
+    total = sum(lens)
+    q = torch.randn(total, hq, d, generator=g).to(dev, f16)
+    k = torch.randn(total, hkv, d, generator=g).to(dev, f16)
+    v = torch.randn(total, hkv, d, generator=g).to(dev, f16)
+    qsl_cpu = torch.tensor([0] + torch.tensor(lens).cumsum(0).tolist(), dtype=torch.int32)
+    sc = d ** -0.5
+    out = torch.full_like(q, float("nan"))
+    cutlass_prefill.encoder_attention(q, k, v, out, qsl_cpu, len(lens), sc)
+    torch.cuda.synchronize()
+    assert not out.isnan().any()
+    groups = hq // hkv
+    for r in range(len(lens)):
+        qs, qe = int(qsl_cpu[r]), int(qsl_cpu[r + 1])
+        qr = q[qs:qe].float().transpose(0, 1)  # [hq, m, d]
+        kr = k[qs:qe].float().repeat_interleave(groups, dim=1).transpose(0, 1)
+        vr = v[qs:qe].float().repeat_interleave(groups, dim=1).transpose(0, 1)
+        probs = torch.softmax((qr @ kr.transpose(-1, -2)) * sc, dim=-1)
+        ref = (probs @ vr).transpose(0, 1).to(f16)
+        assert (out[qs:qe] - ref).abs().max().item() < 2e-3

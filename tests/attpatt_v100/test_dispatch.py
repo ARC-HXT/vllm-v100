@@ -190,3 +190,55 @@ def test_small_chunks_run_on_triton(T):
     # a 40-token chunk over a 300-token history: the gather would dominate (D128 crossover M = 128)
     assert names(run(T, 32, 8, 128, nd=2, prefill=[(40, 300)])) == ["decode", "triton"]
     assert names(run(T, 28, 4, 128, nd=2, prefill=[(40, 300)])) == ["triton"]
+
+
+def _run_encoder(T, monkeypatch, hq, hkv, d, seq_lens, *, dtype=torch.float16, window=None,
+                 softcap=None, alibi=False, sinks=False, chunk_lookback=-1, enable_encoder_cutlass=True):
+    from vllm.v1.attention.backend import AttentionType
+    calls = Calls()
+    monkeypatch.setattr(T, "_attpatt_encoder_prefill",
+                        calls.kernel("enc_cutlass") if enable_encoder_cutlass else None, raising=False)
+    monkeypatch.setattr(T, "context_attention_fwd", calls.kernel("enc_triton"))
+    impl = T.TritonAttentionImpl(num_heads=hq, head_size=d, scale=d ** -0.5, num_kv_heads=hkv,
+                                 alibi_slopes=[0.1] * hq if alibi else None, sliding_window=window,
+                                 kv_cache_dtype="auto", logits_soft_cap=softcap,
+                                 attn_type=AttentionType.ENCODER_ONLY,
+                                 sinks=torch.zeros(hq) if sinks else None, chunk_lookback=chunk_lookback)
+    tokens = sum(seq_lens)
+    qsl = torch.tensor([0] + torch.tensor(seq_lens).cumsum(0).tolist(), dtype=torch.int32)
+    md = types.SimpleNamespace(
+        num_actual_tokens=tokens, query_start_loc=qsl, max_query_len=max(seq_lens), max_seq_len=max(seq_lens),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32), causal=False,
+        attpatt_qsl_cpu=qsl if enable_encoder_cutlass else None)
+    layer = types.SimpleNamespace()
+    q = torch.zeros(tokens, hq, d, dtype=dtype)
+    k = torch.zeros(tokens, hkv, d, dtype=dtype)
+    v = torch.zeros(tokens, hkv, d, dtype=dtype)
+    impl.forward(layer, q, k, v, torch.empty(0, dtype=dtype), md, output=torch.zeros_like(q))
+    return calls
+
+
+def test_encoder_prefill_dispatch_rules_and_forward(T, monkeypatch):
+    from vllm.attpatt_v100 import dispatch as D
+    base = dict(softcap=0, alibi=False, sinks=False, sliding_window=(-1, -1))
+    # LLaDA-8B (32/32 D128 MHA) & Dream-7B (28/4 D128 GQA) eligible
+    assert D.encoder_prefill_ok(num_q_heads=32, num_kv_heads=32, head_dim=128, **base)
+    assert D.encoder_prefill_ok(num_q_heads=28, num_kv_heads=4, head_dim=128, **base)
+    assert not D.encoder_prefill_ok(num_q_heads=32, num_kv_heads=32, head_dim=128,
+                                    sliding_window=(511, 511), softcap=0, alibi=False, sinks=False)
+    assert not D.encoder_prefill_ok(num_q_heads=32, num_kv_heads=32, head_dim=112, **base)
+    assert [D.encoder_prefill_kernel(head_dim=128, max_query_len=m) for m in (32, 64, 512)] == [
+        "triton", "cutlass", "cutlass"
+    ]
+    assert [D.encoder_prefill_kernel(head_dim=64, max_query_len=m) for m in (64, 128)] == ["triton", "cutlass"]
+
+    # Forward-level: LLaDA & Dream hit enc_cutlass; short seq, fp32, window/softcap/switch-off stay on enc_triton
+    c_llada = _run_encoder(T, monkeypatch, 32, 32, 128, [512, 512])
+    assert names(c_llada) == ["enc_cutlass"] and c_llada[0][1][5] == 2
+    c_dream = _run_encoder(T, monkeypatch, 28, 4, 128, [300, 600])
+    assert names(c_dream) == ["enc_cutlass"] and c_dream[0][1][5] == 2
+    assert names(_run_encoder(T, monkeypatch, 32, 32, 128, [32])) == ["enc_triton"]
+    assert names(_run_encoder(T, monkeypatch, 32, 32, 128, [256], dtype=torch.float32)) == ["enc_triton"]
+    assert names(_run_encoder(T, monkeypatch, 32, 32, 128, [256], window=128)) == ["enc_triton"]
+    assert names(_run_encoder(T, monkeypatch, 32, 32, 128, [256], softcap=30.0)) == ["enc_triton"]
+    assert names(_run_encoder(T, monkeypatch, 32, 32, 128, [256], enable_encoder_cutlass=False)) == ["enc_triton"]

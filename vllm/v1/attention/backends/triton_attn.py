@@ -78,7 +78,10 @@ if _attpatt_mixed:
 # paged prefill kernel (JIT), 2 = torch cutlass memory-efficient attention on gathered KV; needs the mixed-batch patch
 _attpatt_prefill = None
 _attpatt_prefill_kind = None  # "flash" (1) or "cutlass" (2): which geometries it serves, vllm/attpatt_v100/dispatch.py
+_attpatt_encoder_prefill = None  # bidirectional encoder attention (LLaDA / Dream DLM) on sm70 cutlass tensor cores
 _attpatt_splitd_available = lambda: False  # noqa: E731 - D256 Split-D prefill: only with the cutlass prefill (2)
+if _os.environ.get("ATTPATT_V100_PREFILL") == "2":
+    from vllm.attpatt_v100.prefill_attention import encoder_attention as _attpatt_encoder_prefill
 if _attpatt_mixed and _os.environ.get("ATTPATT_V100_PREFILL") == "1":
     from vllm.attpatt_v100.fa_v100_prefill import _load as _attpatt_prefill_load, prefill_attention as _attpatt_prefill
     _attpatt_prefill_load()  # build / load the extension now, never inside CUDA graph capture
@@ -187,6 +190,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         # attpatt V100 prefill patch: the host lengths (seq_lens_cpu_upper_bound) are exact only without speculative
         # decoding (gpu/model_runner.py: num_computed_tokens_np is an upper bound when drafts can be rejected)
         self._attpatt_prefill_ok = _attpatt_prefill is not None and vllm_config.speculative_config is None
+        self._attpatt_encoder_prefill_ok = _attpatt_encoder_prefill is not None
 
         model_config = vllm_config.model_config
         # Compatible with models with non-uniform per-layer head counts.
@@ -389,7 +393,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
 
         # attpatt V100 mixed-batch patch: number of leading decode requests (query length 1)
         attn_metadata.attpatt_num_decodes = _attpatt_split(common_attn_metadata, 1)[0] if _attpatt_mixed else 0
-        if self._attpatt_prefill_ok:  # attpatt V100 prefill patch: per-request token ranges / lengths on the host
+        if self._attpatt_prefill_ok or self._attpatt_encoder_prefill_ok:  # attpatt V100 prefill / encoder patches
             attn_metadata.attpatt_qsl_cpu = common_attn_metadata.query_start_loc_cpu
             attn_metadata.attpatt_seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
         return attn_metadata
@@ -944,6 +948,44 @@ class TritonAttentionImpl(AttentionImpl):
         query_start_loc = attn_metadata.query_start_loc
         seq_lens = attn_metadata.seq_lens
         max_query_len = attn_metadata.max_query_len
+
+        if (
+            _attpatt_encoder_prefill is not None
+            and query.dtype == torch.float16
+            and key.dtype == torch.float16
+            and value.dtype == torch.float16
+        ):
+            enc_ok = self.__dict__.get("_attpatt_enc_ok")
+            if enc_ok is None:
+                enc_ok = self._attpatt_enc_ok = _attpatt_dispatch.encoder_prefill_ok(
+                    num_q_heads=query.shape[1],
+                    num_kv_heads=key.shape[1],
+                    head_dim=query.shape[2],
+                    sliding_window=tuple(self.sliding_window),
+                    softcap=self.logits_soft_cap,
+                    alibi=self.alibi_slopes is not None,
+                    sinks=self.sinks is not None,
+                    chunk_lookback=self.chunk_lookback,
+                )
+            qsl_cpu = getattr(attn_metadata, "attpatt_qsl_cpu", None)
+            if (
+                enc_ok
+                and qsl_cpu is not None
+                and _attpatt_dispatch.encoder_prefill_kernel(
+                    head_dim=query.shape[2], max_query_len=max_query_len
+                )
+                == "cutlass"
+            ):
+                _attpatt_encoder_prefill(
+                    query,
+                    key,
+                    value,
+                    output,
+                    qsl_cpu,
+                    qsl_cpu.shape[0] - 1,
+                    self.scale,
+                )
+                return output
 
         # Call flash attention directly on Q, K, V tensors
         context_attention_fwd(

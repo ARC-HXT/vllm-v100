@@ -20,6 +20,7 @@ import torch
 
 from vllm.attpatt_v100.dispatch import SPLITD_MIN_QUERY
 
+NO_MASK = 0  # PyTorch CustomMaskType::NoCustomMask (bidirectional / encoder attention)
 CAUSAL_FROM_BOTTOM_RIGHT = 2  # PyTorch CustomMaskType
 _splitd = None  # torch.ops._attpatt_sm70_fa_C once loaded, False when the extension is missing
 
@@ -92,3 +93,48 @@ def prefill_attention(query, key_cache, value_cache, output, block_table, query_
             None, None, None, None, None, 0.0, CAUSAL_FROM_BOTTOM_RIGHT, False, scale=scale,
             window_size=window or None)[0]
         output[qs:qe].view(m, hkv, groups, d).copy_(out.permute(1, 2, 0, 3))
+
+
+def encoder_attention(query, key, value, output, query_start_loc_cpu, num_reqs, scale):
+    """Full bidirectional encoder attention (no KV cache, e.g. LLaDA / Dream DLM) on sm70 tensor cores via torch's
+    cutlass memory-efficient attention (custom_mask_type=NO_MASK=0).
+    query / output: [tokens, Hq, D]; key / value: [tokens, Hkv, D]; query_start_loc_cpu: [num_reqs + 1] int32/int64.
+    Zero KV-page gather and zero per-query-head K/V copies (stride-0 GQA broadcast)."""
+    if num_reqs <= 0:
+        return
+    hq, d = query.shape[1], query.shape[2]
+    hkv = key.shape[1]
+    groups = hq // hkv
+
+    # Fast path: equal-length contiguous MHA batch (e.g. LLaDA-8B with uniform P+G) -> single batched CUTLASS launch.
+    if groups == 1 and num_reqs > 1 and int(query_start_loc_cpu[0]) == 0:
+        qsl = query_start_loc_cpu[:num_reqs + 1]
+        m0 = int(qsl[1])
+        if m0 > 0 and bool((qsl[1:] - qsl[:-1] == m0).all()):
+            total = num_reqs * m0
+            q_b = query[:total].view(num_reqs, m0, hkv, d)
+            k_b = key[:total].view(num_reqs, m0, hkv, d)
+            v_b = value[:total].view(num_reqs, m0, hkv, d)
+            out_b = torch.ops.aten._efficient_attention_forward(
+                q_b, k_b, v_b, None, None, None, None, None, 0.0, NO_MASK, False, scale=scale)[0]
+            output[:total].copy_(out_b.reshape(total, hq, d))
+            return
+
+    for r in range(num_reqs):
+        qs, qe = int(query_start_loc_cpu[r]), int(query_start_loc_cpu[r + 1])
+        if qe == qs:
+            continue
+        m = qe - qs
+        if groups == 1:
+            out = torch.ops.aten._efficient_attention_forward(
+                query[qs:qe].unsqueeze(0), key[qs:qe].unsqueeze(0), value[qs:qe].unsqueeze(0),
+                None, None, None, None, None, 0.0, NO_MASK, False, scale=scale)[0]
+            output[qs:qe].copy_(out[0])
+        else:
+            # GQA stride-0 broadcast: [groups, m, hkv, d]
+            q = query[qs:qe].view(m, hkv, groups, d).permute(2, 0, 1, 3)
+            k = key[qs:qe].unsqueeze(0).expand(groups, m, hkv, d)
+            v = value[qs:qe].unsqueeze(0).expand(groups, m, hkv, d)
+            out = torch.ops.aten._efficient_attention_forward(
+                q, k, v, None, None, None, None, None, 0.0, NO_MASK, False, scale=scale)[0]
+            output[qs:qe].view(m, hkv, groups, d).copy_(out.permute(1, 2, 0, 3))

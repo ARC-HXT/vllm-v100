@@ -155,10 +155,11 @@ class LLaDAPolicy(UnmaskPolicy):
             )
 
         if self.remasking == "low_confidence":
-            # generate.py:180-183
-            probs = F.softmax(logits, dim=-1)
-            confidence = probs.gather(-1, x0.unsqueeze(-1)).squeeze(-1)
-            del probs
+            # generate.py:180-183: softmax(logits)[x0] = exp(logits[x0] - logsumexp(logits))
+            # Avoids materializing a full [N, V] fp32 probs tensor just to gather 1 scalar/row.
+            lse = torch.logsumexp(logits, dim=-1)
+            chosen = logits.gather(-1, x0.unsqueeze(-1)).squeeze(-1)
+            confidence = torch.exp(chosen - lse)
         else:
             # generate.py:184-185: uniform random confidence.
             confidence = hash_uniform(
@@ -274,17 +275,34 @@ class DreamPolicy(UnmaskPolicy):
             logits = _top_p_logits(logits, top_p)
         if any(c.top_k > 0 for c in cfgs):
             vocab = logits.shape[-1]
+            top_k_vals = [min(c.top_k, vocab) if c.top_k > 0 else vocab for c in cfgs]
+            max_k = max(top_k_vals)
             top_k = async_tensor_h2d(
-                _row_flags(
-                    x, [min(c.top_k, vocab) if c.top_k > 0 else vocab for c in cfgs]
-                ).astype(np.int64),
+                _row_flags(x, top_k_vals).astype(np.int64),
                 device=logits.device,
             )
-            logits = _top_k_logits(logits, top_k)
+            logits = _top_k_logits(logits, top_k, max_k=max_k)
+
+        has_temp = any(t > 0 for t in temps)
+        if not has_temp and self.alg in ("maskgit_plus", "origin"):
+            # Greedy fast path without allocating a full [N, V] fp32 softmax tensor.
+            max_logit, x0 = logits.max(dim=-1)
+            confidence = torch.exp(max_logit - torch.logsumexp(logits, dim=-1))
+            return {"x0": x0, "confidence": confidence}
+        if not has_temp and self.alg == "topk_margin":
+            # Greedy topk_margin without full [N, V] softmax: p1 - p2 = exp(l1 - lse) - exp(l2 - lse).
+            top2_vals, top2_idx = torch.topk(logits, 2, dim=-1)
+            lse = torch.logsumexp(logits, dim=-1)
+            x0 = top2_idx[:, 0]
+            confidence = torch.exp(top2_vals[:, 0] - lse) - torch.exp(
+                top2_vals[:, 1] - lse
+            )
+            return {"x0": x0, "confidence": confidence}
+
         probs = torch.softmax(logits, dim=-1)
 
         confidence, x0 = probs.max(dim=-1)
-        if any(t > 0 for t in temps):
+        if has_temp:
             from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 
             # Categorical(probs).sample() == argmax(log probs + Gumbel).
@@ -379,11 +397,20 @@ def _top_p_logits(logits: torch.Tensor, top_p: torch.Tensor) -> torch.Tensor:
     return logits.masked_fill(mask, torch.finfo(logits.dtype).min)
 
 
-def _top_k_logits(logits: torch.Tensor, top_k: torch.Tensor) -> torch.Tensor:
+def _top_k_logits(
+    logits: torch.Tensor, top_k: torch.Tensor, max_k: int | None = None
+) -> torch.Tensor:
     # generation_utils.py:49-54 with a per-row k ([N]; k = V keeps all).
-    kth = torch.sort(logits, dim=-1, descending=True).values.gather(
-        -1, (top_k - 1).unsqueeze(1)
-    )
+    # Use torch.topk(max_k) instead of O(V log V) full-vocab sort when max_k is bounded.
+    vocab = logits.shape[-1]
+    if max_k is not None and 0 < max_k < vocab // 2:
+        kth = torch.topk(logits, max_k, dim=-1, largest=True, sorted=True).values.gather(
+            -1, (top_k - 1).unsqueeze(1)
+        )
+    else:
+        kth = torch.sort(logits, dim=-1, descending=True).values.gather(
+            -1, (top_k - 1).unsqueeze(1)
+        )
     return logits.masked_fill(logits < kth, torch.finfo(logits.dtype).min)
 
 

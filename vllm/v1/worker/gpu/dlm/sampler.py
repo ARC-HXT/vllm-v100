@@ -401,17 +401,37 @@ class FullSeqDiffusionSampler:
         chunk = max(1, _CHUNK_BYTES // (self.vocab_size * bytes_per_logit))
         logits_mode = self.logprobs_mode.endswith("logits")
         for start in range(0, total, chunk):
-            rows = slice(start, start + chunk)
-            hidden = hidden_states[hidden_rows_t[rows]]
+            end = min(start + chunk, total)
+            rows = slice(start, end)
+            hr_np = hidden_rows[rows]
+            # Zero-copy slice when the chunk's hidden rows are contiguous (always true for
+            # single-request steps and contiguous blocks), avoiding a GPU gather copy.
+            if (
+                end > start
+                and int(hr_np[-1] - hr_np[0]) == end - start - 1
+                and np.array_equal(hr_np, np.arange(hr_np[0], hr_np[-1] + 1))
+            ):
+                h_lo = int(hr_np[0])
+                h_hi = h_lo + (end - start)
+                hidden = hidden_states[h_lo:h_hi]
+                policy_hidden = None
+                if policy.needs_hidden_states:
+                    policy_hidden = (
+                        hidden_states[h_lo + self.logits_shift : h_hi + self.logits_shift]
+                        if self.logits_shift
+                        else hidden
+                    )
+            else:
+                hidden = hidden_states[hidden_rows_t[rows]]
+                policy_hidden = None
+                if policy.needs_hidden_states:
+                    # Unshifted final-norm rows (DlmScoreInputs.hidden).
+                    policy_hidden = (
+                        hidden_states[hidden_rows_t[rows] + self.logits_shift]
+                        if self.logits_shift
+                        else hidden
+                    )
             logits = compute_logits(hidden)
-            policy_hidden = None
-            if policy.needs_hidden_states:
-                # Unshifted final-norm rows (DlmScoreInputs.hidden).
-                policy_hidden = (
-                    hidden_states[hidden_rows_t[rows] + self.logits_shift]
-                    if self.logits_shift
-                    else hidden
-                )
             chunk_req = row_req_t[rows]
             flat = chunk_req * width + row_pos_t[rows]
             current = canvas.view(-1)[flat]

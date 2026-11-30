@@ -563,3 +563,75 @@ def test_dream_alg_temp_draws_from_softmax_of_confidence():
     counts = revealed.sum(0).double()
     probs = torch.softmax(conf.double() / alg_temp, 0)
     assert _chi2(counts, probs) < _CHI2_999[width - 1]
+
+
+def test_dlm_logsumexp_and_topk_fast_paths_match_reference():
+    """Verify Round-2 zero-softmax-allocation & bounded-topk paths match full softmax / full sort."""
+    import numpy as np
+    from vllm.v1.worker.gpu.dlm.builtin_policies import (
+        DreamMaskGitPlus,
+        DreamTopKMargin,
+        LLaDALowConfidence,
+        _top_k_logits,
+    )
+    from vllm.v1.worker.gpu.dlm.policy import DlmRequestConfig, DlmScoreInputs
+
+    g = torch.Generator().manual_seed(1234)
+    logits = torch.randn(12, 2048, generator=g, dtype=torch.float32)
+
+    # 1) _top_k_logits bounded topk vs full sort: bit-for-bit identical
+    tk = torch.tensor([1, 5, 20, 50, 10, 3, 50, 7, 15, 2, 32, 4], dtype=torch.int64)
+    ref_tk = _top_k_logits(logits, tk, max_k=None)
+    got_tk = _top_k_logits(logits, tk, max_k=int(tk.max().item()))
+    assert torch.equal(got_tk, ref_tk)
+
+    # 2) LLaDA low_confidence logsumexp vs F.softmax().gather() (including -inf masked chosen token)
+    llada_logits = torch.randn(4, 126464, generator=g, dtype=torch.float32)
+    llada_logits[0, 126081] = 20.0  # force EOS chosen so confidence_eos_eot_inf masks x0 to -inf
+    cfg_ll = DlmRequestConfig(
+        gen_length=4, steps=4, block_length=4, policy="llada_low_confidence",
+        policy_args={"logits_eos_inf": False, "confidence_eos_eot_inf": True}, temperature=0.0,
+    )
+    row_req = torch.zeros(4, dtype=torch.int64)
+    inp_ll = DlmScoreInputs(
+        logits=llada_logits.clone(), hidden=None, row_req=row_req, row_pos=torch.arange(4),
+        row_slot=row_req, row_token=torch.full((4,), LLADA_MASK), row_req_np=np.zeros(4, dtype=np.int64),
+        step=torch.zeros(1, dtype=torch.int64), slots=torch.zeros(1, dtype=torch.int64),
+        seeds=torch.zeros(1, dtype=torch.int64), temperature=torch.zeros(1),
+        configs=[cfg_ll], steps_np=np.zeros(1, dtype=np.int64), state={}, mask_id=LLADA_MASK,
+    )
+    out_ll = LLaDALowConfidence().score(inp_ll)
+    ref_l = llada_logits.clone()
+    ref_x0 = ref_l.argmax(dim=-1)
+    ref_l[:, 126348] = float("-inf")
+    ref_l[:, 126081] = float("-inf")
+    ref_conf = torch.softmax(ref_l, dim=-1).gather(-1, ref_x0.unsqueeze(-1)).squeeze(-1)
+    assert torch.equal(out_ll["x0"], ref_x0)
+    assert out_ll["confidence"][0].item() == 0.0
+    assert (out_ll["confidence"] - ref_conf).abs().max().item() < 1e-6
+
+    # 3) Dream maskgit_plus & topk_margin greedy fast paths (with top_k=20)
+    cfg_dr = DlmRequestConfig(
+        gen_length=12, steps=4, block_length=12, policy="dream_maskgit_plus",
+        policy_args={"eps": 1e-3, "alg_temp": None}, temperature=0.0, top_k=20, top_p=1.0,
+    )
+    row_req12 = torch.zeros(12, dtype=torch.int64)
+    inp_dr = DlmScoreInputs(
+        logits=logits.clone(), hidden=None, row_req=row_req12, row_pos=torch.arange(12),
+        row_slot=row_req12, row_token=torch.full((12,), DREAM_MASK), row_req_np=np.zeros(12, dtype=np.int64),
+        step=torch.zeros(1, dtype=torch.int64), slots=torch.zeros(1, dtype=torch.int64),
+        seeds=torch.zeros(1, dtype=torch.int64), temperature=torch.zeros(1),
+        configs=[cfg_dr], steps_np=np.zeros(1, dtype=np.int64), state={}, mask_id=DREAM_MASK,
+    )
+    masked_ref = _top_k_logits(logits, torch.full((12,), 20, dtype=torch.int64), max_k=None)
+    probs_ref = torch.softmax(masked_ref, dim=-1)
+    ref_c_mg, ref_x0_mg = probs_ref.max(dim=-1)
+    out_mg = DreamMaskGitPlus().score(inp_dr)
+    assert torch.equal(out_mg["x0"], ref_x0_mg)
+    assert (out_mg["confidence"] - ref_c_mg).abs().max().item() < 1e-6
+
+    top2_ref = torch.topk(probs_ref, 2, dim=-1).values
+    ref_c_tm = top2_ref[:, 0] - top2_ref[:, 1]
+    out_tm = DreamTopKMargin().score(inp_dr)
+    assert torch.equal(out_tm["x0"], ref_x0_mg)
+    assert (out_tm["confidence"] - ref_c_tm).abs().max().item() < 1e-6
