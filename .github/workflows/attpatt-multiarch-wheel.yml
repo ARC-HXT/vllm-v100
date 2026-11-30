@@ -19,7 +19,7 @@ on:
         default: ''
         type: string
       reuse_shards_run_id:
-        description: 'Optional previous run ID whose multiarch-shard-* artifacts should be merged into package'
+        description: 'Optional comma-separated previous run IDs whose multiarch-shard-* artifacts should be merged'
         required: false
         default: ''
         type: string
@@ -138,6 +138,29 @@ jobs:
           path: .ccache
           key: ${{ env.CCACHE_KEY_PREFIX }}${{ hashFiles('CMakeLists.txt', 'cmake/**', 'csrc/**', 'setup.py', 'requirements/build/cuda.txt', 'tools/cuda_arch_targets.py') }}
           restore-keys: ${{ env.CCACHE_KEY_PREFIX }}
+
+      - name: Warm-start shard ccache from reused runs
+        if: ${{ inputs.reuse_shards_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_RUN_IDS: ${{ inputs.reuse_shards_run_id }}
+          SHARD_NAME: ${{ matrix.shard }}
+        run: |
+          mkdir -p "$CCACHE_DIR" "$RUNNER_TEMP/warm-shards"
+          IFS=',' read -ra rids <<< "$REUSE_RUN_IDS"
+          for rid in "${rids[@]}"; do
+            rid=$(echo "$rid" | tr -d '[:space:]')
+            [ -n "$rid" ] || continue
+            echo "Checking run $rid for multiarch-shard-${SHARD_NAME}-${rid}..."
+            gh run download "$rid" --repo "$GITHUB_REPOSITORY" \
+              --name "multiarch-shard-${SHARD_NAME}-${rid}" \
+              --dir "$RUNNER_TEMP/warm-shards/$rid" 2>/dev/null || true
+          done
+          find "$RUNNER_TEMP/warm-shards" -name 'ccache-*.tar' | sort | while read -r tarfile; do
+            echo "Warm-starting ccache from $tarfile"
+            tar -xf "$tarfile" -C "$CCACHE_DIR"
+          done
+          du -sh "$CCACHE_DIR"
 
       - name: Restore FetchContent sources
         id: deps-restore
@@ -269,7 +292,7 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/rust/target
-      MAX_JOBS: '4'
+      MAX_JOBS: '2'
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
@@ -281,29 +304,31 @@ jobs:
           sudo apt-get install -y --no-install-recommends ccache libnuma-dev
           df -h / /mnt || df -h /
 
-      - name: Wait for reused run to finish uploading shard artifacts
+      - name: Wait for and download reused shard ccaches from previous runs
         if: ${{ inputs.reuse_shards_run_id != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          REUSE_RUN_ID: ${{ inputs.reuse_shards_run_id }}
+          REUSE_RUN_IDS: ${{ inputs.reuse_shards_run_id }}
         run: |
-          while true; do
-            status=$(gh run view "$REUSE_RUN_ID" --repo "$GITHUB_REPOSITORY" --json status -q .status)
-            echo "Reused run $REUSE_RUN_ID status: $status"
-            if [ "$status" = "completed" ]; then
-              break
-            fi
-            sleep 30
+          mkdir -p "$RUNNER_TEMP/shards-reused"
+          IFS=',' read -ra rids <<< "$REUSE_RUN_IDS"
+          for rid in "${rids[@]}"; do
+            rid=$(echo "$rid" | tr -d '[:space:]')
+            [ -n "$rid" ] || continue
+            while true; do
+              status=$(gh run view "$rid" --repo "$GITHUB_REPOSITORY" --json status -q .status)
+              echo "Reused run $rid status: $status"
+              if [ "$status" = "completed" ]; then
+                break
+              fi
+              sleep 30
+            done
+            echo "Downloading multiarch-shard-*-${rid} from run $rid..."
+            gh run download "$rid" --repo "$GITHUB_REPOSITORY" \
+              --pattern "multiarch-shard-*-${rid}" \
+              --dir "$RUNNER_TEMP/shards-reused/$rid"
           done
-
-      - name: Download reused shard ccaches from previous run
-        if: ${{ inputs.reuse_shards_run_id != '' }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          run-id: ${{ inputs.reuse_shards_run_id }}
-          github-token: ${{ github.token }}
-          pattern: multiarch-shard-*-${{ inputs.reuse_shards_run_id }}
-          path: ${{ runner.temp }}/shards-reused
+          find "$RUNNER_TEMP/shards-reused" -name 'ccache-*.tar' -ls
 
       - name: Download compiled shard ccaches from this run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
