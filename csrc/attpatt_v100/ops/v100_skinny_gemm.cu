@@ -208,7 +208,7 @@ __global__ void __launch_bounds__(NW * SG_WARP, 4) skinny_gemm_m4_smem_kernel(
 //   - BM=64, BN=64, 8 warps (WM=2, WN=4): 2x1 tile/warp (~68 regs, 18.4 KiB SMEM)
 // ---------------------------------------------------------------------------
 template <int BM, int BN, int WM_WARPS, int WN_WARPS, bool HAS_BIAS, bool SPLIT_K>
-__global__ void __launch_bounds__(WM_WARPS * WN_WARPS * 32, 3) skinny_gemm_wmma_v3_kernel(
+__global__ void __launch_bounds__(WM_WARPS * WN_WARPS * 32, (BM >= 64 ? 2 : 3)) skinny_gemm_wmma_v3_kernel(
     const half* __restrict__ x,      // [M, K]
     const half* __restrict__ w,      // [N, K]
     const half* __restrict__ bias,   // [N] or nullptr

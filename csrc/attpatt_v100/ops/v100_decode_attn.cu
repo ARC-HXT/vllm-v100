@@ -139,7 +139,7 @@ __device__ __forceinline__ void attn_load_p(const float* pbuf, int t, float (&p)
 // 2. Page-Aware Split-KV Decode Kernel (D in {128, 256, 512}, G in {1, 2, 4, 8})
 // ---------------------------------------------------------------------------
 template <int D, int G, bool SOFTCAP>
-__global__ void __launch_bounds__(ATTN_NT, 4) attn_split_kernel(
+__global__ void __launch_bounds__(ATTN_NT, (G >= 8 ? 2 : 4)) attn_split_kernel(
     half* __restrict__ out,
     float* __restrict__ tmp_out,
     float* __restrict__ max_logits,
