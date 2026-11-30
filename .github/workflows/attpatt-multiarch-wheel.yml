@@ -21,91 +21,93 @@ concurrency:
   group: multiarch-wheel-${{ github.ref }}
   cancel-in-progress: false
 
-# Full source build across Volta (sm_70, including _attpatt_sm70_fa_C and _attpatt_v100_ops_C)
-# plus modern GPUs (Ampere / Ada / Hopper / Blackwell: FA2, FA3, DeepGEMM, FlashMLA, QuTLASS).
-# Uses ubuntu-24.04 (GCC 13.3, required by DeepGEMM C++20 <format>) with CUDA 12.8.1 (the newest
-# toolkit supporting both sm_70 and sm_120) and torch==2.14.0+cu126 (keeps sm_70 runtime support on
-# V100 while maintaining PyTorch 2.14.0 ABI compatibility on newer GPUs).
+# Parallel target-sharded multi-arch source build across Volta (sm_70, including
+# _attpatt_sm70_fa_C and _attpatt_v100_ops_C) plus modern GPUs (Ampere / Ada / Hopper /
+# Blackwell: FA2, FA3, DeepGEMM, FlashKDA, QuTLASS).
+#
+# Why sharded:
+#   Compiling all 6 architectures + FA2 + FA3 serially on a single 4-vCPU / 16 GiB runner
+#   takes 4-6 hours and risks runner OOM/swap starvation (run 46488531995 lost runner
+#   heartbeat at 1h04m with MAX_JOBS=3). Sharding the independent CMake targets across 5
+#   parallel runners at MAX_JOBS=2 + nice/ionice cuts wall-clock time to ~45-75 minutes
+#   while keeping each runner comfortably inside 16 GiB RAM. The final `package` job merges
+#   all 5 ccache tarballs and runs the exact standard `python -m build` pipeline at ~100%
+#   ccache hit rate.
+env:
+  VLLM_TARGET_DEVICE: cuda
+  TORCH_CUDA_ARCH_LIST: ${{ inputs.cuda_archs || '7.0;8.0;8.6;8.9;9.0;12.0' }}
+  VLLM_VERSION_OVERRIDE: ${{ inputs.version_override || '0.33.0+v100.13' }}
+  VLLM_USE_PRECOMPILED: '0'
+  NVCC_THREADS: '1'
+  CCACHE_NOHASHDIR: 'true'
+  CCACHE_COMPILERCHECK: content
+  CCACHE_COMPRESS: 'true'
+  CCACHE_COMPRESSLEVEL: '6'
+  CCACHE_MAXSIZE: 4G
+  UV_NO_CACHE: '1'
+  CCACHE_KEY_PREFIX: ccache-v1-multiarch-cu12.8.1-torch2.14.0-py313-
+
 jobs:
-  wheel:
+  compile:
+    name: Compile (${{ matrix.shard }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 345
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: core
+            targets: '_C_stable_libtorch'
+            max_jobs: 2
+          - shard: moe
+            targets: '_moe_C_stable_libtorch'
+            max_jobs: 2
+          - shard: fa2
+            targets: '_vllm_fa2_C'
+            max_jobs: 2
+          - shard: fa3
+            targets: '_vllm_fa3_C'
+            max_jobs: 1
+          - shard: extras
+            targets: '_attpatt_sm70_fa_C _attpatt_v100_ops_C _qutlass_C _flashkda_C cumem_allocator spinloop fs_io_C'
+            max_jobs: 2
     env:
-      VLLM_TARGET_DEVICE: cuda
-      TORCH_CUDA_ARCH_LIST: ${{ inputs.cuda_archs || '7.0;8.0;8.6;8.9;9.0;12.0' }}
-      VLLM_VERSION_OVERRIDE: ${{ inputs.version_override || '0.33.0+v100.13' }}
-      VLLM_USE_PRECOMPILED: '0'
-      NVCC_THREADS: '1'
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
-      CCACHE_NOHASHDIR: 'true'
-      CCACHE_COMPILERCHECK: content
-      CCACHE_COMPRESS: 'true'
-      CCACHE_COMPRESSLEVEL: '6'
-      CCACHE_MAXSIZE: 4G
-      CARGO_TARGET_DIR: ${{ github.workspace }}/rust/target
-      UV_NO_CACHE: '1'
-      # Distinct prefix from sm70-only builds so the fast V100 workflow cache stays untouched.
-      CCACHE_KEY_PREFIX: ccache-v1-multiarch-cu12.8.1-torch2.14.0-py313-
+      MAX_JOBS: ${{ matrix.max_jobs }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - name: Free disk space, add swap, and install build tools
+      - name: Free disk space, configure swap/tmp, and install build tools
         run: |
-          echo "=== Disk before cleanup ==="
-          df -h / /mnt || df -h /
-          # Multi-arch builds (FA2 + FA3 + Cutlass + FlashMLA + QuTLASS) need large scratch space.
+          mkdir -p dist
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          echo "=== Disk after cleanup ==="
-          df -h / /mnt || df -h /
 
-          # Add a 16 GiB swapfile to prevent OOM during peak FA3/Cutlass sm_90a/sm_120a compiles.
+          # Put modest 8 GiB safety swap + nvcc TMPDIR on /mnt when available so / stays clear
+          # and low swappiness avoids thrashing the runner daemon.
           mnt_avail_gb=$(df -BG --output=avail /mnt 2>/dev/null | tail -1 | tr -dc '0-9' || echo 0)
-          root_avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
-          if [ "${mnt_avail_gb:-0}" -ge 24 ]; then
-            swap_path=/mnt/swapfile
-          elif [ "${root_avail_gb:-0}" -ge 45 ]; then
-            swap_path=/swapfile
-          else
-            swap_path=""
+          if [ "${mnt_avail_gb:-0}" -ge 20 ]; then
+            sudo fallocate -l 8G /mnt/swapfile
+            sudo chmod 600 /mnt/swapfile
+            sudo mkswap /mnt/swapfile
+            sudo swapon /mnt/swapfile
+            sudo mkdir -p /mnt/tmp
+            sudo chmod 1777 /mnt/tmp
+            echo "TMPDIR=/mnt/tmp" >> "$GITHUB_ENV"
           fi
-          if [ -n "$swap_path" ]; then
-            sudo fallocate -l 16G "$swap_path"
-            sudo chmod 600 "$swap_path"
-            sudo mkswap "$swap_path"
-            sudo swapon "$swap_path"
-          fi
-          free -h
+          sudo sysctl -w vm.swappiness=10 || true
 
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ccache libnuma-dev
-
-      - name: Fit build parallelism to this runner
-        run: |
-          mkdir -p dist
-          cores=$(nproc)
-          mem_gib=$(awk '/MemTotal/ {print int($2 / 1048576)}' /proc/meminfo)
-          if [ "$mem_gib" -ge 24 ]; then
-            jobs=$cores
-          elif [ "$mem_gib" -ge 14 ]; then
-            jobs=3
-            if [ "$jobs" -gt "$cores" ]; then jobs=$cores; fi
-          else
-            jobs=2
-          fi
-          if [ "$jobs" -lt 1 ]; then jobs=1; fi
-          echo "MAX_JOBS=$jobs" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_JOBS=$cores" >> "$GITHUB_ENV"
           {
-            echo "nproc=$cores mem_gib=$mem_gib MAX_JOBS=$jobs CARGO_BUILD_JOBS=$cores"
+            echo "shard=${{ matrix.shard }} targets=${{ matrix.targets }} MAX_JOBS=$MAX_JOBS"
             echo "TORCH_CUDA_ARCH_LIST=$TORCH_CUDA_ARCH_LIST"
-            echo "VLLM_VERSION_OVERRIDE=$VLLM_VERSION_OVERRIDE"
             g++ --version | head -1
-            free -g
+            free -h
             df -h / /mnt || df -h /
           } | tee dist/runner.txt
 
-      - name: Restore the compiler cache
+      - name: Restore existing multi-arch compiler cache
         id: ccache-restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -113,23 +115,7 @@ jobs:
           key: ${{ env.CCACHE_KEY_PREFIX }}${{ hashFiles('CMakeLists.txt', 'cmake/**', 'csrc/**', 'setup.py', 'requirements/build/cuda.txt', 'tools/cuda_arch_targets.py') }}
           restore-keys: ${{ env.CCACHE_KEY_PREFIX }}
 
-      - name: Restore the Rust build cache
-        id: cargo-restore
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            rust/target
-          key: cargo-v2-${{ hashFiles('rust/**') }}
-          restore-keys: cargo-v2-
-
-      - name: Let cargo reuse the cached workspace build
-        if: steps.cargo-restore.outputs.cache-hit == 'true'
-        run: git ls-files -z rust | xargs -0 touch -d @1000000000
-
-      - name: Restore the FetchContent sources
+      - name: Restore FetchContent sources
         id: deps-restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -139,7 +125,7 @@ jobs:
             !.deps/*-subbuild
           key: deps-v1-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
 
-      - name: Use the cached FetchContent sources offline
+      - name: Use cached FetchContent sources offline
         if: steps.deps-restore.outputs.cache-hit == 'true'
         run: echo "CMAKE_ARGS=-DFETCHCONTENT_FULLY_DISCONNECTED=ON" >> "$GITHUB_ENV"
 
@@ -157,7 +143,7 @@ jobs:
           non-cuda-sub-packages: '["libcublas-dev", "libcusparse-dev", "libcusolver-dev", "libcurand-dev", "libcufft-dev"]'
           use-github-cache: 'false'
 
-      - name: Install the pinned compiler dependencies
+      - name: Install pinned compiler dependencies
         run: |
           uv venv
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
@@ -165,35 +151,178 @@ jobs:
           uv pip install 'torch==2.14.0+cu126' --index-url https://download.pytorch.org/whl/cu126
           uv pip install -r requirements/build/cuda.txt --extra-index-url https://download.pytorch.org/whl/cu126 --index-strategy unsafe-best-match
           nvcc --version
-          g++ --version
           ccache --zero-stats
 
-      # Cap compile step at 280m inside a 345m job so a cold first pass that hits the cap
-      # cleanly saves partial ccache and Pass 2 completes immediately from cache.
-      - name: Compile the multi-arch wheel from this checkout
-        timeout-minutes: 280
+      - name: Configure and compile shard targets
+        timeout-minutes: 260
         run: |
           set -o pipefail
-          vmstat -t 5 > dist/vmstat.txt &
+          vmstat -t 10 > dist/vmstat.txt &
           vmstat_pid=$!
           trap 'kill "$vmstat_pid" 2>/dev/null || true' EXIT
+
+          # Match setup.py's exact build_temp directory and cmake flags so ccache keys are
+          # 100% identical to `python -m build` in the package job.
+          build_dir="$GITHUB_WORKSPACE/build/temp.linux-x86_64-cpython-313"
+          mkdir -p "$build_dir"
+          py_exe=$(which python)
+
+          cmake_args=(
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo
+            -DVLLM_TARGET_DEVICE=cuda
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+            -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
+            "-DVLLM_PYTHON_EXECUTABLE=$py_exe"
+            "-DFETCHCONTENT_BASE_DIR=$GITHUB_WORKSPACE/.deps"
+            -DNVCC_THREADS=1
+            -G Ninja
+            -DCMAKE_JOB_POOL_COMPILE:STRING=compile
+            "-DCMAKE_JOB_POOLS:STRING=compile=$MAX_JOBS"
+            "-DCMAKE_CUDA_COMPILER=$CUDA_HOME/bin/nvcc"
+          )
+          if [ -n "${CMAKE_ARGS:-}" ]; then
+            # shellcheck disable=SC2206
+            cmake_args+=(${CMAKE_ARGS})
+          fi
+
           start=$(date +%s)
-          python -m build --wheel --no-isolation --skip-dependency-check . 2>&1 | tee dist/build.log
+          cmake -S "$GITHUB_WORKSPACE" -B "$build_dir" "${cmake_args[@]}" 2>&1 | tee dist/configure.log
+
+          target_flags=()
+          for t in ${{ matrix.targets }}; do
+            target_flags+=("--target=$t")
+          done
+
+          # Run with lowered CPU/IO priority so the GitHub Actions runner daemon is never starved.
+          nice -n 10 ionice -c 3 cmake --build "$build_dir" "-j=$MAX_JOBS" "${target_flags[@]}" 2>&1 | tee dist/build.log
           echo "compile_seconds=$(( $(date +%s) - start ))" | tee dist/compile-time.txt
 
-      - name: Keep build timing and cache statistics
+      - name: Pack shard ccache and diagnostics
         if: always()
         run: |
           ccache --show-stats > dist/ccache-stats.txt 2>&1 || true
           cat dist/ccache-stats.txt
-          log=$(find build -name .ninja_log -print -quit 2>/dev/null || true)
-          if [ -n "$log" ]; then
-            cp "$log" dist/ninja_log.txt
-            python tools/report_build_time_ninja.py --log-file "$log" > dist/ninja-report.txt 2>&1 || true
-            head -60 dist/ninja-report.txt
-          fi
-          awk 'NR > 2 {if ($4 + 0 > 0 && (min == "" || $4 + 0 < min)) min = $4 + 0} END {print "min_free_kib=" min}' dist/vmstat.txt | tee -a dist/compile-time.txt || true
           df -h / /mnt | tee -a dist/runner.txt || df -h / | tee -a dist/runner.txt
+          mkdir -p "$RUNNER_TEMP/shard-out"
+          cp -r dist "$RUNNER_TEMP/shard-out/"
+          if [ -d "$CCACHE_DIR" ]; then
+            # Content-addressed ccache objects are already compressed; exclude mutable stats/tmp.
+            tar -cf "$RUNNER_TEMP/shard-out/ccache-${{ matrix.shard }}.tar" \
+              -C "$CCACHE_DIR" \
+              --exclude='tmp' --exclude='*/stats' --exclude='stats' --exclude='ccache.conf' .
+            ls -lh "$RUNNER_TEMP/shard-out/ccache-${{ matrix.shard }}.tar"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: multiarch-shard-${{ matrix.shard }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/shard-out/
+          if-no-files-found: warn
+          retention-days: 1
+
+  package:
+    name: Assemble and verify multi-arch wheel
+    needs: compile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/rust/target
+      MAX_JOBS: '4'
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Free disk space and install build tools
+        run: |
+          mkdir -p dist
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ccache libnuma-dev
+          df -h / /mnt || df -h /
+
+      - name: Download compiled shard ccaches
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: multiarch-shard-*-${{ github.run_id }}
+          path: ${{ runner.temp }}/shards
+
+      - name: Merge shard ccaches
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          for tarfile in "$RUNNER_TEMP"/shards/*/ccache-*.tar; do
+            echo "Unpacking $tarfile"
+            tar -xf "$tarfile" -C "$CCACHE_DIR"
+          done
+          du -sh "$CCACHE_DIR"
+
+      - name: Restore the Rust build cache
+        id: cargo-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: cargo-v2-${{ hashFiles('rust/**') }}
+          restore-keys: cargo-v2-
+
+      - name: Let cargo reuse the cached workspace build
+        if: steps.cargo-restore.outputs.cache-hit == 'true'
+        run: git ls-files -z rust | xargs -0 touch -d @1000000000
+
+      - name: Restore FetchContent sources
+        id: deps-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .deps
+            !.deps/*-build
+            !.deps/*-subbuild
+          key: deps-v1-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+
+      - name: Use cached FetchContent sources offline
+        if: steps.deps-restore.outputs.cache-hit == 'true'
+        run: echo "CMAKE_ARGS=-DFETCHCONTENT_FULLY_DISCONNECTED=ON" >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: '3.13'
+          enable-cache: false
+
+      - uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        id: cuda
+        with:
+          cuda: '12.8.1'
+          method: network
+          sub-packages: '["nvcc", "cudart-dev", "nvrtc-dev", "nvtx", "cccl", "profiler-api", "driver-dev", "cuobjdump", "cupti-dev"]'
+          non-cuda-sub-packages: '["libcublas-dev", "libcusparse-dev", "libcusolver-dev", "libcurand-dev", "libcufft-dev"]'
+          use-github-cache: 'false'
+
+      - name: Install pinned compiler dependencies
+        run: |
+          uv venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          echo "CUDA_HOME=${{ steps.cuda.outputs.CUDA_PATH }}" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+          uv pip install 'torch==2.14.0+cu126' --index-url https://download.pytorch.org/whl/cu126
+          uv pip install -r requirements/build/cuda.txt --extra-index-url https://download.pytorch.org/whl/cu126 --index-strategy unsafe-best-match
+          nvcc --version
+          g++ --version
+          ccache --zero-stats
+
+      - name: Build final multi-arch wheel from merged ccache
+        timeout-minutes: 90
+        run: |
+          set -o pipefail
+          start=$(date +%s)
+          python -m build --wheel --no-isolation --skip-dependency-check . 2>&1 | tee dist/build.log
+          echo "compile_seconds=$(( $(date +%s) - start ))" | tee dist/compile-time.txt
+          ccache --show-stats | tee dist/ccache-stats.txt
 
       - name: Verify multi-arch native code and record provenance
         run: |
@@ -206,7 +335,6 @@ jobs:
           (cd "$unpack" && find . -name '*.so' -print0 | sort -z | xargs -0 sha256sum) > dist/native-libs.sha256
           cat dist/native-libs.sha256
 
-          # Inspect cubin architectures in core and extension libraries.
           cuobjdump --list-elf "$unpack/vllm/_C_stable_libtorch.abi3.so" > dist/elf-_C_stable_libtorch.abi3.so.txt
           cuobjdump --list-elf "$unpack/vllm/_moe_C_stable_libtorch.abi3.so" > dist/elf-_moe_C_stable_libtorch.abi3.so.txt
 
@@ -218,8 +346,7 @@ jobs:
           def elf_text(relpath):
               full = os.path.join(unpack, relpath)
               assert os.path.isfile(full), f"Missing expected extension: {relpath}"
-              out = subprocess.check_output(["cuobjdump", "--list-elf", full], text=True)
-              return out
+              return subprocess.check_output(["cuobjdump", "--list-elf", full], text=True)
 
           c_elf = elf_text("vllm/_C_stable_libtorch.abi3.so")
           found_c = sorted(set(re.findall(r"sm_\d+[af]?", c_elf)))
@@ -251,7 +378,7 @@ jobs:
               print("DeepGEMM _C_extension present:", dg)
           PY
 
-          python -c 'import json,os,sys,torch; print(json.dumps(dict(commit=os.environ["GITHUB_SHA"], run_id=os.environ["GITHUB_RUN_ID"], version=os.environ["VLLM_VERSION_OVERRIDE"], python=sys.version, torch=torch.__version__, torch_cuda=torch.version.cuda, architecture=os.environ["TORCH_CUDA_ARCH_LIST"], max_jobs=os.environ["MAX_JOBS"], ccache_matched_key="${{ steps.ccache-restore.outputs.cache-matched-key }}", source_build=True, multiarch=True),indent=2))' > dist/build-info.json
+          python -c 'import json,os,sys,torch; print(json.dumps(dict(commit=os.environ["GITHUB_SHA"], run_id=os.environ["GITHUB_RUN_ID"], version=os.environ["VLLM_VERSION_OVERRIDE"], python=sys.version, torch=torch.__version__, torch_cuda=torch.version.cuda, architecture=os.environ["TORCH_CUDA_ARCH_LIST"], source_build=True, multiarch=True, sharded=True),indent=2))' > dist/build-info.json
           nvcc --version > dist/nvcc.txt
           sha256sum dist/*.whl > dist/SHA256SUMS
           cat dist/SHA256SUMS
@@ -281,34 +408,12 @@ jobs:
           PY
           python -m pytest --noconftest -q -rs attpatt_v100/test_switches.py --junitxml="$GITHUB_WORKSPACE/dist/cpu-tests.xml"
 
-      # Save partial ccache even if Pass 1 hits the 280m compile cap so Pass 2 finishes from cache.
-      - name: Save the compiler cache
-        if: always() && steps.ccache-restore.outputs.cache-hit != 'true' && github.ref_name == github.event.repository.default_branch
+      - name: Save the merged multi-arch compiler cache
+        if: success() && github.ref_name == github.event.repository.default_branch
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
-          key: ${{ job.status == 'success' && steps.ccache-restore.outputs.cache-primary-key || format('{0}partial-{1}-{2}', env.CCACHE_KEY_PREFIX, github.run_id, github.run_attempt) }}
-
-      - name: Save the Rust build cache
-        if: always() && steps.cargo-restore.outputs.cache-hit != 'true' && github.ref_name == github.event.repository.default_branch
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            rust/target
-          key: ${{ job.status == 'success' && steps.cargo-restore.outputs.cache-primary-key || format('cargo-v2-partial-{0}-{1}', github.run_id, github.run_attempt) }}
-
-      - name: Save the FetchContent sources
-        if: success() && steps.deps-restore.outputs.cache-hit != 'true' && github.ref_name == github.event.repository.default_branch
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            .deps
-            !.deps/*-build
-            !.deps/*-subbuild
-          key: ${{ steps.deps-restore.outputs.cache-primary-key }}
+          key: ${{ env.CCACHE_KEY_PREFIX }}${{ hashFiles('CMakeLists.txt', 'cmake/**', 'csrc/**', 'setup.py', 'requirements/build/cuda.txt', 'tools/cuda_arch_targets.py') }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
