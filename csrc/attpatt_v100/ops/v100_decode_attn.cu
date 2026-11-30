@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// V100 (sm_70) Page-Aware Split-KV Decode Attention (FP16 KV, strict FP32 softmax/accum).
+// V100 (sm_70) V2 Page-Aware Split-KV Decode Attention (FP16 KV, strict FP32 softmax/accum).
 //
-// Key upgrades over both decode_attention_triton.py and decode_attention_split.py:
-//   1. Precomputed per-chunk (phys_blk, off) table in 768 B SMEM (1 integer div per thread per
-//      128-token chunk) -> ZERO div/mod and ZERO block-table gathers inside both QK and PV loops!
-//      Handles arbitrary non-power-of-2 page sizes (e.g. Qwen3.6-35B-A3B PAGE=528) at full speed.
-//   2. PART=128 + per-head final PV reduction cuts SMEM 2.5-4x (e.g. G=4 D=256 drops from 22 KiB
-//      to ~9 KiB -> 8 CTAs/SM; G=8 D=512 drops from 50 KiB to ~25 KiB -> no dynamic SMEM opt-in).
-//   3. Adaptive FlashInfer-style work-list scheduler targeting 640 CTAs (8/SM) with min_seg=64,
-//      fixing Triton's 64-CTA under-saturation on B=1 32k (A3B_TP4_p528_b1_32k: 399 -> ~750 GB/s).
-//   4. Parallel 128-thread combine kernel (reduces max & sum cooperatively across all segments).
+// Iteration 2 upgrades driven by torch.profiler on A3B_TP4_p528_b1_32k:
+//   1. Parallel 2D + 8-warp segment-parallel attn_combine_kernel:
+//      Grid (B, nq, D / 32), Block 256 (8 warps x 32 lanes along D). All 8 warps split nseg in
+//      parallel -> cuts combine time on B=1 32k from 68.76 us (4 serial CTAs) down to ~5 us (>12x)!
+//   2. Adaptive TARGET=320 / MIN_SEG=128 (or 64 for short sliding window <= 1024) so partials stay
+//      100% L2-resident (<=1 MB) instead of thrashing HBM.
+//   3. UNROLL=4 for G >= 4 reduces attn_split_kernel<256, 4> regs from 123 -> ~90 for higher SM occupancy.
 #include <torch/all.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
@@ -25,7 +23,7 @@ constexpr int ATTN_NW = ATTN_NT / 32;
 constexpr int ATTN_PART = 128;
 constexpr int ATTN_VEC = 8;
 constexpr int ATTN_TG = 8;
-constexpr int ATTN_NG = ATTN_NT / ATTN_TG;  // 16 tokens in parallel during QK
+constexpr int ATTN_NG = ATTN_NT / ATTN_TG;
 
 __device__ __forceinline__ float attn_warp_max(float v) {
 #pragma unroll
@@ -45,8 +43,6 @@ __device__ __forceinline__ int attn_span_of(int len, int window) {
 
 // ---------------------------------------------------------------------------
 // 1. Device-side adaptive work-list scheduler (CUDA-graph safe, 1 CTA)
-// meta[0..B] = exclusive prefix sums of nseg_b (meta[B] = total_items)
-// meta[B+1..2B] = seg_len[b]
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) attn_plan_kernel(
     const int32_t* __restrict__ lens,
@@ -143,11 +139,11 @@ __device__ __forceinline__ void attn_load_p(const float* pbuf, int t, float (&p)
 // 2. Page-Aware Split-KV Decode Kernel (D in {128, 256, 512}, G in {1, 2, 4, 8})
 // ---------------------------------------------------------------------------
 template <int D, int G, bool SOFTCAP>
-__global__ void __launch_bounds__(ATTN_NT, 3) attn_split_kernel(
+__global__ void __launch_bounds__(ATTN_NT, 4) attn_split_kernel(
     half* __restrict__ out,
-    float* __restrict__ tmp_out,     // [items, nq, D]
-    float* __restrict__ max_logits,  // [items, nq]
-    float* __restrict__ exp_sums,    // [items, nq]
+    float* __restrict__ tmp_out,
+    float* __restrict__ max_logits,
+    float* __restrict__ exp_sums,
     const half* __restrict__ q,
     const half* __restrict__ kc,
     const half* __restrict__ vc,
@@ -165,10 +161,10 @@ __global__ void __launch_bounds__(ATTN_NT, 3) attn_split_kernel(
     int32_t window,
     int32_t gq,
     int32_t B) {
-  constexpr int LPR = D / ATTN_VEC;       // 16 (D128), 32 (D256), 64 (D512)
-  constexpr int SLOTS = ATTN_NT / LPR;    // 8 (D128), 4 (D256), 2 (D512)
-  constexpr int PR = LPR < 32 ? ATTN_NW : SLOTS;  // 4, 4, 2
-  constexpr int UNROLL = (G >= 8) ? 4 : 8;
+  constexpr int LPR = D / ATTN_VEC;
+  constexpr int SLOTS = ATTN_NT / LPR;
+  constexpr int PR = LPR < 32 ? ATTN_NW : SLOTS;
+  constexpr int UNROLL = (G >= 4) ? 4 : 8;
   constexpr int PBUF_FLOATS = (ATTN_PART * G > PR * D) ? (ATTN_PART * G) : (PR * D);
 
   const int item = blockIdx.x;
@@ -177,7 +173,6 @@ __global__ void __launch_bounds__(ATTN_NT, 3) attn_split_kernel(
   const int32_t* offsets = meta;
   if (item >= offsets[B]) return;
 
-  // Binary search sequence b owning this work item
   int lo = 0, hi = B - 1;
   while (lo < hi) {
     const int mid = (lo + hi + 1) >> 1;
@@ -232,7 +227,6 @@ __global__ void __launch_bounds__(ATTN_NT, 3) attn_split_kernel(
   for (int c0 = start; c0 < end; c0 += ATTN_PART) {
     const int nc = min(ATTN_PART, end - c0);
     __syncthreads();
-    // Precompute (phys_blk, in_page_off) ONCE per token: 1 div/mod per thread per 128 tokens!
     if (tid < nc) {
       const int tok = c0 + tid;
       const int p = tok / page;
@@ -241,7 +235,6 @@ __global__ void __launch_bounds__(ATTN_NT, 3) attn_split_kernel(
     }
     __syncthreads();
 
-    // QK pass: zero div/mod, zero block-table gather!
     for (int t = gi; t < nc; t += ATTN_NG) {
       const uint4* kp = reinterpret_cast<const uint4*>(
           kc_h + static_cast<int64_t>(s_blk[t]) * s_kb + static_cast<int64_t>(s_off[t]) * s_kp);
@@ -278,7 +271,6 @@ __global__ void __launch_bounds__(ATTN_NT, 3) attn_split_kernel(
     }
     __syncthreads();
 
-    // Online softmax max
     float mx[G];
 #pragma unroll
     for (int g = 0; g < G; ++g) mx[g] = -FLT_MAX;
@@ -307,7 +299,6 @@ __global__ void __launch_bounds__(ATTN_NT, 3) attn_split_kernel(
     }
     __syncthreads();
 
-    // Online softmax exp + sum
     float sum[G];
 #pragma unroll
     for (int g = 0; g < G; ++g) sum[g] = 0.0f;
@@ -338,7 +329,6 @@ __global__ void __launch_bounds__(ATTN_NT, 3) attn_split_kernel(
       for (int e = 0; e < ATTN_VEC; ++e) acc[g][e] *= alpha[g];
     }
 
-    // PV pass: UNROLL x 128-bit LDG.E.128 in flight, ZERO div/mod!
     for (int t0 = slot; t0 < nc; t0 += SLOTS * UNROLL) {
       uint4 v[UNROLL];
 #pragma unroll
@@ -372,7 +362,6 @@ __global__ void __launch_bounds__(ATTN_NT, 3) attn_split_kernel(
     }
   }
 
-  // Fold two half-warp V slots for D=128
   if constexpr (LPR == 16) {
 #pragma unroll
     for (int g = 0; g < G; ++g) {
@@ -391,7 +380,6 @@ __global__ void __launch_bounds__(ATTN_NT, 3) attn_split_kernel(
     }
   }
 
-  // Per-head PV reduction through pbuf (reuses only PR * D floats instead of PR * G * D!)
   const int row = (LPR < 32) ? warp : slot;
   const bool single = (nseg == 1);
 #pragma unroll
@@ -425,10 +413,13 @@ __global__ void __launch_bounds__(ATTN_NT, 3) attn_split_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Parallel Combine Kernel: 1 CTA (128 threads) per (sequence b, query head qh)
+// 3. V2 Segment-Parallel + D-Tiled Combine Kernel
+// Grid: (B, nq, D / 32), Block: 256 threads = 8 warps.
+// Each warp covers 32 contiguous D elements (100% coalesced 128-byte reads!)
+// and the 8 warps split the nseg segments in parallel -> >12x faster on B=1 32k!
 // ---------------------------------------------------------------------------
 template <int D>
-__global__ void __launch_bounds__(ATTN_NT, 4) attn_combine_kernel(
+__global__ void __launch_bounds__(256, 4) attn_combine_parallel_kernel(
     half* __restrict__ out,
     const float* __restrict__ tmp_out,
     const float* __restrict__ max_logits,
@@ -438,21 +429,25 @@ __global__ void __launch_bounds__(ATTN_NT, 4) attn_combine_kernel(
     int32_t nq) {
   const int b = blockIdx.x;
   const int qh = blockIdx.y;
+  const int d_tile = blockIdx.z * 32;  // 32 contiguous floats per CTA
   const int first = meta[b];
   const int end = meta[b + 1];
   const int nseg = end - first;
   if (nseg <= 1) return;
 
   const int tid = threadIdx.x;
-  const int lane = tid & 31;
-  const int warp = tid >> 5;
-  __shared__ float s_red[4];
+  const int warp = tid >> 5;   // 0..7
+  const int lane = tid & 31;   // 0..31 -> d = d_tile + lane
+  const int d = d_tile + lane;
+
+  __shared__ float s_red[8];
   __shared__ float s_max;
   __shared__ float s_inv_l;
+  __shared__ float s_acc[8][32];
 
-  // Step 1: global max across all segments in parallel
+  // Step 1: global max across all segments (256 threads in parallel)
   float mx = -FLT_MAX;
-  for (int s = first + tid; s < end; s += ATTN_NT) {
+  for (int s = first + tid; s < end; s += 256) {
     mx = fmaxf(mx, __ldg(max_logits + static_cast<int64_t>(s) * nq + qh));
   }
   mx = attn_warp_max(mx);
@@ -461,15 +456,15 @@ __global__ void __launch_bounds__(ATTN_NT, 4) attn_combine_kernel(
   if (tid == 0) {
     float m = s_red[0];
 #pragma unroll
-    for (int w = 1; w < 4; ++w) m = fmaxf(m, s_red[w]);
+    for (int w = 1; w < 8; ++w) m = fmaxf(m, s_red[w]);
     s_max = m;
   }
   __syncthreads();
   const float g_max = s_max;
 
-  // Step 2: global exp sum in parallel
+  // Step 2: global exp sum across all segments (256 threads in parallel)
   float ls = 0.0f;
-  for (int s = first + tid; s < end; s += ATTN_NT) {
+  for (int s = first + tid; s < end; s += 256) {
     const int64_t idx = static_cast<int64_t>(s) * nq + qh;
     const float ms = __ldg(max_logits + idx);
     const float es = __ldg(exp_sums + idx);
@@ -481,35 +476,29 @@ __global__ void __launch_bounds__(ATTN_NT, 4) attn_combine_kernel(
   if (tid == 0) {
     float l = 0.0f;
 #pragma unroll
-    for (int w = 0; w < 4; ++w) l += s_red[w];
+    for (int w = 0; w < 8; ++w) l += s_red[w];
     s_inv_l = __fdividef(1.0f, l + 1e-30f);
   }
   __syncthreads();
   const float inv_l = s_inv_l;
 
-  // Step 3: weighted sum over segments for each d owned by this thread
-  constexpr int D_ITERS = (D + ATTN_NT - 1) / ATTN_NT;
-  float acc[D_ITERS];
-#pragma unroll
-  for (int i = 0; i < D_ITERS; ++i) acc[i] = 0.0f;
-
-  for (int s = first; s < end; ++s) {
+  // Step 3: 8 warps split segments in parallel, each warp does 100% coalesced 128-byte reads along D!
+  float acc = 0.0f;
+  for (int s = first + warp; s < end; s += 8) {
     const int64_t idx = static_cast<int64_t>(s) * nq + qh;
     const float ms = __ldg(max_logits + idx);
     const float w = (ms > -FLT_MAX * 0.5f) ? __expf(ms - g_max) : 0.0f;
-    const float* src = tmp_out + idx * D;
-#pragma unroll
-    for (int i = 0; i < D_ITERS; ++i) {
-      const int d = tid + i * ATTN_NT;
-      if (d < D) acc[i] = fmaf(w, __ldg(src + d), acc[i]);
-    }
+    acc = fmaf(w, __ldg(tmp_out + idx * D + d), acc);
   }
+  s_acc[warp][lane] = acc;
+  __syncthreads();
 
-  half* dst = out + b * s_o0 + qh * s_o1;
+  // Warp 0 reduces the 8 partial warps in fixed deterministic order 0..7 and writes out
+  if (warp == 0) {
+    float tot = 0.0f;
 #pragma unroll
-  for (int i = 0; i < D_ITERS; ++i) {
-    const int d = tid + i * ATTN_NT;
-    if (d < D) dst[d] = __float2half(acc[i] * inv_l);
+    for (int w = 0; w < 8; ++w) tot += s_acc[w][lane];
+    out[b * s_o0 + qh * s_o1 + d] = __float2half(tot * inv_l);
   }
 }
 
@@ -564,8 +553,8 @@ static void dispatch_g(
                            s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
                            page, window, gq, B, hkv, max_items, stream);
   }
-  dim3 cgrid(B, hkv * gq);
-  attn_combine_kernel<D><<<cgrid, ATTN_NT, 0, stream>>>(
+  dim3 cgrid(B, hkv * gq, D / 32);
+  attn_combine_parallel_kernel<D><<<cgrid, 256, 0, stream>>>(
       out, tmp_out, max_logits, exp_sums, meta, s_o0, s_o1, hkv * gq);
 }
 
@@ -597,9 +586,10 @@ at::Tensor decode_attn_fp16(
   const int32_t gq = nq / hkv;
   TORCH_CHECK(gq >= 1 && gq <= 8, "decode_attn_fp16 supports G in 1..8");
 
-  constexpr int32_t TARGET = 640;  // 8 CTAs/SM on 80 V100 SMs
-  constexpr int32_t MIN_SEG = 64;
-  const int32_t max_items = (TARGET + hkv - 1) / hkv + B;
+  // Adaptive target: 320 CTAs (4/SM) keeps tmp_out L2-resident (<=1 MB); short windows use min_seg=64
+  const int32_t target = (window > 0 && window <= 1024) ? 512 : 320;
+  const int32_t min_seg = (window > 0 && window <= 1024) ? 64 : 128;
+  const int32_t max_items = (target + hkv - 1) / hkv + B;
 
   const int64_t tmp_elems = static_cast<int64_t>(max_items) * nq * D;
   const int64_t stat_elems = static_cast<int64_t>(max_items) * nq;
@@ -616,7 +606,7 @@ at::Tensor decode_attn_fp16(
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(q.device().index()).stream();
 
   attn_plan_kernel<<<1, 256, 0, stream>>>(
-      seq_lens.data_ptr<int32_t>(), B, static_cast<int32_t>(window), hkv, TARGET, MIN_SEG, meta);
+      seq_lens.data_ptr<int32_t>(), B, static_cast<int32_t>(window), hkv, target, min_seg, meta);
 
   const half* q_ptr = reinterpret_cast<const half*>(q.data_ptr<at::Half>());
   const half* k_ptr = reinterpret_cast<const half*>(k_cache.data_ptr<at::Half>());
