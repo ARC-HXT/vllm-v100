@@ -753,11 +753,8 @@ at::Tensor skinny_gemm_fp16(
     const int32_t sk = choose_split_k_wmma(M, N, K, 16, 64);
     TORCH_CHECK(sk == 1 || ws.numel() >= static_cast<int64_t>(sk) * M * N);
     launch_wmma_2stage<16, 64, 1, 4>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, M, N, K, sk, has_bias, stream);
-  } else if (M <= 32) {
-    const int32_t sk = choose_split_k_wmma(M, N, K, 32, 64);
-    TORCH_CHECK(sk == 1 || ws.numel() >= static_cast<int64_t>(sk) * M * N);
-    launch_wmma_2stage<32, 64, 2, 4>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, M, N, K, sk, has_bias, stream);
   } else {
+    // M = 17..128: wide BM=64, BN=128, BK=64 (2x2 WMMA/warp) beats BM=32,BN=64 even at M=32!
     const int32_t sk = choose_split_k_wmma(M, N, K, 64, 128);
     TORCH_CHECK(sk == 1 || ws.numel() >= static_cast<int64_t>(sk) * M * N);
     launch_wmma_64x128(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, M, N, K, sk, has_bias, stream);

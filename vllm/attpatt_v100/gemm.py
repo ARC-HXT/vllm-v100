@@ -410,6 +410,9 @@ def prepare(dev):
         if i in _ws32:
             _retired.append(_ws32[i])
         _ws32[i] = torch.empty(max(need32, 64), dtype=torch.float32, device=dev_i)
+    from vllm.attpatt_v100 import ops as _v100_ops
+    if _v100_ops.skinny_gemm_enabled():
+        _v100_ops.reserve_gemm_workspace(dev_i)
     _ready.add(i)
     used = sum(1 for k, v in _table.items() if k[0] == i and v is not None)
     _log(f"table ready on cuda:{i}: {used} of {len(recs)} (M, N, K, bias) entries use the table ({n_tri} Triton, "
@@ -430,26 +433,31 @@ def gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
             _log("table not ready under graph capture -> F.linear")
             return F.linear(x, weight, bias)
         prepare(x.device)
-    # 256-byte alignment: candidates were checked / chosen without CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_*_BYTES, for which
-    # cuBLASLt assumes 256-byte aligned operands (review 2026-11-14); the bias vector is held to the same rule
     if (x.dtype != torch.float16 or weight.dtype != torch.float16 or not x.is_contiguous()
-            or not weight.is_contiguous() or x.data_ptr() % ALIGN or weight.data_ptr() % ALIGN or x.shape[-1] != K):
+            or not weight.is_contiguous() or x.shape[-1] != K):
         return F.linear(x, weight, bias)
     if bias is not None and (bias.dtype != torch.float16 or bias.dim() != 1 or bias.shape[0] != N
-                             or not bias.is_contiguous() or bias.data_ptr() % ALIGN):
+                             or not bias.is_contiguous()):
         return F.linear(x, weight, bias)
     M = x.numel() // K
+    # Layer 2: optional offline table entry (requires 256-byte alignment for cuBLASLt)
     row = _table.get((i, M, N, K, bias is not None))
-    if row is None:
-        return F.linear(x, weight, bias)
-    y = torch.empty((*x.shape[:-1], N), dtype=x.dtype, device=x.device)
-    if y.data_ptr() % ALIGN:
-        return F.linear(x, weight, bias)
-    if isinstance(row, tuple):
-        tri.matmul(x.view(M, K), weight, y.view(M, N), row, _ws32[i], bias)
-    else:
-        lt.matmul(x.view(M, K), weight, y.view(M, N), row, _ws[i], bias)
-    return y
+    if row is not None and (x.data_ptr() % ALIGN == 0 and weight.data_ptr() % ALIGN == 0
+                            and (bias is None or bias.data_ptr() % ALIGN == 0)):
+        y = torch.empty((*x.shape[:-1], N), dtype=x.dtype, device=x.device)
+        if y.data_ptr() % ALIGN == 0:
+            if isinstance(row, tuple):
+                tri.matmul(x.view(M, K), weight, y.view(M, N), row, _ws32[i], bias)
+            else:
+                lt.matmul(x.view(M, K), weight, y.view(M, N), row, _ws[i], bias)
+            return y
+    # Layer 1: zero-table CUDA skinny-GEMM fast path (16-byte alignment, works on ANY model/TP for M=1..128)
+    from vllm.attpatt_v100 import ops as _v100_ops
+    if (_v100_ops.skinny_gemm_enabled()
+            and x.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0
+            and _v100_ops.skinny_gemm_eligible(M=M, N=N, K=K, is_fp16=True, is_contiguous=True)):
+        return _v100_ops.skinny_gemm(x, weight, bias)
+    return F.linear(x, weight, bias)
 
 
 def _gemm_fake(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
@@ -471,10 +479,12 @@ def register(direct_register_custom_op, target_lib=None, op_name="attpatt_v100_g
 
 
 def linear(layer, x, weight, bias=None):
-    """drop-in for vllm default_unquantized_gemm; the condition is static under torch.compile (weight shape / dtype)"""
-    if (x.dtype == torch.float16 and weight.dtype == torch.float16
-            and (weight.shape[1], weight.shape[0], bias is not None) in ON_SHAPES):
-        return (_op or gemm)(x, weight, bias)
+    """drop-in for vllm default_unquantized_gemm; Layer 2 offline table + Layer 1 zero-table CUDA skinny-GEMM."""
+    if x.dtype == torch.float16 and weight.dtype == torch.float16:
+        from vllm.attpatt_v100 import ops as _v100_ops
+        if ((weight.shape[1], weight.shape[0], bias is not None) in ON_SHAPES
+                or (_v100_ops.skinny_gemm_enabled() and (weight.shape[1] % 8 == 0))):
+            return (_op or gemm)(x, weight, bias)
     return F.linear(x, weight, bias)
 
 

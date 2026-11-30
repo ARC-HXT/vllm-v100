@@ -1123,6 +1123,7 @@ class precompiled_wheel_utils:
                             "vllm/_moe_C_stable_libtorch.abi3.so",
                             "vllm/_qutlass_C.abi3.so",
                             "vllm/_attpatt_sm70_fa_C.abi3.so",
+                            "vllm/_attpatt_v100_ops_C.abi3.so",
                             "vllm/_flashmla_C.abi3.so",
                             "vllm/_flashmla_extension_C.abi3.so",
                             "vllm/_flashkda_C.abi3.so",
@@ -1615,6 +1616,8 @@ if _is_cuda():
     ext_modules.append(CMakeExtension(name="vllm.tml_fa4", optional=True))
     # V100 D256 prefill attention (cmake/external_projects/attpatt_sm70_fa.cmake); only built with sm70 in the arch list
     ext_modules.append(CMakeExtension(name="vllm._attpatt_sm70_fa_C", optional=True))
+    # V100 hand-written sm70 decode ops (cmake/external_projects/attpatt_v100_ops.cmake); only built with sm70
+    ext_modules.append(CMakeExtension(name="vllm._attpatt_v100_ops_C", optional=True))
 
 if _is_cpu():
     import platform

@@ -164,7 +164,7 @@ __global__ void __launch_bounds__(ATTN_NT, (G >= 8 ? 2 : 4)) attn_split_kernel(
   constexpr int LPR = D / ATTN_VEC;
   constexpr int SLOTS = ATTN_NT / LPR;
   constexpr int PR = LPR < 32 ? ATTN_NW : SLOTS;
-  constexpr int UNROLL = (G >= 4) ? 2 : 8;
+  constexpr int UNROLL = (G >= 4) ? 4 : 8;
   constexpr int PBUF_FLOATS = (ATTN_PART * G > PR * D) ? (ATTN_PART * G) : (PR * D);
 
   const int item = blockIdx.x;
@@ -586,9 +586,9 @@ at::Tensor decode_attn_fp16(
   const int32_t gq = nq / hkv;
   TORCH_CHECK(gq >= 1 && gq <= 8, "decode_attn_fp16 supports G in 1..8");
 
-  // Adaptive target: 400 CTAs (5/SM) for tiny B*hkv, 320 (4/SM) otherwise; short windows use min_seg=64
-  const int32_t target = (window > 0 && window <= 1024) ? 512 : ((B * hkv <= 8) ? 400 : 320);
-  const int32_t min_seg = (window > 0 && window <= 1024) ? 64 : ((B * hkv <= 8) ? 96 : 128);
+  // Adaptive target: 320 CTAs (4/SM) keeps tmp_out L2-resident (<=1 MB); short windows use min_seg=64
+  const int32_t target = (window > 0 && window <= 1024) ? 512 : 320;
+  const int32_t min_seg = (window > 0 && window <= 1024) ? 64 : 128;
   const int32_t max_items = (target + hkv - 1) / hkv + B;
 
   const int64_t tmp_elems = static_cast<int64_t>(max_items) * nq * D;

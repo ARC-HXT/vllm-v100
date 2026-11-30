@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // PyTorch custom op registrations for hand-written V100 (sm_70) decode CUDA kernels.
+// Supports both standalone .so builds (tools/attpatt_v100_build_ops.py) and
+// in-wheel CMake extension builds (vllm._attpatt_v100_ops_C, ATTPATT_V100_CMAKE_EXT).
 #include <torch/all.h>
+#include <torch/library.h>
+
+#ifdef ATTPATT_V100_CMAKE_EXT
+#include "core/registration.h"
+#endif
 
 namespace attpatt_v100 {
 
@@ -55,3 +62,7 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
   m.impl("skinny_gemm_fp16", &attpatt_v100::skinny_gemm_fp16);
   m.impl("decode_attn_fp16", &attpatt_v100::decode_attn_fp16);
 }
+
+#ifdef ATTPATT_V100_CMAKE_EXT
+REGISTER_EXTENSION(TORCH_EXTENSION_NAME)
+#endif

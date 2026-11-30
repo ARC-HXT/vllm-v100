@@ -1,0 +1,34 @@
+# V100 (sm_70) hand-written decode CUDA kernels (MoE, Skinny-GEMM, Page-Aware Decode Attention)
+# Built as vllm._attpatt_v100_ops_C when sm70 is in CUDA_ARCHS; a no-op otherwise.
+cuda_archs_loose_intersection(ATTPATT_V100_OPS_ARCHS "7.0" "${CUDA_ARCHS}")
+if(NOT ATTPATT_V100_OPS_ARCHS)
+  message(STATUS "[attpatt_v100_ops] skipped: no sm70 in CUDA_ARCHS (${CUDA_ARCHS})")
+  return()
+endif()
+
+set(ATTPATT_V100_OPS_SOURCES
+  csrc/attpatt_v100/ops/v100_ops_bind.cpp
+  csrc/attpatt_v100/ops/v100_moe_decode.cu
+  csrc/attpatt_v100/ops/v100_skinny_gemm.cu
+  csrc/attpatt_v100/ops/v100_decode_attn.cu)
+
+set_gencode_flags_for_srcs(
+  SRCS "${ATTPATT_V100_OPS_SOURCES}"
+  CUDA_ARCHS "${ATTPATT_V100_OPS_ARCHS}")
+
+define_extension_target(
+  _attpatt_v100_ops_C
+  DESTINATION vllm
+  LANGUAGE ${VLLM_GPU_LANG}
+  SOURCES ${ATTPATT_V100_OPS_SOURCES}
+  COMPILE_FLAGS ${VLLM_GPU_FLAGS}
+  ARCHITECTURES ${VLLM_GPU_ARCHES}
+  INCLUDE_DIRECTORIES
+    ${CMAKE_CURRENT_LIST_DIR}/../../csrc
+    ${CMAKE_CURRENT_LIST_DIR}/../../csrc/attpatt_v100/ops
+  USE_SABI 3
+  WITH_SOABI)
+
+target_compile_definitions(_attpatt_v100_ops_C PRIVATE ATTPATT_V100_CMAKE_EXT=1)
+set_property(SOURCE ${ATTPATT_V100_OPS_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --expt-extended-lambda --use_fast_math -O3>)

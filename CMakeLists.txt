@@ -1720,6 +1720,8 @@ if (VLLM_GPU_LANG STREQUAL "CUDA")
     include(cmake/external_projects/tml_fa4.cmake)
     # V100 D256 prefill attention (1Cat-vLLM Split-D); a no-op without sm70 in CUDA_ARCHS
     include(cmake/external_projects/attpatt_sm70_fa.cmake)
+    # V100 hand-written sm70 decode ops (MoE, Skinny-GEMM, Page-Aware Decode Attn); no-op without sm70
+    include(cmake/external_projects/attpatt_v100_ops.cmake)
 
     # vllm-flash-attn should be last as it overwrites some CMake functions
     include(cmake/external_projects/vllm_flash_attn.cmake)

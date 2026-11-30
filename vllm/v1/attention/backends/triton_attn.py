@@ -52,11 +52,17 @@ _attpatt_decode_groups = (4,)  # query heads per KV head the decode kernel serve
 _attpatt_decode_softcap = False  # whether it applies a logit softcap
 if _os.environ.get("ATTPATT_V100_DECODE") == "1":  # attpatt V100 decode patch
     if _os.environ.get("ATTPATT_V100_SPLIT") == "1":  # attpatt V100 decode patch: split-KV kernel
-        # Triton kernel (FMA for small G, tensor cores for large G) unless ATTPATT_V100_SPLIT_IMPL=cuda (rollback)
-        if _os.environ.get("ATTPATT_V100_SPLIT_IMPL", "triton") == "cuda":
+        # auto: precompiled CUDA AOT for G<=4 + Triton Volta HMMA for G>=5;
+        # rollback switches: ATTPATT_V100_SPLIT_IMPL=triton or =cuda (legacy JIT)
+        _attpatt_split_impl = _os.environ.get("ATTPATT_V100_SPLIT_IMPL", "auto")
+        if _attpatt_split_impl == "cuda":
             from vllm.attpatt_v100 import decode_attention_split as _attpatt_split_mod
-        else:
+        elif _attpatt_split_impl == "triton":
             from vllm.attpatt_v100 import decode_attention_triton as _attpatt_split_mod
+        else:
+            from vllm.attpatt_v100 import ops as _attpatt_split_mod
+            if not _attpatt_split_mod.available():
+                from vllm.attpatt_v100 import decode_attention_triton as _attpatt_split_mod
         _attpatt_decode_dims = _attpatt_split_mod.SUPPORTED_HEAD_DIMS
         _attpatt_decode_groups = _attpatt_split_mod.SUPPORTED_GROUPS
         _attpatt_decode_softcap = _attpatt_split_mod.SOFTCAP
