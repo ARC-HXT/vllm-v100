@@ -100,16 +100,16 @@ __global__ void __launch_bounds__(512, VLLM_BLOCKS_PER_SM(512))
               out_silu_mul, SFScaleVal, sf_out);
 
       if (valid) {
-        if constexpr (CVT_FP4_PACK16) {
-          int64_t outOffset = rowIdx * (numCols / 8) + colIdx * 2;
-          uint64_t packed64 =
-              (uint64_t(out_val.hi) << 32) | uint64_t(out_val.lo);
-          reinterpret_cast<uint64_t*>(out)[outOffset >> 1] = packed64;
-        } else {
-          int64_t outOffset =
-              rowIdx * (numCols / CVT_FP4_ELTS_PER_THREAD) + colIdx;
-          out[outOffset] = out_val;
-        }
+#if CVT_FP4_PACK16
+        int64_t outOffset = rowIdx * (numCols / 8) + colIdx * 2;
+        uint64_t packed64 =
+            (uint64_t(out_val.hi) << 32) | uint64_t(out_val.lo);
+        reinterpret_cast<uint64_t*>(out)[outOffset >> 1] = packed64;
+#else
+        int64_t outOffset =
+            rowIdx * (numCols / CVT_FP4_ELTS_PER_THREAD) + colIdx;
+        out[outOffset] = out_val;
+#endif
       }
     }
   }
