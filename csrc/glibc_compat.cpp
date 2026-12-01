@@ -4,6 +4,10 @@
 // Redirect glibc 2.38+ C23 __isoc23_strtol / __isoc23_strtoll references back
 // to classic GLIBC_2.2.5 strtol / strtoll so Linux x86_64 wheels built on newer
 // hosts (e.g. Ubuntu 24.04, glibc 2.39) load cleanly on Ubuntu 22.04 (glibc 2.35).
+#ifdef __linux__
+#include <features.h>
+#endif
+
 #if defined(__linux__) && defined(__GLIBC__) && defined(__x86_64__)
 
 extern "C" {

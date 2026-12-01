@@ -518,7 +518,9 @@ jobs:
                   assert not bad_glibc and not bad_cxx, (
                       f"{fn} requires symbols newer than Ubuntu 22.04: GLIBC={bad_glibc} GLIBCXX={bad_cxx}"
                   )
-          print("ABI compatibility check PASSED: all .so require GLIBC <= 2.35 and GLIBCXX <= 3.4.30")
+                  bad_wrap = re.findall(r"\*UND\*.*__wrap_\w+", syms)
+                  assert not bad_wrap, f"{fn} has undefined --wrap symbols: {bad_wrap}"
+          print("ABI compatibility check PASSED: all .so require GLIBC <= 2.35, GLIBCXX <= 3.4.30, and zero undefined __wrap_ symbols")
           PY
 
           python -c 'import json,os,sys,torch; print(json.dumps(dict(commit=os.environ["GITHUB_SHA"], run_id=os.environ["GITHUB_RUN_ID"], version=os.environ["VLLM_VERSION_OVERRIDE"], python=sys.version, torch=torch.__version__, torch_cuda=torch.version.cuda, architecture=os.environ["TORCH_CUDA_ARCH_LIST"], source_build=True, multiarch=True, sharded=True),indent=2))' > dist/build-info.json
