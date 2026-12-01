@@ -62,6 +62,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.build-matrix.outputs.matrix }}
+      run_compile: ${{ steps.build-matrix.outputs.run_compile }}
     steps:
       - id: build-matrix
         env:
@@ -80,18 +81,27 @@ jobs:
               {"shard": "extras", "targets": "_attpatt_sm70_fa_C _attpatt_v100_ops_C _qutlass_C _flashkda_C cumem_allocator spinloop fs_io_C", "slice_target": "", "slice_index": 0, "slice_total": 0, "max_jobs": 2},
           ]
 
-          only = [s.strip() for s in os.environ.get("ONLY_SHARDS", "").split(",") if s.strip()]
-          selected = [s for s in all_shards if not only or s["shard"] in only]
-          assert selected, f"No shards matched only_shards={only!r}"
-          payload = json.dumps({"include": selected}, separators=(",", ":"))
-          print("Selected shards:", [s["shard"] for s in selected])
+          raw = os.environ.get("ONLY_SHARDS", "").strip()
+          if raw.lower() == "none":
+              run_compile = "false"
+              payload = json.dumps({"include": [{"shard": "skip"}]}, separators=(",", ":"))
+              print("Skipping compile shards (only_shards=none)")
+          else:
+              run_compile = "true"
+              only = [s.strip() for s in raw.split(",") if s.strip()]
+              selected = [s for s in all_shards if not only or s["shard"] in only]
+              assert selected, f"No shards matched only_shards={only!r}"
+              payload = json.dumps({"include": selected}, separators=(",", ":"))
+              print("Selected shards:", [s["shard"] for s in selected])
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"run_compile={run_compile}\n")
               fh.write(f"matrix={payload}\n")
           PY
 
   compile:
     name: Compile (${{ matrix.shard }})
     needs: plan
+    if: needs.plan.outputs.run_compile == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     strategy:
@@ -285,7 +295,8 @@ jobs:
 
   package:
     name: Assemble and verify multi-arch wheel
-    needs: compile
+    needs: [plan, compile]
+    if: always() && needs.plan.result == 'success' && (needs.compile.result == 'success' || needs.compile.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
@@ -296,12 +307,24 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - name: Free disk space and install build tools
+      - name: Free disk space, configure swap/tmp, and install build tools
         run: |
           mkdir -p dist
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          mnt_avail_gb=$(df -BG --output=avail /mnt 2>/dev/null | tail -1 | tr -dc '0-9' || echo 0)
+          if [ "${mnt_avail_gb:-0}" -ge 20 ]; then
+            sudo fallocate -l 8G /mnt/swapfile
+            sudo chmod 600 /mnt/swapfile
+            sudo mkswap /mnt/swapfile
+            sudo swapon /mnt/swapfile
+            sudo mkdir -p /mnt/tmp
+            sudo chmod 1777 /mnt/tmp
+            echo "TMPDIR=/mnt/tmp" >> "$GITHUB_ENV"
+          fi
+          sudo sysctl -w vm.swappiness=10 || true
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ccache libnuma-dev
+          # libdw-dev + libelf-dev provide <elfutils/libdwfl.h> required by DeepGEMM's deep_jit.
+          sudo apt-get install -y --no-install-recommends ccache libnuma-dev libdw-dev libelf-dev
           df -h / /mnt || df -h /
 
       - name: Wait for and download reused shard ccaches from previous runs
@@ -331,6 +354,7 @@ jobs:
           find "$RUNNER_TEMP/shards-reused" -name 'ccache-*.tar' -ls
 
       - name: Download compiled shard ccaches from this run
+        if: needs.plan.outputs.run_compile == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: multiarch-shard-*-${{ github.run_id }}
@@ -511,4 +535,4 @@ jobs:
           name: vllm-v100-multiarch-cp313-${{ github.sha }}
           path: dist/
           if-no-files-found: warn
-          retention-days: 3
+          retention-days: 1
