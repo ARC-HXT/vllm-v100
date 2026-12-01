@@ -1279,6 +1279,15 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     USE_SABI 3
     WITH_SOABI)
 
+  # Keep Linux x86_64 wheels built on glibc >= 2.38 hosts (Ubuntu 24.04) loadable
+  # on Ubuntu 22.04 (glibc 2.35) by routing C23 __isoc23_strtol(l) back to GLIBC_2.2.5.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
+    target_sources(_C_stable_libtorch PRIVATE csrc/glibc_compat.cpp)
+    target_link_options(_C_stable_libtorch PRIVATE
+      "LINKER:--wrap=__isoc23_strtol"
+      "LINKER:--wrap=__isoc23_strtoll")
+  endif()
+
   # Set TORCH_TARGET_VERSION for stable ABI compatibility.
   # This ensures we only use C-shim APIs available in PyTorch 2.11.
   # _C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION

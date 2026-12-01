@@ -361,6 +361,14 @@ jobs:
           pattern: multiarch-shard-*-${{ github.run_id }}
           path: ${{ runner.temp }}/shards
 
+      - name: Restore existing multi-arch compiler cache
+        id: ccache-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ${{ env.CCACHE_KEY_PREFIX }}${{ hashFiles('CMakeLists.txt', 'cmake/**', 'csrc/**', 'setup.py', 'requirements/build/cuda.txt', 'tools/cuda_arch_targets.py') }}
+          restore-keys: ${{ env.CCACHE_KEY_PREFIX }}
+
       - name: Merge shard ccaches
         run: |
           mkdir -p "$CCACHE_DIR"
@@ -491,6 +499,26 @@ jobs:
               assert any(x.startswith("sm_90") for x in found), f"sm_90 missing from _vllm_fa3_C (found: {found})"
               dg = os.path.join(unpack, "vllm/third_party/deep_gemm/_C_extension.abi3.so")
               print("DeepGEMM _C_extension present:", os.path.isfile(dg), "(requires CUDA >= 12.9)")
+
+          # Guard glibc <= 2.35 and GLIBCXX <= 3.4.30 so the wheel loads cleanly on Ubuntu 22.04 (V100 server).
+          for root, _, files in os.walk(unpack):
+              for fn in sorted(files):
+                  if not fn.endswith(".so"):
+                      continue
+                  full = os.path.join(root, fn)
+                  syms = subprocess.check_output(["objdump", "-T", full], text=True)
+                  bad_glibc = [
+                      v for v in sorted(set(re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", syms)))
+                      if tuple(int(x) for x in v.split(".")) > (2, 35)
+                  ]
+                  bad_cxx = [
+                      v for v in sorted(set(re.findall(r"GLIBCXX_(\d+\.\d+\.\d+)", syms)))
+                      if tuple(int(x) for x in v.split(".")) > (3, 4, 30)
+                  ]
+                  assert not bad_glibc and not bad_cxx, (
+                      f"{fn} requires symbols newer than Ubuntu 22.04: GLIBC={bad_glibc} GLIBCXX={bad_cxx}"
+                  )
+          print("ABI compatibility check PASSED: all .so require GLIBC <= 2.35 and GLIBCXX <= 3.4.30")
           PY
 
           python -c 'import json,os,sys,torch; print(json.dumps(dict(commit=os.environ["GITHUB_SHA"], run_id=os.environ["GITHUB_RUN_ID"], version=os.environ["VLLM_VERSION_OVERRIDE"], python=sys.version, torch=torch.__version__, torch_cuda=torch.version.cuda, architecture=os.environ["TORCH_CUDA_ARCH_LIST"], source_build=True, multiarch=True, sharded=True),indent=2))' > dist/build-info.json
