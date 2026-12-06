@@ -9,7 +9,7 @@ from typing import overload
 # We use dataclass for now because it is used for
 # openai server output, and msgspec is not serializable.
 # TODO(sang): Fix it.
-@dataclass
+@dataclass(slots=True)
 class Logprob:
     """Infos for supporting OpenAI compatible logprobs and token ranks.
 
@@ -189,21 +189,19 @@ def append_logprobs_for_next_position(
     # We do not need a special case for the sampled token
     # being in the topk, since inserting duplicated data
     # into a dictionary twice is the same as doing it once.
-    topk_ranks = range(1, num_logprobs + 1)
-    ranks = itertools.chain((rank,), topk_ranks)
-
     if isinstance(request_logprobs, FlatLogprobs):
+        ranks = itertools.chain((rank,), range(1, num_logprobs + 1))
         request_logprobs.append_fast(token_ids, logprobs, ranks, decoded_tokens)
     else:
-        request_logprobs.append(
-            {
-                token_id: Logprob(
-                    logprob=logprob,
-                    rank=rank,
-                    decoded_token=token,
-                )
-                for token_id, logprob, rank, token in zip(
-                    token_ids, logprobs, ranks, decoded_tokens
-                )
-            }
-        )
+        _Logprob = Logprob
+        d: LogprobsOnePosition = {}
+        it_tok = iter(decoded_tokens)
+        n_items = min(len(token_ids), len(logprobs), num_logprobs + 1)
+        if n_items > 0:
+            try:
+                d[token_ids[0]] = _Logprob(logprobs[0], rank, next(it_tok))
+                for idx in range(1, n_items):
+                    d[token_ids[idx]] = _Logprob(logprobs[idx], idx, next(it_tok))
+            except StopIteration:
+                pass
+        request_logprobs.append(d)

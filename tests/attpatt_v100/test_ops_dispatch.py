@@ -5,7 +5,7 @@ import pytest
 from vllm.attpatt_v100 import ops
 
 
-def test_moe_eligible_accepts_decode_fp16_silu():
+def test_moe_eligible_accepts_decode_prefill_and_ep_fp16_silu():
     assert ops.moe_eligible(
         M=1, E=256, N_inter=128, K=2048, is_fp16=True, activation="silu",
         has_quant=False, has_bias=False, has_expert_map=False,
@@ -13,7 +13,12 @@ def test_moe_eligible_accepts_decode_fp16_silu():
     )
     assert ops.moe_eligible(
         M=128, E=128, N_inter=192, K=2048, is_fp16=True, activation="silu",
-        has_quant=False, has_bias=False, has_expert_map=False,
+        has_quant=False, has_bias=False, has_expert_map=True,
+        apply_router_weight_on_input=False,
+    )
+    assert ops.moe_eligible(
+        M=8192, E=32, N_inter=512, K=2048, is_fp16=True, activation="silu",
+        has_quant=False, has_bias=False, has_expert_map=True,
         apply_router_weight_on_input=False,
     )
 
@@ -22,7 +27,7 @@ def test_moe_eligible_accepts_decode_fp16_silu():
     "override",
     [
         dict(M=0),
-        dict(M=129),
+        dict(M=32769),
         dict(E=513),
         dict(N_inter=130),
         dict(K=2044),
@@ -30,10 +35,10 @@ def test_moe_eligible_accepts_decode_fp16_silu():
         dict(activation="gelu"),
         dict(has_quant=True),
         dict(has_bias=True),
-        dict(has_expert_map=True),
         dict(apply_router_weight_on_input=True),
         dict(has_lora=True),
         dict(has_post_hook=True),
+        dict(has_clamp=True),
     ],
 )
 def test_moe_eligible_rejects_unsupported(override):
@@ -48,8 +53,19 @@ def test_moe_eligible_rejects_unsupported(override):
 
 def test_skinny_gemm_eligible():
     assert ops.skinny_gemm_eligible(M=1, N=37888, K=3584, is_fp16=True)
+    assert ops.skinny_gemm_eligible(M=1, N=1536, K=2048, is_fp16=True)
+    assert ops.skinny_gemm_eligible(M=4, N=1536, K=2048, is_fp16=True)
     assert ops.skinny_gemm_eligible(M=64, N=62080, K=2048, is_fp16=True)
+    assert ops.skinny_gemm_eligible(M=64, N=2560, K=4096, is_fp16=True)
     assert ops.skinny_gemm_eligible(M=128, N=4608, K=3584, is_fp16=True)
+    assert ops.skinny_gemm_eligible(M=64, N=3072, K=2560, is_fp16=True)
+    assert ops.skinny_gemm_eligible(M=64, N=256, K=2560, is_fp16=True)
+    assert ops.skinny_gemm_eligible(M=64, N=2560, K=256, is_fp16=True)
+    assert ops.skinny_gemm_eligible(M=64, N=64, K=2560, is_fp16=True)
+    assert ops.skinny_gemm_eligible(M=5, N=1536, K=2048, is_fp16=True)
+    assert not ops.skinny_gemm_eligible(M=5, N=32, K=2560, is_fp16=True)
+    assert not ops.skinny_gemm_eligible(M=64, N=256, K=128, is_fp16=True)
+    assert not ops.skinny_gemm_eligible(M=64, N=128, K=512, is_fp16=True)
     assert not ops.skinny_gemm_eligible(M=129, N=4608, K=3584, is_fp16=True)
     assert not ops.skinny_gemm_eligible(M=16, N=4608, K=3580, is_fp16=True)
     assert not ops.skinny_gemm_eligible(M=16, N=4608, K=3584, is_fp16=False)

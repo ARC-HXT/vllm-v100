@@ -102,11 +102,9 @@ class LogprobsProcessor:
                 decoded_tokens_list = convert_ids_list_to_tokens(
                     self.tokenizer, token_ids
                 )
-                context_token_ids = self._get_sampled_context_ids(self.logprobs)
                 decoded_tokens = self._verify_tokens(
                     decoded_tokens_list=decoded_tokens_list,
                     tokens=token_ids,
-                    context_token_ids=context_token_ids,
                 )
 
             # Sampler puts the sampled logprob in first.
@@ -340,22 +338,24 @@ class LogprobsProcessor:
                 self.logprobs.
 
         """
-        if context_token_ids is None:
-            context_token_ids = self._get_sampled_context_ids(self.logprobs)
-
-        corrected_decoded_token_map = dict()
+        corrected_decoded_token_map: dict[int, str] | None = None
         for idx, text in enumerate(decoded_tokens_list):
-            if text.endswith("�"):
+            if text and text[-1] == "�":
                 # Replacement char at the end means a potential
                 # unfinished byte sequence from byte-fallback
                 # tokenization. Correct each token independently
                 # using only the sequential context.
+                if context_token_ids is None:
+                    context_token_ids = self._get_sampled_context_ids(self.logprobs)
+                if corrected_decoded_token_map is None:
+                    corrected_decoded_token_map = {}
                 corrected_decoded_token_map[idx] = self._correct_decoded_token(
                     tokens[idx], context_token_ids
                 )
 
-        for idx, text in corrected_decoded_token_map.items():
-            decoded_tokens_list[idx] = text
+        if corrected_decoded_token_map is not None:
+            for idx, text in corrected_decoded_token_map.items():
+                decoded_tokens_list[idx] = text
 
         return decoded_tokens_list
 

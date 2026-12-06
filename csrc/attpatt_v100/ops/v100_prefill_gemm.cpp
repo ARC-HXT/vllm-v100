@@ -51,10 +51,11 @@ static std::mutex g_plan_mu;
 static std::unordered_map<PrefillKey, CachedPlan, PrefillKeyHash> g_plans;
 static cublasLtHandle_t g_lt_handles[32] = {};
 
-static cublasLtHandle_t get_lt_handle(int32_t dev) {
+static cublasLtHandle_t get_lt_handle(int32_t dev, bool capturing) {
   if (dev < 0 || dev >= 32) return nullptr;
   std::lock_guard<std::mutex> lock(g_plan_mu);
   if (g_lt_handles[dev] == nullptr) {
+    if (capturing) return nullptr;
     if (cublasLtCreate(&g_lt_handles[dev]) != CUBLAS_STATUS_SUCCESS) {
       g_lt_handles[dev] = nullptr;
     }
@@ -130,25 +131,35 @@ static const CachedPlan& get_or_build_plan(
   cublasLtMatrixLayoutCreate(&plan.b, CUDA_R_16F, K, M, K);
   cublasLtMatrixLayoutCreate(&plan.c, CUDA_R_16F, N, M, N);
 
-  // Analytical V100 sm_70 tile priority (measured 90.2-92.4 TFLOPS @ 300W TDP across all 4 models):
-  //   tile 24 = 256x128 (N x M), tile 20 = 128x256 (N x M), tile 23 = 128x128
+  // Analytical V100 sm_70 tile + algo + CTA swizzle priority (verified at 300W TDP across all 4 models):
+  //   - Mid-batch wide-N decode (129 <= M <= 192, N >= 12288): algo 21 128x128 swz=0 (+12-25% vs cuBLAS!)
+  //   - Large prefill narrow-K wide-N (M >= 512, K <= 3072, N >= 16384, G4_gu / 4B_gu): algo 3 256x128 swz=1 (87.5 TF)
+  //   - Large prefill narrow-K mid-N (M >= 512, K <= 3072, 2048 <= N <= 12288, G4_qkv/o, 4B_qkz/qfl): algo 3 128x256 swz=1
+  //   - Large prefill narrow-N deep-K (M >= 512, N <= 3072, K >= 10000, G4_dn): algo 21 128x128 swz=0 (88.4 TF)
+  //   - Large prefill narrow-N mid-K (M >= 512, N <= 3072, 3500 <= K <= 6144, 4B_o): algo 3 128x256 swz=0 (91.1 TF)
+  //   - All other large prefill GEMMs (4B_dn 90.6 TF, Q3-8B / Q35-9B K >= 4096): algo 21 256x128 swz=0!
   AlgoSpec specs[4];
   int nspec = 0;
-  if (K <= 3072 && N >= 16384) {
-    specs[nspec++] = {3, 24, 1};
-    specs[nspec++] = {21, 24, 0};
-  } else if (N <= 3072 && K >= 4096) {
-    specs[nspec++] = {21, 20, 0};
-    specs[nspec++] = {21, 24, 0};
-    specs[nspec++] = {21, 23, 0};
-  } else if (N <= 6144 && K <= 5120) {
-    specs[nspec++] = {21, 24, 0};
-    specs[nspec++] = {21, 20, 0};
-    specs[nspec++] = {21, 23, 0};
+  if (M <= 192) {
+    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0};
+  } else if (K <= 3072 && N >= 16384) {
+    specs[nspec++] = {3,  CUBLASLT_MATMUL_TILE_256x128, 1};
+    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0};
+    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0};
+  } else if (K <= 3072 && N >= 2048 && N <= 12288) {
+    specs[nspec++] = {3,  CUBLASLT_MATMUL_TILE_128x256, 1};
+    specs[nspec++] = {3,  CUBLASLT_MATMUL_TILE_128x256, 0};
+    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0};
+  } else if (N <= 3072 && K >= 10000) {
+    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0};
+    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0};
+  } else if (N <= 3072 && K >= 3500 && K <= 6144) {
+    specs[nspec++] = {3,  CUBLASLT_MATMUL_TILE_128x256, 0};
+    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0};
   } else {
-    specs[nspec++] = {21, 24, 0};
-    specs[nspec++] = {21, 20, 0};
-    specs[nspec++] = {21, 23, 0};
+    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0};
+    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1};
+    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0};
   }
 
   for (int i = 0; i < nspec; ++i) {
@@ -181,7 +192,8 @@ bool prefill_gemm_fp16(
   const int64_t M = x.size(0);
   const int64_t K = x.size(1);
   const int64_t N = w.size(0);
-  if (M < 512 || (N & 7) != 0 || (K & 7) != 0) return false;
+  const bool mid_m_ok = (M >= 129 && M <= 192 && N >= 12288);
+  if ((M < 512 && !mid_m_ok) || (N & 7) != 0 || (K & 7) != 0) return false;
   if ((reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) != 0 ||
       (reinterpret_cast<uintptr_t>(w.data_ptr()) & 15) != 0 ||
       (reinterpret_cast<uintptr_t>(y.data_ptr()) & 15) != 0) {
@@ -197,7 +209,11 @@ bool prefill_gemm_fp16(
   }
 
   const int32_t dev = x.device().index();
-  cublasLtHandle_t lt = get_lt_handle(dev);
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+  const bool capturing =
+      (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone);
+  cublasLtHandle_t lt = get_lt_handle(dev, capturing);
   if (lt == nullptr) return false;
   const CachedPlan& plan = get_or_build_plan(lt, dev, M, N, K, has_bias);
   if (!plan.valid) return false;
@@ -206,7 +222,6 @@ bool prefill_gemm_fp16(
     std::lock_guard<std::mutex> lock(g_plan_mu);
     cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr, sizeof(bias_ptr));
     float alpha = 1.0f, beta = 0.0f;
-    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
     cublasStatus_t st = cublasLtMatmul(
         lt, plan.op, &alpha, w.data_ptr(), plan.a, x.data_ptr(), plan.b,
         &beta, y.data_ptr(), plan.c, y.data_ptr(), plan.c,
@@ -214,7 +229,6 @@ bool prefill_gemm_fp16(
     return st == CUBLAS_STATUS_SUCCESS;
   }
   float alpha = 1.0f, beta = 0.0f;
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
   cublasStatus_t st = cublasLtMatmul(
       lt, plan.op, &alpha, w.data_ptr(), plan.a, x.data_ptr(), plan.b,
       &beta, y.data_ptr(), plan.c, y.data_ptr(), plan.c,

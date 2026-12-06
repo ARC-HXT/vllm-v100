@@ -303,12 +303,37 @@ class Qwen3_5RMSNorm(nn.Module):
         self._use_sm70_triton = bool(
             current_platform.is_cuda() and current_platform.is_device_capability(70)
         )
+        self._use_sm70_cuda = False
+        if self._use_sm70_triton and (hidden_size % 8 == 0):
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            self._use_sm70_cuda = _v100_ops.fused_norm_rope_enabled()
 
     def forward(
         self,
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if self._use_sm70_cuda and x.dtype == torch.float16:
+            orig_shape = x.shape
+            n = orig_shape[-1]
+            x2 = x.reshape(-1, n)
+            if x2.stride(-1) == 1 and (x2.stride(0) % 8 == 0):
+                if residual is None:
+                    out = torch.ops._attpatt_v100_ops.rmsnorm_fp16(
+                        x2, self.weight, self.variance_epsilon, True
+                    )
+                    return out.reshape(orig_shape)
+                r2 = residual.reshape(-1, n)
+                if (
+                    residual.dtype == torch.float16
+                    and r2.stride(-1) == 1
+                    and (r2.stride(0) % 8 == 0)
+                ):
+                    torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
+                        x2, r2, self.weight, self.variance_epsilon, True
+                    )
+                    return x, residual
         if self._use_sm70_triton:
             if residual is None:
                 return _triton_gemma_rmsnorm(x, self.weight, self.variance_epsilon)

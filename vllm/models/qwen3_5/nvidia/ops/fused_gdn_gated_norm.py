@@ -114,6 +114,33 @@ def fused_gdn_gated_rms_norm(
     num_tokens = x.shape[0]
     if num_tokens == 0:
         return
+    if (
+        not quant_fp8
+        and head_v_dim == 128
+        and x.dtype == torch.float16
+        and z.dtype == torch.float16
+        and out.dtype == torch.float16
+        and weight.dtype in (torch.float16, torch.float32)
+        and (x.stride(0) & 7) == 0
+        and (z.stride(0) & 7) == 0
+        and (out.stride(0) & 7) == 0
+        and activation in ("silu", "swish", "sigmoid")
+    ):
+        from vllm.attpatt_v100 import ops as _v100_ops
+
+        if _v100_ops.fused_norm_rope_enabled(x.device):
+            torch.ops._attpatt_v100_ops.fused_gdn_gated_rmsnorm_fp16(
+                x,
+                z,
+                weight,
+                out,
+                float(eps),
+                int(num_v_heads),
+                int(head_v_dim),
+                bool(norm_before_gate),
+                activation in ("silu", "swish"),
+            )
+            return
     block_n = triton.next_power_of_2(head_v_dim)
     rows_per_block = calc_rows_per_block(num_tokens, x.device)
     grid = (triton.cdiv(num_tokens, rows_per_block), num_v_heads)

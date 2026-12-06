@@ -354,7 +354,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             hidden_states, w1, w2, topk_ids
         )
 
-        # attpatt V100 Layer-1 zero-table CUDA MoE decode fast path (M=1..128, FP16 unquantized SiLU)
+        # attpatt V100 Layer-1 zero-table CUDA MoE + EP fast path (M=1..32768, TP & EP, FP16 unquantized SiLU)
         from vllm.attpatt_v100 import ops as _attpatt_ops
         if _attpatt_ops.moe_enabled() and _attpatt_ops.moe_eligible(
             M=num_tokens,
@@ -378,10 +378,12 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             apply_router_weight_on_input=apply_router_weight_on_input,
             has_lora=(self._lora_context is not None),
             has_post_hook=self._uses_post_gemm2_hook(num_tokens),
+            has_clamp=(self.activation_config.clamp_limit is not None),
         ):
             _attpatt_ops.moe_decode(
                 hidden_states, w1, w2, topk_weights, topk_ids,
                 out=output, inter=workspace13, cache3=workspace2,
+                expert_map=expert_map,
             )
             return
 

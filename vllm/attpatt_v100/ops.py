@@ -29,7 +29,7 @@ CUDA_AOT_AUTO_GROUPS = (1, 2, 3, 4)
 CUDA_AOT_MAX_GROUPS = tuple(range(1, 9))
 SOFTCAP = True
 
-MOE_MAX_M = 128
+MOE_MAX_M = 32768
 MOE_MAX_E = 512
 GEMM_MAX_M = 128
 
@@ -42,6 +42,7 @@ _moe_scratch_i32: dict[int, torch.Tensor] = {}
 _gemm_ws_f32: dict[int, torch.Tensor] = {}
 _attn_scratch_f32: dict[int, torch.Tensor] = {}
 _sample_scratch_i32: dict[int, torch.Tensor] = {}
+_gdn_ws_f16: dict[int, torch.Tensor] = {}
 _attn_locked: set[int] = set()
 
 
@@ -137,10 +138,11 @@ def moe_eligible(
     activation: str,
     has_quant: bool,
     has_bias: bool,
-    has_expert_map: bool,
-    apply_router_weight_on_input: bool,
+    has_expert_map: bool = False,
+    apply_router_weight_on_input: bool = False,
     has_lora: bool = False,
     has_post_hook: bool = False,
+    has_clamp: bool = False,
 ) -> bool:
     return (
         1 <= M <= MOE_MAX_M
@@ -153,10 +155,10 @@ def moe_eligible(
         and activation == "silu"
         and not has_quant
         and not has_bias
-        and not has_expert_map
         and not apply_router_weight_on_input
         and not has_lora
         and not has_post_hook
+        and not has_clamp
     )
 
 
@@ -168,6 +170,10 @@ def skinny_gemm_eligible(
     is_fp16: bool,
     is_contiguous: bool = True,
 ) -> bool:
+    # V13 BK=128 Stream-K HMMA.884 beats cuBLAS 1.6x-4.4x down to small matrices
+    # (Gemma-4 PLE 256x2560 / 2560x256, o_proj 2560x2048, Qwen3.5 in_proj_ba 64x2560).
+    if M >= 5 and (N < 64 or K < 256 or N * K < 131_072):
+        return False
     return (
         1 <= M <= GEMM_MAX_M
         and N > 0
@@ -227,8 +233,8 @@ def _get_moe_scratch(device, need_i32: int) -> torch.Tensor:
             raise RuntimeError("attpatt V100 MoE scratch must be sized before CUDA graph capture")
         if buf is not None:
             _retired.append(buf)
-        # Pre-size generously (covers up to E=512, M=128, topk=16 -> ~12 KiB)
-        cap = max(need_i32, 2 * MOE_MAX_E + 2 + MOE_MAX_M * 16)
+        # Pre-size generously (covers decode & mid-size EP batches without realloc, grows for large prefill)
+        cap = max(need_i32, 3 * MOE_MAX_E + 4 + 4096 * 8 + 3 * (4096 * 8 // 64 + MOE_MAX_E + 1))
         buf = torch.empty(cap, dtype=torch.int32, device=torch.device("cuda", i))
         _moe_scratch_i32[i] = buf
     return buf
@@ -243,6 +249,7 @@ def moe_decode(
     out: torch.Tensor | None = None,
     inter: torch.Tensor | None = None,
     cache3: torch.Tensor | None = None,
+    expert_map: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if _loaded is None:
         available()
@@ -255,6 +262,8 @@ def moe_decode(
         topk_weights = topk_weights.to(torch.float32).contiguous()
     if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
         topk_ids = topk_ids.to(torch.int32).contiguous()
+    if expert_map is not None and (expert_map.dtype != torch.int32 or not expert_map.is_contiguous()):
+        expert_map = expert_map.to(torch.int32).contiguous()
     if not x.is_contiguous():
         x = x.contiguous()
     if not w1.is_contiguous():
@@ -264,26 +273,51 @@ def moe_decode(
 
     if out is None:
         out = torch.empty((M, K), dtype=torch.float16, device=x.device)
+    out_stor = out.untyped_storage().data_ptr()
+
+    # Regime 1 (M=1 or M<=4 & E_local>=32) reads inter and writes out concurrently in w2_sum
+    # and never touches cache3. In vLLM TritonExperts, workspace13 (inter) aliases output!
+    # Redirect inter -> cache3 (workspace2) when aliased with out to prevent a read/write race.
+    regime1 = M == 1 or (M <= 4 and E >= 32)
+    if regime1 and inter is not None and inter.untyped_storage().data_ptr() == out_stor:
+        if (
+            cache3 is not None
+            and cache3.dtype == torch.float16
+            and cache3.numel() >= M * topk * N_inter
+            and cache3.untyped_storage().data_ptr() != out_stor
+        ):
+            inter = cache3
+        else:
+            inter = None
+
     if inter is None or inter.numel() < M * topk * N_inter or inter.dtype != torch.float16:
         inter = torch.empty((M * topk, N_inter), dtype=torch.float16, device=x.device)
     else:
         inter = inter.view(-1)[: M * topk * N_inter].view(M * topk, N_inter)
-    if cache3 is None or cache3.numel() < M * topk * K or cache3.dtype != torch.float16:
+
+    if (
+        cache3 is None
+        or cache3.numel() < M * topk * K
+        or cache3.dtype != torch.float16
+        or (not regime1 and cache3.untyped_storage().data_ptr() == out_stor)
+    ):
         cache3 = torch.empty((M * topk, K), dtype=torch.float16, device=x.device)
     else:
         cache3 = cache3.view(-1)[: M * topk * K].view(M * topk, K)
 
-    need_i32 = 2 * E + 2 + M * topk
+    total_pairs = M * topk
+    max_tiles = total_pairs // 32 + E + 1
+    need_i32 = 3 * E + 4 + total_pairs + 3 * max_tiles
     scratch = _get_moe_scratch(x.device, need_i32)
     return torch.ops._attpatt_v100_ops.moe_decode_fp16(
-        x, w1, w2, topk_weights, topk_ids, inter, cache3, scratch, out
+        x, w1, w2, topk_weights, topk_ids, expert_map, inter, cache3, scratch, out
     )
 
 
 def skinny_gemm_split_k(M: int, N: int, K: int) -> int:
     """Exact split-K factor for Regime 1 (M <= 4) matching v100_skinny_gemm.cu."""
     if M <= 4:
-        rows_per_cta = 4 if N <= 2048 else (8 if N <= 5120 else 16)
+        rows_per_cta = 4 if N <= 3072 else (8 if N <= 5120 else 16)
         n_blocks = (N + rows_per_cta - 1) // rows_per_cta
         if n_blocks >= 160 and N * K <= 3_000_000:
             return 1
@@ -295,21 +329,20 @@ def skinny_gemm_split_k(M: int, N: int, K: int) -> int:
 
 
 def skinny_gemm_workspace_floats(M: int, N: int, K: int) -> int:
-    """Minimum FP32 workspace floats required by v100_skinny_gemm.cu (<= 10 MiB for Stream-K)."""
+    """Minimum FP32 workspace floats required by v100_skinny_gemm.cu V10 (256-word lock header + partials)."""
+    lock_reserve = 256
     if M <= 4:
         sk = skinny_gemm_split_k(M, N, K)
-        return 0 if sk <= 1 else sk * M * N
+        return 0 if sk <= 1 else lock_reserve + sk * M * N
     if M <= 16:
-        return 240 * 2 * 16 * 128
+        return lock_reserve + 160 * 2 * 16 * 128
     if M <= 32:
-        return 160 * 2 * 32 * 128
-    if M <= 48:
-        return 160 * 2 * 48 * 128
-    return 160 * 2 * 64 * 128
+        return lock_reserve + 160 * 2 * 32 * 128
+    return lock_reserve + 160 * 2 * 64 * 128
 
 
 def reserve_gemm_workspace(device, min_floats: int = 8 * 1024 * 1024) -> torch.Tensor:
-    """Reserve per-device FP32 split-K workspace for skinny_gemm (default 32 MB = 8M floats)."""
+    """Reserve per-device zero-initialized FP32 workspace for skinny_gemm (default 32 MB = 8M floats)."""
     i = _dev_idx(device)
     buf = _gemm_ws_f32.get(i)
     if buf is None or buf.numel() < min_floats:
@@ -317,7 +350,8 @@ def reserve_gemm_workspace(device, min_floats: int = 8 * 1024 * 1024) -> torch.T
             raise RuntimeError("attpatt V100 skinny_gemm workspace must be reserved before CUDA graph capture")
         if buf is not None:
             _retired.append(buf)
-        buf = torch.empty(min_floats, dtype=torch.float32, device=torch.device("cuda", i))
+        # Zero-init once so in-kernel Stream-K locks start at 0 (and self-reset to 0 after every call).
+        buf = torch.zeros(min_floats, dtype=torch.float32, device=torch.device("cuda", i))
         _gemm_ws_f32[i] = buf
     return buf
 
@@ -338,17 +372,22 @@ def skinny_gemm(
         y = torch.empty((*x.shape[:-1], N), dtype=x.dtype, device=x.device)
     else:
         y = out
-    need = skinny_gemm_workspace_floats(M, N, K)
-    dev_i = _dev_idx(x.device)
+    dev_i = x.device.index
+    if dev_i is None:
+        dev_i = torch.cuda.current_device()
     ws = _gemm_ws_f32.get(dev_i)
-    if ws is None or ws.numel() < need:
-        if torch.cuda.is_current_stream_capturing():
-            if need == 0:
-                ws = torch.empty(1, dtype=torch.float32, device=x.device)
+    # Default 8M-float reservation exceeds worst-case workspace for all valid M <= 128 shapes
+    # (256-word lock header + max Stream-K = 2,621,696 floats; max Regime-1 split-K = 41,216 floats).
+    if ws is None or ws.numel() < 2_621_696:
+        need = skinny_gemm_workspace_floats(M, N, K)
+        if ws is None or ws.numel() < need:
+            if torch.cuda.is_current_stream_capturing():
+                if need == 0:
+                    ws = torch.empty(1, dtype=torch.float32, device=x.device)
+                else:
+                    return torch.nn.functional.linear(x, weight, bias)
             else:
-                return torch.nn.functional.linear(x, weight, bias)
-        else:
-            ws = reserve_gemm_workspace(x.device, max(need, 8 * 1024 * 1024))
+                ws = reserve_gemm_workspace(x.device, max(need, 8 * 1024 * 1024))
     torch.ops._attpatt_v100_ops.skinny_gemm_fp16(x2, weight, bias, ws, y.view(M, N))
     return y
 
@@ -519,6 +558,100 @@ def gdn_prefill_enabled(device=None) -> bool:
     )
 
 
+def _get_gdn_prefill_scratch(device, need_f16: int) -> torch.Tensor:
+    i = _dev_idx(device)
+    buf = _gdn_ws_f16.get(i)
+    if buf is None or buf.numel() < need_f16:
+        if buf is not None:
+            _retired.append(buf)
+        buf = torch.empty(need_f16, dtype=torch.float16, device=torch.device("cuda", i))
+        _gdn_ws_f16[i] = buf
+    return buf
+
+
+def fused_conv1d_post_conv_prefill_enabled(device=None) -> bool:
+    """True when SM70 fused causal_conv1d + post_conv_prep prefill op is loaded and enabled."""
+    if os.environ.get("ATTPATT_V100_GDN_FUSED_CONV", "1") == "0":
+        return False
+    return (
+        gdn_prefill_enabled(device)
+        and hasattr(torch.ops._attpatt_v100_ops, "fused_conv1d_post_conv_prefill_fp16")
+    )
+
+
+def fused_conv1d_post_conv_prefill(
+    mixed_qkv: torch.Tensor,
+    conv_w: torch.Tensor,
+    conv_b: torch.Tensor | None,
+    conv_state: torch.Tensor,
+    has_initial_state: torch.Tensor | None,
+    cache_indices: torch.Tensor | None,
+    query_start_loc: torch.Tensor,
+    chunk_indices: torch.Tensor | None,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    num_k_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass SM70 fused causal_conv1d (W=4, SiLU) + conv_state update + post_conv_prep."""
+    if _loaded is None:
+        available()
+    L = mixed_qkv.shape[0]
+    H = num_k_heads
+    HV = A_log.shape[0]
+    dev = mixed_qkv.device
+    q_out = torch.empty((L, H, 128), dtype=torch.float16, device=dev)
+    k_out = torch.empty((L, H, 128), dtype=torch.float16, device=dev)
+    v_out = torch.empty((L, HV, 128), dtype=torch.float16, device=dev)
+    g_out = torch.empty((L, HV), dtype=torch.float32, device=dev)
+    beta_out = torch.empty((L, HV), dtype=torch.float32, device=dev)
+    if L == 0:
+        return q_out, k_out, v_out, g_out, beta_out
+
+    if query_start_loc.dtype != torch.int32 or not query_start_loc.is_contiguous():
+        query_start_loc = query_start_loc.to(torch.int32).contiguous()
+    if chunk_indices is None:
+        from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
+
+        chunk_indices = prepare_chunk_indices(query_start_loc, 64)
+    if chunk_indices.dtype != torch.int32 or not chunk_indices.is_contiguous():
+        chunk_indices = chunk_indices.to(torch.int32).contiguous()
+    if cache_indices is not None and (cache_indices.dtype != torch.int32 or not cache_indices.is_contiguous()):
+        cache_indices = cache_indices.to(torch.int32).contiguous()
+    if has_initial_state is not None and not has_initial_state.is_contiguous():
+        has_initial_state = has_initial_state.contiguous()
+    if not conv_w.is_contiguous():
+        conv_w = conv_w.contiguous()
+    if conv_b is not None and not conv_b.is_contiguous():
+        conv_b = conv_b.contiguous()
+    if A_log.dtype != torch.float32 or not A_log.is_contiguous():
+        A_log = A_log.to(torch.float32).contiguous()
+    if not dt_bias.is_contiguous():
+        dt_bias = dt_bias.contiguous()
+
+    torch.ops._attpatt_v100_ops.fused_conv1d_post_conv_prefill_fp16(
+        mixed_qkv,
+        conv_w,
+        conv_b,
+        conv_state,
+        has_initial_state,
+        cache_indices,
+        query_start_loc,
+        chunk_indices,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        q_out,
+        k_out,
+        v_out,
+        g_out,
+        beta_out,
+    )
+    return q_out, k_out, v_out, g_out, beta_out
+
+
 def gdn_chunk_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -581,6 +714,8 @@ def gdn_chunk_prefill(
         if output_final_state
         else None
     )
+    need_f16 = q.size(0) * q.size(1) * H * 320
+    scratch_f16 = _get_gdn_prefill_scratch(q.device, need_f16)
 
     torch.ops._attpatt_v100_ops.gdn_chunk_prefill_fp16(
         q,
@@ -594,6 +729,7 @@ def gdn_chunk_prefill(
         chunk_offsets,
         out,
         final_state,
+        scratch_f16,
         float(scale),
     )
     if core_attn_out is not None and out.data_ptr() != core_attn_out.data_ptr():
@@ -603,10 +739,28 @@ def gdn_chunk_prefill(
 
 
 def sw_prefill_enabled(device=None) -> bool:
-    """True when SM70 Volta HMMA paged causal sliding-window / softcap prefill is enabled."""
+    """True when SM70 Volta HMMA paged causal full / sliding-window / softcap prefill is enabled."""
     if os.environ.get("ATTPATT_V100_SW_PREFILL", "1") == "0":
         return False
     return is_sm70(device) and available() and hasattr(torch.ops._attpatt_v100_ops, "sw_prefill_fp16")
+
+
+def sw_prefill_full_enabled(device=None) -> bool:
+    """True when full-causal D in {128, 256, 512} prefill routes to SM70 paged sw_prefill_fp16 (zero gather)."""
+    if os.environ.get("ATTPATT_V100_SW_PREFILL_FULL", "1") == "0":
+        return False
+    return sw_prefill_enabled(device)
+
+
+def fused_norm_rope_enabled(device=None) -> bool:
+    """True when SM70 fused RMSNorm / post-add-pre-RMSNorm / QK-Norm+RoPE ops are enabled."""
+    if os.environ.get("ATTPATT_V100_FUSED_NORM_ROPE", "1") == "0":
+        return False
+    return (
+        is_sm70(device)
+        and available()
+        and hasattr(torch.ops._attpatt_v100_ops, "fused_qkv_norm_rope_fp16")
+    )
 
 
 def sw_prefill(
@@ -646,14 +800,14 @@ def prefill_gemm(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Zero-table SM70 cuBLASLt prefill GEMM (M >= 512, FP16 I/O, strict FP32 accum); None on fallback."""
+    """Zero-table SM70 cuBLASLt GEMM (M >= 512 or 129 <= M <= 192 with N >= 12288, FP32 accum); None on fallback."""
     if _loaded is None:
         available()
     if not _loaded or not hasattr(torch.ops._attpatt_v100_ops, "prefill_gemm_fp16"):
         return None
     N, K = weight.shape
     M = x.numel() // K
-    if M < 512 or (N & 7) != 0 or (K & 7) != 0:
+    if (M < 512 and not (129 <= M <= 192 and N >= 12288)) or (N & 7) != 0 or (K & 7) != 0:
         return None
     y = torch.empty((*x.shape[:-1], N), dtype=torch.float16, device=x.device)
     ok = torch.ops._attpatt_v100_ops.prefill_gemm_fp16(x.view(M, K), weight, bias, y.view(M, N))
@@ -665,5 +819,6 @@ def _reset_for_tests() -> None:
     _gemm_ws_f32.clear()
     _attn_scratch_f32.clear()
     _sample_scratch_i32.clear()
+    _gdn_ws_f16.clear()
     _attn_locked.clear()
     _retired.clear()

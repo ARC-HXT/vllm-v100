@@ -152,6 +152,23 @@ class Qwen3Attention(nn.Module):
         )
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
+        self._use_sm70_fused_qk_rope = False
+        if (
+            dual_chunk_attention_config is None
+            and self.head_dim in (64, 128, 256, 512)
+        ):
+            from vllm.attpatt_v100 import ops as _v100_ops
+            from vllm.model_executor.layers.rotary_embedding.base import (
+                RotaryEmbedding,
+            )
+
+            if (
+                _v100_ops.fused_norm_rope_enabled()
+                and isinstance(self.rotary_emb, RotaryEmbedding)
+                and type(self.rotary_emb).forward_cuda is RotaryEmbedding.forward_cuda
+                and not getattr(self.rotary_emb, "is_mrope", False)
+            ):
+                self._use_sm70_fused_qk_rope = True
 
     def forward(
         self,
@@ -159,6 +176,32 @@ class Qwen3Attention(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
+        if (
+            self._use_sm70_fused_qk_rope
+            and qkv.dtype == torch.float16
+            and qkv.ndim == 2
+            and positions.ndim == 1
+            and positions.dtype == torch.int64
+        ):
+            torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.q_size,
+                self.kv_size,
+                self.head_dim,
+                self.rotary_emb.rotary_dim,
+                self.q_norm.variance_epsilon,
+                False,
+                self.rotary_emb.is_neox_style,
+                False,
+            )
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            attn_output = self.attn(q, k, v)
+            output, _ = self.o_proj(attn_output)
+            return output
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         # Add qk-norm
         q_by_head = q.view(*q.shape[:-1], q.shape[-1] // self.head_dim, self.head_dim)

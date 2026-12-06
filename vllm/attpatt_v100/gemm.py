@@ -40,12 +40,15 @@ import torch.nn.functional as F
 from vllm.attpatt_v100 import gemm_lt as lt
 from vllm.attpatt_v100 import gemm_triton as tri
 from vllm.attpatt_v100.gemm_catalog import (
+    LEGACY_SHAPES,
     configured_shapes,
     default_cache_dir,
     write_catalogue,
 )
 
-ON_SHAPES = configured_shapes()  # (K, N, bias), legacy plus offline-accepted shapes
+# Only parse Layer-2 offline catalogue shapes.json when ATTPATT_V100_GEMM=1 is enabled;
+# avoids spurious legacy-v1 catalogue warnings on pure Layer-1 zero-table runs.
+ON_SHAPES = configured_shapes() if os.environ.get("ATTPATT_V100_GEMM") == "1" else LEGACY_SHAPES
 # vLLM 0.19 default capture sizes when max_cudagraph_capture_size = 512 (vllm/config/vllm.py:1418-1443;
 # max = min(max_num_seqs * 2, 512) = 512 for the production max_num_seqs 256)
 CAPTURE_MS = [1, 2, 4] + list(range(8, 256, 8)) + list(range(256, 513, 16))
@@ -462,9 +465,10 @@ def gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
         if (x.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0
                 and _v100_ops.skinny_gemm_eligible(M=M, N=N, K=K, is_fp16=True, is_contiguous=True)):
             return _v100_ops.skinny_gemm(x, weight, bias)
-        if (M >= 512 and (N & 7) == 0 and (K & 7) == 0
+        if ((M >= 512 or (129 <= M <= 192 and N >= 12288))
+                and (N & 7) == 0 and (K & 7) == 0
                 and x.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0
-                and not torch.cuda.is_current_stream_capturing()):
+                and (M < 512 or not torch.cuda.is_current_stream_capturing())):
             out = _v100_ops.prefill_gemm(x, weight, bias)
             if out is not None:
                 return out

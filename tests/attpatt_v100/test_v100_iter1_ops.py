@@ -44,31 +44,40 @@ def test_streamk_workspace_sizing_bounded_independent_of_vocab():
     # Wave-balanced M=1 RPT=4 for N=6144 -> 384 CTAs -> sk=1 -> 0 workspace floats
     assert ops.skinny_gemm_split_k(1, 6144, 4096) == 1
     assert ops.skinny_gemm_workspace_floats(1, 6144, 4096) == 0
-    # Stream-K regime (M=5..128) is bounded <= 2.62M floats (10 MiB) even for 262k vocab!
-    assert ops.skinny_gemm_workspace_floats(16, 262144, 4096) == 240 * 2 * 16 * 128
-    assert ops.skinny_gemm_workspace_floats(32, 262144, 4096) == 160 * 2 * 32 * 128
-    assert ops.skinny_gemm_workspace_floats(48, 262144, 4096) == 160 * 2 * 48 * 128
-    assert ops.skinny_gemm_workspace_floats(64, 262144, 4096) == 160 * 2 * 64 * 128
-    assert ops.skinny_gemm_workspace_floats(128, 262144, 4096) == 160 * 2 * 64 * 128
+    # Stream-K regime (M=5..128) is bounded <= 2.62M floats + 256-word lock header (~10 MiB) even for 262k vocab!
+    assert ops.skinny_gemm_workspace_floats(16, 262144, 4096) == 256 + 160 * 2 * 16 * 128
+    assert ops.skinny_gemm_workspace_floats(32, 262144, 4096) == 256 + 160 * 2 * 32 * 128
+    assert ops.skinny_gemm_workspace_floats(48, 262144, 4096) == 256 + 160 * 2 * 64 * 128
+    assert ops.skinny_gemm_workspace_floats(64, 262144, 4096) == 256 + 160 * 2 * 64 * 128
+    assert ops.skinny_gemm_workspace_floats(128, 262144, 4096) == 256 + 160 * 2 * 64 * 128
 
 
 @pytest.mark.cpu
 def test_v100_iter2_switches_respect_off_and_non_sm70(monkeypatch):
     # Env switches OFF must strictly disable each SM70 op path
     monkeypatch.setenv("ATTPATT_V100_GDN_PREFILL", "0")
+    monkeypatch.setenv("ATTPATT_V100_GDN_FUSED_CONV", "0")
     monkeypatch.setenv("ATTPATT_V100_SW_PREFILL", "0")
+    monkeypatch.setenv("ATTPATT_V100_SW_PREFILL_FULL", "0")
+    monkeypatch.setenv("ATTPATT_V100_FUSED_NORM_ROPE", "0")
     monkeypatch.setenv("ATTPATT_V100_FUSED_SAMPLE", "0")
     monkeypatch.setenv("ATTPATT_V100_SKINNY_GEMM", "0")
     monkeypatch.setenv("ATTPATT_V100_MOE", "0")
     assert ops.gdn_prefill_enabled() is False
+    assert ops.fused_conv1d_post_conv_prefill_enabled() is False
     assert ops.sw_prefill_enabled() is False
+    assert ops.sw_prefill_full_enabled() is False
+    assert ops.fused_norm_rope_enabled() is False
     assert ops.sample_topk_available() is False
     assert ops.skinny_gemm_enabled() is False
     assert ops.moe_enabled() is False
 
     # Even with env switches ON, non-SM70 devices (e.g., SM75/SM80/SM90) must stay disabled
     monkeypatch.setenv("ATTPATT_V100_GDN_PREFILL", "1")
+    monkeypatch.setenv("ATTPATT_V100_GDN_FUSED_CONV", "1")
     monkeypatch.setenv("ATTPATT_V100_SW_PREFILL", "1")
+    monkeypatch.setenv("ATTPATT_V100_SW_PREFILL_FULL", "1")
+    monkeypatch.setenv("ATTPATT_V100_FUSED_NORM_ROPE", "1")
     monkeypatch.setenv("ATTPATT_V100_FUSED_SAMPLE", "1")
     monkeypatch.setenv("ATTPATT_V100_SKINNY_GEMM", "1")
     monkeypatch.setenv("ATTPATT_V100_MOE", "1")
@@ -76,7 +85,10 @@ def test_v100_iter2_switches_respect_off_and_non_sm70(monkeypatch):
         ops, "available", return_value=True
     ):
         assert ops.gdn_prefill_enabled() is False
+        assert ops.fused_conv1d_post_conv_prefill_enabled() is False
         assert ops.sw_prefill_enabled() is False
+        assert ops.sw_prefill_full_enabled() is False
+        assert ops.fused_norm_rope_enabled() is False
         assert ops.sample_topk_available() is False
         assert ops.skinny_gemm_enabled() is False
         assert ops.moe_enabled() is False
@@ -216,7 +228,7 @@ def test_sm70_skinny_gemm_streamk_parity_gpu():
     import torch.nn.functional as F
 
     torch.manual_seed(0)
-    for M in (1, 4, 16, 32, 48, 64, 96):
+    for M in (96, 64, 48, 32, 16, 4, 1, 16, 32, 64):
         for N, K in ((2560, 2560), (4096, 12288), (3075, 1032)):
             for bias_on in (False, True):
                 x = torch.randn(M, K, dtype=torch.float16, device="cuda") * 0.2
@@ -239,8 +251,8 @@ def test_sm70_prefill_gemm_and_sw_prefill_parity_gpu():
     import torch.nn.functional as F
 
     torch.manual_seed(0)
-    # 1. cuBLASLt prefill GEMM (M >= 512, bias on/off)
-    for M, N, K, bias_on in ((512, 4096, 4096, False), (1024, 6144, 4096, True)):
+    # 1. cuBLASLt prefill & mid-M GEMM (M >= 512 and 129 <= M <= 192 with N >= 12288, bias on/off)
+    for M, N, K, bias_on in ((160, 18432, 2560, False), (512, 4096, 4096, False), (1024, 6144, 4096, True)):
         x = torch.randn(M, K, dtype=torch.float16, device="cuda") * 0.1
         w = torch.randn(N, K, dtype=torch.float16, device="cuda") * 0.1
         b = torch.randn(N, dtype=torch.float16, device="cuda") * 0.1 if bias_on else None
@@ -252,8 +264,8 @@ def test_sm70_prefill_gemm_and_sw_prefill_parity_gpu():
             (cb.float() - ref).abs().max().item() * 2.0, 1e-2
         )
 
-    # 2. SW prefill (D=128/256, sliding window + softcap)
-    for D, Hq, Hkv, win, cap in ((128, 8, 2, 128, 50.0), (256, 8, 4, 256, 30.0)):
+    # 2. SW prefill (D=128/256/512, sliding window + softcap)
+    for D, Hq, Hkv, win, cap in ((128, 8, 2, 128, 50.0), (256, 8, 4, 256, 30.0), (512, 8, 2, 0, 0.0)):
         L, page = 256, 16
         q = torch.randn(L, Hq, D, dtype=torch.float16, device="cuda") * 0.2
         kc = torch.randn(L // page, page, Hkv, D, dtype=torch.float16, device="cuda") * 0.2
@@ -269,7 +281,7 @@ def test_sm70_prefill_gemm_and_sw_prefill_parity_gpu():
         v = vc[bt[0, idx // page], idx % page].float()
         qi = idx[:, None]
         ki = idx[None, :]
-        mask = (ki <= qi) & (ki >= qi - win + 1)
+        mask = (ki <= qi) if win == 0 else ((ki <= qi) & (ki >= qi - win + 1))
         G = Hq // Hkv
         for h in range(Hq):
             s = torch.matmul(q[:, h].float(), k[:, h // G, :].T) * scale

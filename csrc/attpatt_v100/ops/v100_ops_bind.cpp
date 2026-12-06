@@ -17,6 +17,7 @@ at::Tensor moe_decode_fp16(
     const at::Tensor& w2,
     const at::Tensor& topk_weights,
     const at::Tensor& topk_ids,
+    const c10::optional<at::Tensor>& expert_map,
     at::Tensor& inter,
     at::Tensor& cache3,
     at::Tensor& scratch_i32,
@@ -78,7 +79,27 @@ void gdn_chunk_prefill_fp16(
     const c10::optional<at::Tensor>& chunk_offsets,
     at::Tensor& out,
     const c10::optional<at::Tensor>& final_state,
+    const c10::optional<at::Tensor>& scratch_f16,
     double scale);
+
+void fused_conv1d_post_conv_prefill_fp16(
+    const at::Tensor& mixed_qkv,
+    const at::Tensor& conv_w,
+    const c10::optional<at::Tensor>& conv_b,
+    at::Tensor& conv_state,
+    const c10::optional<at::Tensor>& has_initial_state,
+    const c10::optional<at::Tensor>& cache_indices,
+    const at::Tensor& query_start_loc,
+    const at::Tensor& chunk_indices,
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& A_log,
+    const at::Tensor& dt_bias,
+    at::Tensor& q_out,
+    at::Tensor& k_out,
+    at::Tensor& v_out,
+    at::Tensor& g_out,
+    at::Tensor& beta_out);
 
 void sw_prefill_fp16(
     const at::Tensor& q,
@@ -99,13 +120,111 @@ bool prefill_gemm_fp16(
     const c10::optional<at::Tensor>& bias,
     at::Tensor& y);
 
+at::Tensor rmsnorm_fp16(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    double eps,
+    bool unit_offset);
+
+void fused_add_rmsnorm_fp16(
+    at::Tensor& x,
+    at::Tensor& residual,
+    const at::Tensor& weight,
+    double eps,
+    bool unit_offset);
+
+std::tuple<at::Tensor, at::Tensor> fused_post_add_pre_rmsnorm_fp16(
+    const at::Tensor& x,
+    const at::Tensor& residual,
+    const at::Tensor& w_post,
+    const at::Tensor& w_pre,
+    double eps,
+    bool unit_offset);
+
+void fused_qkv_norm_rope_fp16(
+    at::Tensor& qkv,
+    const c10::optional<at::Tensor>& q_w,
+    const c10::optional<at::Tensor>& k_w,
+    const at::Tensor& positions,
+    const at::Tensor& cos_sin_cache,
+    int64_t q_size,
+    int64_t kv_size,
+    int64_t head_dim,
+    int64_t rotary_dim,
+    double eps,
+    bool unit_offset,
+    bool is_neox,
+    bool has_v_norm);
+
+at::Tensor fused_post_add_scale_rmsnorm_fp16(
+    const at::Tensor& x,
+    const at::Tensor& residual,
+    const at::Tensor& w_post,
+    const c10::optional<at::Tensor>& scale_opt,
+    double eps,
+    bool unit_offset);
+
+std::tuple<at::Tensor, at::Tensor> fused_post_add_scale_pre_rmsnorm_fp16(
+    const at::Tensor& x,
+    const at::Tensor& residual,
+    const at::Tensor& w_post,
+    const at::Tensor& w_pre,
+    const at::Tensor& scale,
+    double eps,
+    bool unit_offset);
+
+void fused_gdn_gated_rmsnorm_fp16(
+    const at::Tensor& x,
+    const at::Tensor& z,
+    const at::Tensor& weight,
+    at::Tensor& out,
+    double eps,
+    int64_t num_v_heads,
+    int64_t head_v_dim,
+    bool norm_before_gate,
+    bool is_silu);
+
+inline at::Tensor rmsnorm_fp16_meta(
+    const at::Tensor& x, const at::Tensor&, double, bool) {
+  return at::empty_like(x);
+}
+
+inline void fused_add_rmsnorm_fp16_meta(
+    at::Tensor&, at::Tensor&, const at::Tensor&, double, bool) {}
+
+inline std::tuple<at::Tensor, at::Tensor> fused_post_add_pre_rmsnorm_fp16_meta(
+    const at::Tensor& x, const at::Tensor& residual, const at::Tensor&, const at::Tensor&, double, bool) {
+  return {at::empty_like(x), at::empty_like(residual)};
+}
+
+inline void fused_qkv_norm_rope_fp16_meta(
+    at::Tensor&, const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&,
+    const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t,
+    double, bool, bool, bool) {}
+
+inline at::Tensor fused_post_add_scale_rmsnorm_fp16_meta(
+    const at::Tensor& x, const at::Tensor&, const at::Tensor&,
+    const c10::optional<at::Tensor>&, double, bool) {
+  return at::empty_like(x);
+}
+
+inline std::tuple<at::Tensor, at::Tensor> fused_post_add_scale_pre_rmsnorm_fp16_meta(
+    const at::Tensor& x, const at::Tensor& residual, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, double, bool) {
+  return {at::empty_like(x), at::empty_like(residual)};
+}
+
+inline void fused_gdn_gated_rmsnorm_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&,
+    double, int64_t, int64_t, bool, bool) {}
+
 }  // namespace attpatt_v100
 
 TORCH_LIBRARY(_attpatt_v100_ops, m) {
   m.def(
       "moe_decode_fp16(Tensor x, Tensor w1, Tensor w2, Tensor topk_weights, "
-      "Tensor topk_ids, Tensor(a!) inter, Tensor(b!) cache3, Tensor(c!) scratch_i32, "
-      "Tensor(d!) out) -> Tensor");
+      "Tensor topk_ids, Tensor? expert_map, Tensor(a!) inter, Tensor(b!) cache3, "
+      "Tensor(c!) scratch_i32, Tensor(d!) out) -> Tensor");
   m.def(
       "skinny_gemm_fp16(Tensor x, Tensor w, Tensor? bias, Tensor(a!) ws, "
       "Tensor(b!) y) -> Tensor");
@@ -123,13 +242,42 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
   m.def(
       "gdn_chunk_prefill_fp16(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
       "Tensor? initial_state, Tensor? cu_seqlens, Tensor? chunk_indices, "
-      "Tensor? chunk_offsets, Tensor(a!) out, Tensor(b!)? final_state, float scale) -> ()");
+      "Tensor? chunk_offsets, Tensor(a!) out, Tensor(b!)? final_state, "
+      "Tensor? scratch_f16, float scale) -> ()");
+  m.def(
+      "fused_conv1d_post_conv_prefill_fp16(Tensor mixed_qkv, Tensor conv_w, Tensor? conv_b, "
+      "Tensor(a!) conv_state, Tensor? has_initial_state, Tensor? cache_indices, "
+      "Tensor query_start_loc, Tensor chunk_indices, Tensor a, Tensor b, "
+      "Tensor A_log, Tensor dt_bias, Tensor(b!) q_out, Tensor(c!) k_out, "
+      "Tensor(d!) v_out, Tensor(e!) g_out, Tensor(f!) beta_out) -> ()");
   m.def(
       "sw_prefill_fp16(Tensor q, Tensor k_cache, Tensor v_cache, Tensor(a!) out, "
       "Tensor block_table, Tensor cu_seqlens_q, Tensor seqused_k, "
       "int max_seqlen_q, float scale, int window, float softcap) -> ()");
   m.def(
       "prefill_gemm_fp16(Tensor x, Tensor w, Tensor? bias, Tensor(a!) y) -> bool");
+  m.def(
+      "rmsnorm_fp16(Tensor x, Tensor weight, float eps, bool unit_offset) -> Tensor");
+  m.def(
+      "fused_add_rmsnorm_fp16(Tensor(a!) x, Tensor(b!) residual, Tensor weight, "
+      "float eps, bool unit_offset) -> ()");
+  m.def(
+      "fused_post_add_pre_rmsnorm_fp16(Tensor x, Tensor residual, Tensor w_post, "
+      "Tensor w_pre, float eps, bool unit_offset) -> (Tensor, Tensor)");
+  m.def(
+      "fused_qkv_norm_rope_fp16(Tensor(a!) qkv, Tensor? q_w, Tensor? k_w, "
+      "Tensor positions, Tensor cos_sin_cache, int q_size, int kv_size, "
+      "int head_dim, int rotary_dim, float eps, bool unit_offset, "
+      "bool is_neox, bool has_v_norm) -> ()");
+  m.def(
+      "fused_post_add_scale_rmsnorm_fp16(Tensor x, Tensor residual, Tensor w_post, "
+      "Tensor? scale_opt, float eps, bool unit_offset) -> Tensor");
+  m.def(
+      "fused_post_add_scale_pre_rmsnorm_fp16(Tensor x, Tensor residual, Tensor w_post, "
+      "Tensor w_pre, Tensor scale, float eps, bool unit_offset) -> (Tensor, Tensor)");
+  m.def(
+      "fused_gdn_gated_rmsnorm_fp16(Tensor x, Tensor z, Tensor weight, Tensor(a!) out, "
+      "float eps, int num_v_heads, int head_v_dim, bool norm_before_gate, bool is_silu) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
@@ -138,8 +286,26 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
   m.impl("decode_attn_fp16", &attpatt_v100::decode_attn_fp16);
   m.impl("fused_sample_topk_fp16", &attpatt_v100::fused_sample_topk_fp16);
   m.impl("gdn_chunk_prefill_fp16", &attpatt_v100::gdn_chunk_prefill_fp16);
+  m.impl("fused_conv1d_post_conv_prefill_fp16", &attpatt_v100::fused_conv1d_post_conv_prefill_fp16);
   m.impl("sw_prefill_fp16", &attpatt_v100::sw_prefill_fp16);
   m.impl("prefill_gemm_fp16", &attpatt_v100::prefill_gemm_fp16);
+  m.impl("rmsnorm_fp16", &attpatt_v100::rmsnorm_fp16);
+  m.impl("fused_add_rmsnorm_fp16", &attpatt_v100::fused_add_rmsnorm_fp16);
+  m.impl("fused_post_add_pre_rmsnorm_fp16", &attpatt_v100::fused_post_add_pre_rmsnorm_fp16);
+  m.impl("fused_qkv_norm_rope_fp16", &attpatt_v100::fused_qkv_norm_rope_fp16);
+  m.impl("fused_post_add_scale_rmsnorm_fp16", &attpatt_v100::fused_post_add_scale_rmsnorm_fp16);
+  m.impl("fused_post_add_scale_pre_rmsnorm_fp16", &attpatt_v100::fused_post_add_scale_pre_rmsnorm_fp16);
+  m.impl("fused_gdn_gated_rmsnorm_fp16", &attpatt_v100::fused_gdn_gated_rmsnorm_fp16);
+}
+
+TORCH_LIBRARY_IMPL(_attpatt_v100_ops, Meta, m) {
+  m.impl("rmsnorm_fp16", &attpatt_v100::rmsnorm_fp16_meta);
+  m.impl("fused_add_rmsnorm_fp16", &attpatt_v100::fused_add_rmsnorm_fp16_meta);
+  m.impl("fused_post_add_pre_rmsnorm_fp16", &attpatt_v100::fused_post_add_pre_rmsnorm_fp16_meta);
+  m.impl("fused_qkv_norm_rope_fp16", &attpatt_v100::fused_qkv_norm_rope_fp16_meta);
+  m.impl("fused_post_add_scale_rmsnorm_fp16", &attpatt_v100::fused_post_add_scale_rmsnorm_fp16_meta);
+  m.impl("fused_post_add_scale_pre_rmsnorm_fp16", &attpatt_v100::fused_post_add_scale_pre_rmsnorm_fp16_meta);
+  m.impl("fused_gdn_gated_rmsnorm_fp16", &attpatt_v100::fused_gdn_gated_rmsnorm_fp16_meta);
 }
 
 #ifdef ATTPATT_V100_CMAKE_EXT

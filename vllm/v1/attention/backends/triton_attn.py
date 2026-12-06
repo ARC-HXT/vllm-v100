@@ -855,6 +855,30 @@ class TritonAttentionImpl(AttentionImpl):
                         kv_quant_mode=self._kv_quant_mode, k_scale_cache=k_scale_cache, v_scale_cache=v_scale_cache,
                         chunk_lookback=self.chunk_lookback, use_td=self.use_td,
                         mm_prefix_clamp_sliding_window=getattr(layer, "mm_prefix_clamp_sliding_window", False))
+                if (
+                    max_seqlen_q >= 128
+                    and query.dtype == torch.float16
+                    and query.shape[2] in (128, 256, 512)
+                    and window is not None
+                    and self.alibi_slopes is None
+                    and self.sinks is None
+                ):
+                    from vllm.attpatt_v100 import ops as _attpatt_ops
+                    if _attpatt_ops.sw_prefill_full_enabled(query.device):
+                        _attpatt_ops.sw_prefill(
+                            query[nd:num_actual_tokens],
+                            key_cache,
+                            value_cache,
+                            output[nd:num_actual_tokens],
+                            block_table[nd:] if nd > 0 else block_table,
+                            (cu_seqlens_q[nd:] - nd) if nd > 0 else cu_seqlens_q,
+                            seqused_k[nd:] if nd > 0 else seqused_k,
+                            max_seqlen_q,
+                            self.scale,
+                            window=window,
+                            softcap=float(self.logits_soft_cap or 0.0),
+                        )
+                        return output
                 _attpatt_prefill(query, key_cache, value_cache, output, block_table, qsl_cpu, seq_lens_cpu, nd,
                                  qsl_cpu.shape[0] - 1, self.scale, **_attpatt_kw)
                 return output
@@ -874,7 +898,7 @@ class TritonAttentionImpl(AttentionImpl):
                 and window is not None
                 and (window > 0 or (self.logits_soft_cap or 0.0) > 0.0)
                 and query.dtype == torch.float16
-                and query.shape[2] in (128, 256)
+                and query.shape[2] in (128, 256, 512)
                 and self.alibi_slopes is None
                 and self.sinks is None
             ):

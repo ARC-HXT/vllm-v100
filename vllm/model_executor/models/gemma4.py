@@ -539,6 +539,20 @@ class Gemma4Attention(nn.Module):
             mm_prefix_clamp_sliding_window=self.is_sliding,
             prefix=f"{prefix}.attn",
         )
+        self._use_sm70_fused_qk_rope = False
+        if self.head_dim in (64, 128, 256, 512):
+            from vllm.attpatt_v100 import ops as _v100_ops
+            from vllm.model_executor.layers.rotary_embedding.base import (
+                RotaryEmbedding,
+            )
+
+            if (
+                _v100_ops.fused_norm_rope_enabled()
+                and isinstance(self.rotary_emb, RotaryEmbedding)
+                and type(self.rotary_emb).forward_cuda is RotaryEmbedding.forward_cuda
+                and not getattr(self.rotary_emb, "is_mrope", False)
+            ):
+                self._use_sm70_fused_qk_rope = True
 
     def forward(
         self,
@@ -549,29 +563,76 @@ class Gemma4Attention(nn.Module):
         if self.is_kv_shared_layer:
             # Shared KV: only Q is projected; K/V come from the target layer.
             q, _ = self.q_proj(hidden_states)
-            q = q.unflatten(-1, (self.num_heads, self.head_dim))
-            q = self.q_norm(q)
-            q = q.flatten(-2, -1)
-            q, _ = self.rotary_emb(positions, q, None)
+            if (
+                self._use_sm70_fused_qk_rope
+                and q.dtype == torch.float16
+                and q.ndim == 2
+                and positions.ndim == 1
+                and positions.dtype == torch.int64
+            ):
+                torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
+                    q,
+                    self.q_norm.weight,
+                    None,
+                    positions,
+                    self.rotary_emb.cos_sin_cache,
+                    q.shape[1],
+                    0,
+                    self.head_dim,
+                    self.rotary_emb.rotary_dim,
+                    self.q_norm.variance_epsilon,
+                    False,
+                    self.rotary_emb.is_neox_style,
+                    False,
+                )
+            else:
+                q = q.unflatten(-1, (self.num_heads, self.head_dim))
+                q = self.q_norm(q)
+                q = q.flatten(-2, -1)
+                q, _ = self.rotary_emb(positions, q, None)
             attn_output = self.attn(q, None, None)
         else:
             # For k_eq_v, K weights are loaded into both K and V slots of
             # qkv_proj, so V == K automatically.
             qkv, _ = self.qkv_proj(hidden_states)
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            if (
+                self._use_sm70_fused_qk_rope
+                and qkv.dtype == torch.float16
+                and qkv.ndim == 2
+                and positions.ndim == 1
+                and positions.dtype == torch.int64
+            ):
+                torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
+                    qkv,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    positions,
+                    self.rotary_emb.cos_sin_cache,
+                    self.q_size,
+                    self.kv_size,
+                    self.head_dim,
+                    self.rotary_emb.rotary_dim,
+                    self.q_norm.variance_epsilon,
+                    False,
+                    self.rotary_emb.is_neox_style,
+                    True,
+                )
+                q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            else:
+                q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-            q = q.unflatten(-1, (self.num_heads, self.head_dim))
-            q = self.q_norm(q)
-            q = q.flatten(-2, -1)
+                q = q.unflatten(-1, (self.num_heads, self.head_dim))
+                q = self.q_norm(q)
+                q = q.flatten(-2, -1)
 
-            k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
-            k = self.k_norm(k)
-            k = k.flatten(-2, -1)
-            q, k = self.rotary_emb(positions, q, k)
+                k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
+                k = self.k_norm(k)
+                k = k.flatten(-2, -1)
+                q, k = self.rotary_emb(positions, q, k)
 
-            v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
-            v = self.v_norm(v)
-            v = v.flatten(-2, -1)
+                v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
+                v = self.v_norm(v)
+                v = v.flatten(-2, -1)
             attn_output = self.attn(q, k, v)
 
         output, _ = self.o_proj(attn_output)
@@ -729,6 +790,11 @@ class Gemma4DecoderLayer(nn.Module):
 
         # Layer scalar (loaded from checkpoint) — applies to ALL text layers
         self.register_buffer("layer_scalar", torch.ones(1))
+        self._use_sm70_fused_norm = False
+        if self.hidden_size % 8 == 0:
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            self._use_sm70_fused_norm = _v100_ops.fused_norm_rope_enabled()
 
     def forward(
         self,
@@ -736,14 +802,31 @@ class Gemma4DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         per_layer_input: torch.Tensor | None = None,
+        pre_normed_hidden: torch.Tensor | None = None,
+        next_input_layernorm: RMSNorm | None = None,
         **kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # Gemma4 residual pattern:
         # 1. input_norm(x) → attn → post_attn_norm → ADD residual
         # 2. pre_ff_norm → mlp → post_ff_norm → ADD residual
         residual = hidden_states
+        use_sm70_norm = (
+            self._use_sm70_fused_norm
+            and residual.dtype == torch.float16
+            and residual.ndim == 2
+        )
 
-        hidden_states = self.input_layernorm(residual)
+        if pre_normed_hidden is not None:
+            hidden_states = pre_normed_hidden
+        elif use_sm70_norm:
+            hidden_states = torch.ops._attpatt_v100_ops.rmsnorm_fp16(
+                residual,
+                self.input_layernorm.weight,
+                self.input_layernorm.variance_epsilon,
+                False,
+            )
+        else:
+            hidden_states = self.input_layernorm(residual)
 
         hidden_states = self.self_attn(
             positions=positions,
@@ -751,12 +834,24 @@ class Gemma4DecoderLayer(nn.Module):
             **kwargs,
         )
 
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = hidden_states + residual
-        residual = hidden_states
+        if use_sm70_norm:
+            hidden_states, residual = (
+                torch.ops._attpatt_v100_ops.fused_post_add_pre_rmsnorm_fp16(
+                    hidden_states,
+                    residual,
+                    self.post_attention_layernorm.weight,
+                    self.pre_feedforward_layernorm.weight,
+                    self.post_attention_layernorm.variance_epsilon,
+                    False,
+                )
+            )
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = hidden_states + residual
+            residual = hidden_states
 
-        # MLP runs unconditionally (same inputs for MoE and non-MoE)
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
+            # MLP runs unconditionally (same inputs for MoE and non-MoE)
+            hidden_states = self.pre_feedforward_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
 
         if self.enable_moe_block:
@@ -775,8 +870,20 @@ class Gemma4DecoderLayer(nn.Module):
             # Combine MLP and MoE outputs
             hidden_states = hidden_states_1 + hidden_states_2
 
-        hidden_states = self.post_feedforward_layernorm(hidden_states)
-        hidden_states = hidden_states + residual
+        if use_sm70_norm:
+            hidden_states = (
+                torch.ops._attpatt_v100_ops.fused_post_add_scale_rmsnorm_fp16(
+                    hidden_states,
+                    residual,
+                    self.post_feedforward_layernorm.weight,
+                    None,
+                    self.post_feedforward_layernorm.variance_epsilon,
+                    False,
+                )
+            )
+        else:
+            hidden_states = self.post_feedforward_layernorm(hidden_states)
+            hidden_states = hidden_states + residual
 
         # Apply PLE (Per-Layer Embedding) if configured
         if per_layer_input is not None and self.per_layer_input_gate is not None:
@@ -786,6 +893,36 @@ class Gemma4DecoderLayer(nn.Module):
             gate = torch.nn.functional.gelu(gate, approximate="tanh")
             gated_per_layer = gate * per_layer_input
             per_layer_contribution = self.per_layer_projection(gated_per_layer)
+            if (
+                use_sm70_norm
+                and next_input_layernorm is not None
+                and next_input_layernorm.variance_epsilon
+                == self.post_per_layer_input_norm.variance_epsilon
+            ):
+                next_pre_normed, hidden_states = (
+                    torch.ops._attpatt_v100_ops.fused_post_add_scale_pre_rmsnorm_fp16(
+                        per_layer_contribution,
+                        hidden_states,
+                        self.post_per_layer_input_norm.weight,
+                        next_input_layernorm.weight,
+                        self.layer_scalar,
+                        self.post_per_layer_input_norm.variance_epsilon,
+                        False,
+                    )
+                )
+                return hidden_states, next_pre_normed
+            elif use_sm70_norm:
+                hidden_states = (
+                    torch.ops._attpatt_v100_ops.fused_post_add_scale_rmsnorm_fp16(
+                        per_layer_contribution,
+                        hidden_states,
+                        self.post_per_layer_input_norm.weight,
+                        self.layer_scalar,
+                        self.post_per_layer_input_norm.variance_epsilon,
+                        False,
+                    )
+                )
+                return hidden_states, None
             per_layer_contribution = self.post_per_layer_input_norm(
                 per_layer_contribution
             )
@@ -807,17 +944,26 @@ def _run_decoder_layers(
     **kwargs,
 ) -> torch.Tensor:
     """Run a slice of decoder layers with PLE extraction."""
-    residual = None
+    pre_normed = None
+    num_layers = len(decoder_layers)
     for idx, layer in enumerate(decoder_layers):
         layer_idx = idx + layer_idx_start
         layer_per_input = (
             per_layer_inputs[:, layer_idx, :] if per_layer_inputs is not None else None
         )
-        hidden_states, residual = layer(
+        next_ln = (
+            decoder_layers[idx + 1].input_layernorm
+            if idx + 1 < num_layers
+            and hasattr(decoder_layers[idx + 1], "input_layernorm")
+            else None
+        )
+        hidden_states, pre_normed = layer(
             positions,
             hidden_states,
-            residual,
+            None,
             per_layer_input=layer_per_input,
+            pre_normed_hidden=pre_normed,
+            next_input_layernorm=next_ln,
             **kwargs,
         )
     return hidden_states
@@ -1376,10 +1522,11 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             if "per_layer_inputs" in intermediate_tensors.tensors:
                 per_layer_inputs = intermediate_tensors["per_layer_inputs"]
         residual = None
+        pre_normed = None
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
-        for layer_idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer)
-        ):
+        active_layers = list(islice(self.layers, self.start_layer, self.end_layer))
+        num_active = len(active_layers)
+        for layer_idx, layer in enumerate(active_layers):
             # Extract the per-layer embedding for this specific layer
             if per_layer_inputs is not None:
                 actual_layer_idx = self.start_layer + layer_idx
@@ -1388,15 +1535,23 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
                 ]  # (num_tokens, per_layer_dim)
             else:
                 layer_per_input = None
-            hidden_states, residual = layer(
+            next_ln = (
+                active_layers[layer_idx + 1].input_layernorm
+                if layer_idx + 1 < num_active
+                and hasattr(active_layers[layer_idx + 1], "input_layernorm")
+                else None
+            )
+            hidden_states, pre_normed = layer(
                 positions,
                 hidden_states,
-                residual,
+                None,
                 per_layer_input=layer_per_input,
+                pre_normed_hidden=pre_normed,
+                next_input_layernorm=next_ln,
                 **kwargs,
             )
             self._maybe_add_hidden_state(
-                aux_hidden_states, layer_idx + 1, hidden_states, residual
+                aux_hidden_states, layer_idx + 1, hidden_states, None
             )
         if not get_pp_group().is_last_rank:
             tensors: dict[str, torch.Tensor] = {

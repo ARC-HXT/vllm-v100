@@ -1837,7 +1837,7 @@ def fused_experts_impl(
 
     M = num_tokens
 
-    # attpatt V100 Layer-1 zero-table CUDA MoE decode fast path (M=1..128, FP16 unquantized SiLU)
+    # attpatt V100 Layer-1 zero-table CUDA MoE + EP fast path (M=1..32768, TP & EP, FP16 unquantized SiLU)
     from vllm.attpatt_v100 import ops as _attpatt_ops
     if _attpatt_ops.moe_enabled() and _attpatt_ops.moe_eligible(
         M=M,
@@ -1855,7 +1855,9 @@ def fused_experts_impl(
         has_expert_map=(expert_map is not None),
         apply_router_weight_on_input=apply_router_weight_on_input,
     ):
-        return _attpatt_ops.moe_decode(hidden_states, w1, w2, topk_weights, topk_ids)
+        return _attpatt_ops.moe_decode(
+            hidden_states, w1, w2, topk_weights, topk_ids, expert_map=expert_map
+        )
 
     config_dtype = _get_config_dtype_str(
         use_fp8_w8a8=use_fp8_w8a8,
