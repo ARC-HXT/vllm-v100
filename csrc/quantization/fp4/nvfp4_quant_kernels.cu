@@ -105,28 +105,28 @@ __global__ void __launch_bounds__(512, VLLM_BLOCKS_PER_SM(512))
       if constexpr (PADDED_OUTPUT) {
         bool valid_output = (rowIdx < numRows) && (elem_idx < outputCols);
         if (valid_output) {
-          if constexpr (CVT_FP4_PACK16) {
-            int64_t outOffset = rowIdx * (outputCols / 8) + colIdx * 2;
-            uint64_t packed64 =
-                (uint64_t(out_val.hi) << 32) | uint64_t(out_val.lo);
-            reinterpret_cast<uint64_t*>(out)[outOffset >> 1] = packed64;
-          } else {
-            int64_t outOffset =
-                rowIdx * (outputCols / CVT_FP4_ELTS_PER_THREAD) + colIdx;
-            reinterpret_cast<fp4_packed_t*>(out)[outOffset] = out_val;
-          }
+#if CVT_FP4_PACK16
+          int64_t outOffset = rowIdx * (outputCols / 8) + colIdx * 2;
+          uint64_t packed64 =
+              (uint64_t(out_val.hi) << 32) | uint64_t(out_val.lo);
+          reinterpret_cast<uint64_t*>(out)[outOffset >> 1] = packed64;
+#else
+          int64_t outOffset =
+              rowIdx * (outputCols / CVT_FP4_ELTS_PER_THREAD) + colIdx;
+          reinterpret_cast<fp4_packed_t*>(out)[outOffset] = out_val;
+#endif
         }
       } else if (valid) {
         // #32520 fast path: input and output widths are identical, so avoid
         // the padded-output predicate and use the original address arithmetic.
-        if constexpr (CVT_FP4_PACK16) {
-          int64_t outOffset = rowIdx * (numCols / 8) + colIdx * 2;
-          uint64_t packed64 =
-              (uint64_t(out_val.hi) << 32) | uint64_t(out_val.lo);
-          reinterpret_cast<uint64_t*>(out)[outOffset >> 1] = packed64;
-        } else {
-          reinterpret_cast<fp4_packed_t*>(out)[inOffset] = out_val;
-        }
+#if CVT_FP4_PACK16
+        int64_t outOffset = rowIdx * (numCols / 8) + colIdx * 2;
+        uint64_t packed64 =
+            (uint64_t(out_val.hi) << 32) | uint64_t(out_val.lo);
+        reinterpret_cast<uint64_t*>(out)[outOffset >> 1] = packed64;
+#else
+        reinterpret_cast<fp4_packed_t*>(out)[inOffset] = out_val;
+#endif
       }
     }
   }
@@ -189,16 +189,16 @@ __global__ void __launch_bounds__(512, VLLM_BLOCKS_PER_SM(512))
               in_vec, global_scale, sf_out);
 
       if (rowIdx < numRows) {
-        if constexpr (CVT_FP4_PACK16) {
-          int64_t outOffset = rowIdx * (outputCols / 8) + colIdx * 2;
-          uint64_t packed64 =
-              (uint64_t(out_val.hi) << 32) | uint64_t(out_val.lo);
-          reinterpret_cast<uint64_t*>(out)[outOffset >> 1] = packed64;
-        } else {
-          int64_t outOffset =
-              rowIdx * (outputCols / CVT_FP4_ELTS_PER_THREAD) + colIdx;
-          out[outOffset] = out_val;
-        }
+#if CVT_FP4_PACK16
+        int64_t outOffset = rowIdx * (outputCols / 8) + colIdx * 2;
+        uint64_t packed64 =
+            (uint64_t(out_val.hi) << 32) | uint64_t(out_val.lo);
+        reinterpret_cast<uint64_t*>(out)[outOffset >> 1] = packed64;
+#else
+        int64_t outOffset =
+            rowIdx * (outputCols / CVT_FP4_ELTS_PER_THREAD) + colIdx;
+        out[outOffset] = out_val;
+#endif
       }
     }
   }

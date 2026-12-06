@@ -44,6 +44,53 @@ from vllm.v1.attention.ops.triton_unified_attention import (
     MAX_3D_QUERY_LEN,
     unified_attention,
 )
+import os as _os
+_attpatt_v100_decode = None
+_attpatt_v100_reserve = None
+_attpatt_decode_dims = (128,)
+_attpatt_decode_groups = (4,)  # query heads per KV head the decode kernel serves
+_attpatt_decode_softcap = False  # whether it applies a logit softcap
+if _os.environ.get("ATTPATT_V100_DECODE") == "1":  # attpatt V100 decode patch
+    if _os.environ.get("ATTPATT_V100_SPLIT") == "1":  # attpatt V100 decode patch: split-KV kernel
+        # auto: precompiled CUDA AOT for G<=4 + Triton Volta HMMA for G>=5;
+        # rollback switches: ATTPATT_V100_SPLIT_IMPL=triton or =cuda (legacy JIT)
+        _attpatt_split_impl = _os.environ.get("ATTPATT_V100_SPLIT_IMPL", "auto")
+        if _attpatt_split_impl == "cuda":
+            from vllm.attpatt_v100 import decode_attention_split as _attpatt_split_mod
+        elif _attpatt_split_impl == "triton":
+            from vllm.attpatt_v100 import decode_attention_triton as _attpatt_split_mod
+        else:
+            from vllm.attpatt_v100 import ops as _attpatt_split_mod
+            if not _attpatt_split_mod.available():
+                from vllm.attpatt_v100 import decode_attention_triton as _attpatt_split_mod
+        _attpatt_decode_dims = _attpatt_split_mod.SUPPORTED_HEAD_DIMS
+        _attpatt_decode_groups = _attpatt_split_mod.SUPPORTED_GROUPS
+        _attpatt_decode_softcap = _attpatt_split_mod.SOFTCAP
+        _attpatt_load, _attpatt_v100_decode = _attpatt_split_mod._load, _attpatt_split_mod.decode_attention
+        _attpatt_v100_reserve = _attpatt_split_mod.reserve
+    else:
+        from vllm.attpatt_v100.decode_attention import _load as _attpatt_load, decode_attention as _attpatt_v100_decode
+    _attpatt_load()  # build / load the extension now, never inside CUDA graph capture
+_attpatt_mixed = _attpatt_v100_decode is not None and _os.environ.get("ATTPATT_V100_MIXED") == "1"  # attpatt V100 mixed-batch patch
+if _attpatt_mixed:
+    from vllm.v1.attention.backends.utils import split_decodes_and_prefills as _attpatt_split
+# attpatt V100 prefill patch: prefill rows of mixed / prefill batches on tensor cores; 1 = 1Cat flash-attention-v100
+# paged prefill kernel (JIT), 2 = torch cutlass memory-efficient attention on gathered KV; needs the mixed-batch patch
+_attpatt_prefill = None
+_attpatt_prefill_kind = None  # "flash" (1) or "cutlass" (2): which geometries it serves, vllm/attpatt_v100/dispatch.py
+_attpatt_encoder_prefill = None  # bidirectional encoder attention (LLaDA / Dream DLM) on sm70 cutlass tensor cores
+_attpatt_splitd_available = lambda: False  # noqa: E731 - D256 Split-D prefill: only with the cutlass prefill (2)
+if _os.environ.get("ATTPATT_V100_PREFILL") == "2":
+    from vllm.attpatt_v100.prefill_attention import encoder_attention as _attpatt_encoder_prefill
+if _attpatt_mixed and _os.environ.get("ATTPATT_V100_PREFILL") == "1":
+    from vllm.attpatt_v100.fa_v100_prefill import _load as _attpatt_prefill_load, prefill_attention as _attpatt_prefill
+    _attpatt_prefill_load()  # build / load the extension now, never inside CUDA graph capture
+    _attpatt_prefill_kind = "flash"
+elif _attpatt_mixed and _os.environ.get("ATTPATT_V100_PREFILL") == "2":
+    from vllm.attpatt_v100.prefill_attention import prefill_attention as _attpatt_prefill
+    from vllm.attpatt_v100.prefill_attention import splitd_available as _attpatt_splitd_available
+    _attpatt_prefill_kind = "cutlass"
+from vllm.attpatt_v100 import dispatch as _attpatt_dispatch  # pure rules, no CUDA; used only with the patches on
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVQuantMode,
@@ -93,6 +140,36 @@ class TritonAttentionMetadata:
     rswa_window: int | None = None
 
 
+def _attpatt_decode_geometries(vllm_config, layer_names, num_heads_q, num_heads_kv, head_dim):
+    """(q heads, KV heads, head dim) of every layer of a cache group the V100 decode kernel serves (dispatch.decode_ok
+    with the layer's window, softcap, alibi, sinks and chunking), deduplicated; layers that cannot be looked up are
+    taken with the group's geometry"""
+    from vllm.config import get_layers_from_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    try:
+        layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
+    except Exception:  # noqa: BLE001 - no layer objects (e.g. a builder created without a model)
+        layers = {}
+    out = set()
+    for name in layer_names:
+        impl = getattr(layers.get(name), "impl", None)
+        if not isinstance(impl, TritonAttentionImpl):
+            impl = None
+        hq = impl.num_heads if impl is not None else num_heads_q
+        hkv = impl.num_kv_heads if impl is not None else num_heads_kv
+        hd = impl.head_size if impl is not None else head_dim
+        if _attpatt_dispatch.decode_ok(
+                num_q_heads=hq, num_kv_heads=hkv, head_dim=hd,
+                sliding_window=tuple(impl.sliding_window) if impl is not None else (-1, -1),
+                softcap=impl.logits_soft_cap if impl is not None else 0,
+                alibi=impl is not None and impl.alibi_slopes is not None,
+                sinks=impl is not None and impl.sinks is not None, decode_dims=_attpatt_decode_dims,
+                split_kernel=True, chunk_lookback=impl.chunk_lookback if impl is not None else -1,
+                decode_groups=_attpatt_decode_groups, decode_softcap=_attpatt_decode_softcap):
+            out.add((hq, hkv, hd))
+    return sorted(out)
+
+
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
     # Step-dependent fields reference persistent input buffers directly.
@@ -108,14 +185,31 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
 
         self.block_size = kv_cache_spec.block_size
+        if _attpatt_mixed:  # attpatt V100 mixed-batch patch: decode requests first in every batch
+            self._init_reorder_batch_threshold(1)
+        # attpatt V100 prefill patch: the host lengths (seq_lens_cpu_upper_bound) are exact only without speculative
+        # decoding (gpu/model_runner.py: num_computed_tokens_np is an upper bound when drafts can be rejected)
+        self._attpatt_prefill_ok = _attpatt_prefill is not None and vllm_config.speculative_config is None
+        self._attpatt_encoder_prefill_ok = _attpatt_encoder_prefill is not None
 
         model_config = vllm_config.model_config
         # Compatible with models with non-uniform per-layer head counts.
         self.num_heads_q = get_num_attention_heads_from_layers(
             vllm_config, layer_names
         ) or model_config.get_num_attention_heads(vllm_config.parallel_config)
+        # Each cache group has its own geometry. A model-level maximum (e.g.
+        # Gemma4's D512 full attention alongside D256 sliding attention) must
+        # not determine another group's buffers or its split-kernel eligibility.
         self.num_heads_kv = kv_cache_spec.num_kv_heads
         self.headdim = kv_cache_spec.head_size
+        if _attpatt_v100_reserve is not None:
+            # split-KV kernel: build every head dim this group's decode layers run on it and reserve their scratch,
+            # before CUDA graph capture (a cache group can mix sliding / full layers, softcap on / off; one build per
+            # head dim holds every G template with and without softcap, vllm/attpatt_v100/decode_attention_split.py)
+            for hq, hkv, hd in _attpatt_decode_geometries(vllm_config, layer_names, self.num_heads_q,
+                                                          self.num_heads_kv, self.headdim):
+                _attpatt_v100_reserve(device, vllm_config.scheduler_config.max_num_seqs, hq,
+                                      model_config.max_model_len, self.block_size, head_dim=hd, num_kv_heads=hkv)
 
         # Check if CUDA Graphs are enabled for decode
         self.decode_cudagraph_enabled = (
@@ -297,6 +391,11 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             attn_metadata.rswa_prefix_lens = persistent_prefix_lens
             attn_metadata.rswa_window = self.rswa_window
 
+        # attpatt V100 mixed-batch patch: number of leading decode requests (query length 1)
+        attn_metadata.attpatt_num_decodes = _attpatt_split(common_attn_metadata, 1)[0] if _attpatt_mixed else 0
+        if self._attpatt_prefill_ok or self._attpatt_encoder_prefill_ok:  # attpatt V100 prefill / encoder patches
+            attn_metadata.attpatt_qsl_cpu = common_attn_metadata.query_start_loc_cpu
+            attn_metadata.attpatt_seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
         return attn_metadata
 
     def update_draft_decode_metadata(self, _metadata: TritonAttentionMetadata) -> None:
@@ -697,11 +796,83 @@ class TritonAttentionImpl(AttentionImpl):
 
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
+        q_lo = 0
+        if _attpatt_v100_decode is not None and _attpatt_dispatch.call_ok(  # attpatt V100 decode / prefill patches
+                kv_fp16=key_cache.dtype == torch.float16, output_scale=output_scale,
+                mm_prefix=mm_prefix_range_tensor, rswa=attn_metadata.rswa_window,
+                chunk_lookback=self.chunk_lookback):
+            # decode rows and prefill rows are decided independently (vllm/attpatt_v100/dispatch.py)
+            route = self.__dict__.get("_attpatt_route")
+            if route is None:
+                dec = _attpatt_dispatch.decode_ok(
+                    num_q_heads=query.shape[1], num_kv_heads=key_cache.shape[2], head_dim=query.shape[2],
+                    sliding_window=tuple(self.sliding_window), softcap=self.logits_soft_cap,
+                    alibi=self.alibi_slopes is not None, sinks=self.sinks is not None,
+                    decode_dims=_attpatt_decode_dims, split_kernel=_attpatt_v100_reserve is not None,
+                    chunk_lookback=self.chunk_lookback, decode_groups=_attpatt_decode_groups,
+                    decode_softcap=_attpatt_decode_softcap)
+                pre = _attpatt_prefill is not None and _attpatt_dispatch.prefill_ok(
+                    kind=_attpatt_prefill_kind, head_dim=query.shape[2], sliding_window=tuple(self.sliding_window),
+                    softcap=self.logits_soft_cap, alibi=self.alibi_slopes is not None,
+                    sinks=self.sinks is not None, decode=dec, chunk_lookback=self.chunk_lookback)
+                route = self._attpatt_route = (dec, pre, _attpatt_dispatch.window_tokens(tuple(self.sliding_window)))
+            dec, pre, window = route
+            # causal sliding window (decoder: (window - 1, 0)) runs on the split kernel as its last `window` tokens;
+            # a softcap layer passes its cap (decode_ok admits softcap only for the split kernel)
+            _attpatt_kw = {"window": window} if window else {}
+            if self.logits_soft_cap:
+                _attpatt_kw["softcap"] = self.logits_soft_cap
+            # v0.33 KV layout: key_cache / value_cache are strided views [blocks, page, kv_heads, D] of the
+            # [blocks, kv_heads, page, 2 * D] cache (the kernels take strides; head_dim stays contiguous)
+            if dec and max_seqlen_q == 1:
+                _attpatt_v100_decode(query[:num_actual_tokens], key_cache, value_cache, output[:num_actual_tokens],
+                                     block_table, seqused_k, self.scale, **_attpatt_kw)
+                return output
+            nd = getattr(attn_metadata, "attpatt_num_decodes", 0)
+            seq_lens_cpu = getattr(attn_metadata, "attpatt_seq_lens_cpu", None)
+            if (pre and max_seqlen_q > 1 and seq_lens_cpu is not None and attn_metadata.causal
+                    and _attpatt_dispatch.prefill_kernel(
+                        kind=_attpatt_prefill_kind, head_dim=query.shape[2],
+                        sliding_window=tuple(self.sliding_window), max_query_len=max_seqlen_q,
+                        splitd=_attpatt_prefill_kind == "cutlass" and _attpatt_splitd_available()) != "triton"):
+                # attpatt V100 prefill patch: prefill rows on tensor cores; decode rows [0, nd) on the CUDA decode
+                # kernel where it serves the geometry, otherwise on the stock kernel restricted to those rows
+                qsl_cpu = attn_metadata.attpatt_qsl_cpu
+                if nd > 0 and dec:
+                    _attpatt_v100_decode(query[:nd], key_cache, value_cache, output[:nd], block_table[:nd],
+                                         seqused_k[:nd], self.scale, **_attpatt_kw)
+                elif nd > 0:
+                    unified_attention(
+                        q=query[:nd], k=key_cache, v=value_cache, out=output[:nd],
+                        cu_seqlens_q=cu_seqlens_q[:nd + 1], max_seqlen_q=1, seqused_k=seqused_k[:nd],
+                        max_seqlen_k=max_seqlen_k, softmax_scale=self.scale, causal=attn_metadata.causal,
+                        alibi_slopes=None, use_alibi_sqrt=self.use_alibi_sqrt, window_size=self.sliding_window,
+                        block_table=block_table[:nd], softcap=0, q_descale=q_descale, k_descale=k_descale[:nd],
+                        v_descale=v_descale[:nd], seq_threshold_3D=seq_threshold_3D,
+                        num_par_softmax_segments=num_par_softmax_segments, softmax_segm_output=softmax_segm_output,
+                        softmax_segm_max=softmax_segm_max, softmax_segm_expsum=softmax_segm_expsum, sinks=None,
+                        output_scale=None, mm_prefix_range=None, rswa_prefix_lens=None, rswa_window=None,
+                        kv_quant_mode=self._kv_quant_mode, k_scale_cache=k_scale_cache, v_scale_cache=v_scale_cache,
+                        chunk_lookback=self.chunk_lookback, use_td=self.use_td,
+                        mm_prefix_clamp_sliding_window=getattr(layer, "mm_prefix_clamp_sliding_window", False))
+                _attpatt_prefill(query, key_cache, value_cache, output, block_table, qsl_cpu, seq_lens_cpu, nd,
+                                 qsl_cpu.shape[0] - 1, self.scale, **_attpatt_kw)
+                return output
+            if dec and nd > 0:
+                # rows [0, nd) are decode requests with one query token each: CUDA kernel; the rest: stock kernel
+                _attpatt_v100_decode(query[:nd], key_cache, value_cache, output[:nd], block_table[:nd],
+                                     seqused_k[:nd], self.scale, **_attpatt_kw)
+                q_lo = nd
+                cu_seqlens_q = cu_seqlens_q[nd:] - nd
+                seqused_k = seqused_k[nd:]
+                block_table = block_table[nd:]
+                k_descale = k_descale[nd:]
+                v_descale = v_descale[nd:]
         unified_attention(
-            q=query[:num_actual_tokens],
+            q=query[q_lo:num_actual_tokens],
             k=key_cache,
             v=value_cache,
-            out=output[:num_actual_tokens],
+            out=output[q_lo:num_actual_tokens],
             cu_seqlens_q=cu_seqlens_q,
             max_seqlen_q=max_seqlen_q,
             seqused_k=seqused_k,
@@ -783,6 +954,44 @@ class TritonAttentionImpl(AttentionImpl):
         # No KV cache: K/V length is the query length, not seq_lens.
         seq_lens = query_start_loc[1:] - query_start_loc[:-1]
         max_query_len = attn_metadata.max_query_len
+
+        if (
+            _attpatt_encoder_prefill is not None
+            and query.dtype == torch.float16
+            and key.dtype == torch.float16
+            and value.dtype == torch.float16
+        ):
+            enc_ok = self.__dict__.get("_attpatt_enc_ok")
+            if enc_ok is None:
+                enc_ok = self._attpatt_enc_ok = _attpatt_dispatch.encoder_prefill_ok(
+                    num_q_heads=query.shape[1],
+                    num_kv_heads=key.shape[1],
+                    head_dim=query.shape[2],
+                    sliding_window=tuple(self.sliding_window),
+                    softcap=self.logits_soft_cap,
+                    alibi=self.alibi_slopes is not None,
+                    sinks=self.sinks is not None,
+                    chunk_lookback=self.chunk_lookback,
+                )
+            qsl_cpu = getattr(attn_metadata, "attpatt_qsl_cpu", None)
+            if (
+                enc_ok
+                and qsl_cpu is not None
+                and _attpatt_dispatch.encoder_prefill_kernel(
+                    head_dim=query.shape[2], max_query_len=max_query_len
+                )
+                == "cutlass"
+            ):
+                _attpatt_encoder_prefill(
+                    query,
+                    key,
+                    value,
+                    output,
+                    qsl_cpu,
+                    qsl_cpu.shape[0] - 1,
+                    self.scale,
+                )
+                return output
 
         # Call flash attention directly on Q, K, V tensors
         context_attention_fwd(

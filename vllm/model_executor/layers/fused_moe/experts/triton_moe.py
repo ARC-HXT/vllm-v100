@@ -354,6 +354,37 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             hidden_states, w1, w2, topk_ids
         )
 
+        # attpatt V100 Layer-1 zero-table CUDA MoE decode fast path (M=1..128, FP16 unquantized SiLU)
+        from vllm.attpatt_v100 import ops as _attpatt_ops
+        if _attpatt_ops.moe_enabled() and _attpatt_ops.moe_eligible(
+            M=num_tokens,
+            E=E,
+            N_inter=w2.shape[2],
+            K=K,
+            is_fp16=(hidden_states.dtype == torch.float16 and w1.dtype == torch.float16 and w2.dtype == torch.float16),
+            activation=activation.value,
+            has_quant=(
+                self.quant_dtype is not None
+                or self.quant_config.use_fp8_w8a8
+                or self.quant_config.use_int8_w8a8
+                or self.quant_config.use_int8_w8a16
+                or self.quant_config.use_int4_w4a16
+                or self.block_shape is not None
+                or a1q_scale is not None
+                or a2_scale is not None
+            ),
+            has_bias=(self.w1_bias is not None or self.w2_bias is not None),
+            has_expert_map=(expert_map is not None),
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            has_lora=(self._lora_context is not None),
+            has_post_hook=self._uses_post_gemm2_hook(num_tokens),
+        ):
+            _attpatt_ops.moe_decode(
+                hidden_states, w1, w2, topk_weights, topk_ids,
+                out=output, inter=workspace13, cache3=workspace2,
+            )
+            return
+
         if global_num_experts == -1:
             global_num_experts = E
 

@@ -57,6 +57,9 @@ envs = load_module_from_path("envs", os.path.join(ROOT_DIR, "vllm", "envs.py"))
 rust_build = load_module_from_path(
     "rust_build", os.path.join(ROOT_DIR, "tools", "build_rust.py")
 )
+cuda_arch_targets = load_module_from_path(
+    "cuda_arch_targets", os.path.join(ROOT_DIR, "tools", "cuda_arch_targets.py")
+)
 
 VLLM_TARGET_DEVICE = envs.VLLM_TARGET_DEVICE
 USE_PRECOMPILED_EXTENSIONS = envs.VLLM_USE_PRECOMPILED
@@ -1119,6 +1122,8 @@ class precompiled_wheel_utils:
                             "vllm/_C.abi3.so",
                             "vllm/_C_stable_libtorch.abi3.so",
                             "vllm/_moe_C_stable_libtorch.abi3.so",
+                            "vllm/_attpatt_sm70_fa_C.abi3.so",
+                            "vllm/_attpatt_v100_ops_C.abi3.so",
                             "vllm/_flashmla_C.abi3.so",
                             "vllm/_flashmla_extension_C.abi3.so",
                             "vllm/_flashkda_C.abi3.so",
@@ -1562,9 +1567,17 @@ if _is_hip():
     ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
 
 if _is_cuda():
-    ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
-    if USE_PRECOMPILED_EXTENSIONS or (
-        CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")
+    # vllm-v100: a Volta / Turing-only arch list skips the FA2 / FA3 kernels (no
+    # usable arch, tools/cuda_arch_targets.py); their Python files still install
+    # through the FA4 CuteDSL component (cmake/external_projects/vllm_flash_attn.cmake).
+    build_fa_kernels = USE_PRECOMPILED_EXTENSIONS or (
+        cuda_arch_targets.builds_sm80_or_newer(os.getenv("TORCH_CUDA_ARCH_LIST"))
+    )
+    if build_fa_kernels:
+        ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
+    if build_fa_kernels and (
+        USE_PRECOMPILED_EXTENSIONS
+        or (CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3"))
     ):
         # FA3 requires CUDA 12.3 or later
         ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa3_C"))
@@ -1600,6 +1613,10 @@ if _is_cuda():
     ext_modules.append(CMakeExtension(name="vllm.fmha_sm100", optional=True))
     # tml-fa4 is copied into an isolated vllm.third_party package.
     ext_modules.append(CMakeExtension(name="vllm.tml_fa4", optional=True))
+    # V100 D256 prefill attention (cmake/external_projects/attpatt_sm70_fa.cmake); only built with sm70 in the arch list
+    ext_modules.append(CMakeExtension(name="vllm._attpatt_sm70_fa_C", optional=True))
+    # V100 hand-written sm70 decode ops (cmake/external_projects/attpatt_v100_ops.cmake); only built with sm70
+    ext_modules.append(CMakeExtension(name="vllm._attpatt_v100_ops_C", optional=True))
 
 if _is_cpu():
     import platform
@@ -1633,6 +1650,9 @@ package_data = {
         "entrypoints/serve/instrumentator/static/*.js",
         "entrypoints/serve/instrumentator/static/*.css",
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
+        # V100 prefill switch =1: pybind source of the JIT-built
+        # flash-attention-v100 binding
+        "attpatt_v100/*.cpp",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         "third_party/flash_linear_attention/LICENSE",

@@ -406,6 +406,12 @@ class SamplingParams(
     _eos_token_id: int | None = None
     _all_stop_token_ids: set[int] = msgspec.field(default_factory=set)
     _watermarking_skipped: bool = False
+    # (temperature, top_p, top_k, min_p) as given, kept only when
+    # __post_init__ changes them for vLLM's sampler (a small temperature is
+    # raised to _MAX_TEMP; greedy sampling drops top_p / top_k / min_p).
+    # Full-sequence diffusion sampling follows the official code with the
+    # given values (vllm.utils.diffusion.requested_sampling).
+    _requested_sampling: tuple[float, float, int, float] | None = None
 
     # Fields used to construct logits processors
     structured_outputs: StructuredOutputsParams | None = None
@@ -561,6 +567,7 @@ class SamplingParams(
         )
 
     def __post_init__(self) -> None:
+        requested = (self.temperature, self.top_p, self.top_k, self.min_p)
         if 0 < self.temperature < _MAX_TEMP:
             logger.warning(
                 "temperature %s is less than %s, which may cause numerical "
@@ -622,6 +629,19 @@ class SamplingParams(
             self.top_k = 0
             self.min_p = 0.0
             self._verify_greedy_sampling()
+        if self._requested_sampling is None and requested != (
+            self.temperature,
+            self.top_p,
+            self.top_k,
+            self.min_p,
+        ):
+            t, top_p, top_k, min_p = requested
+            self._requested_sampling = (
+                float(t),
+                float(top_p),
+                int(top_k),
+                float(min_p),
+            )
 
         # eos_token_id is added to this by the engine
         self._all_stop_token_ids.update(self.stop_token_ids)
@@ -1230,7 +1250,7 @@ class SamplingParams(
         if structured_outputs_config is None or self.structured_outputs is None:
             return
 
-        if model_config.is_diffusion:
+        if model_config.is_diffusion or model_config.is_full_sequence_diffusion:
             # Diffusion LLMs denoise a whole canvas of tokens in parallel
             # rather than sampling left-to-right, which the grammar FSM
             # requires. Without this check, requests fail mid-generation
@@ -1539,7 +1559,10 @@ class BeamSearchParams(
             raise ValueError(
                 "Beam allowlists with speculative decoding are not supported"
             )
-        if config.model_config.is_diffusion:
+        if (
+            config.model_config.is_diffusion
+            or config.model_config.is_full_sequence_diffusion
+        ):
             # The diffusion sampler does not consume logprob_token_ids.
             raise ValueError("Beam allowlists with diffusion models are not supported")
         # Score the original distribution without applying a sampling mask.

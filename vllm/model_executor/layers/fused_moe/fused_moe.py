@@ -1837,6 +1837,26 @@ def fused_experts_impl(
 
     M = num_tokens
 
+    # attpatt V100 Layer-1 zero-table CUDA MoE decode fast path (M=1..128, FP16 unquantized SiLU)
+    from vllm.attpatt_v100 import ops as _attpatt_ops
+    if _attpatt_ops.moe_enabled() and _attpatt_ops.moe_eligible(
+        M=M,
+        E=E,
+        N_inter=w2.size(2),
+        K=K,
+        is_fp16=(hidden_states.dtype == torch.float16 and w1.dtype == torch.float16 and w2.dtype == torch.float16),
+        activation=activation,
+        has_quant=(
+            use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16
+            or w1_scale is not None or w2_scale is not None or w1_zp is not None or w2_zp is not None
+            or a1_scale is not None or a2_scale is not None or block_shape is not None
+        ),
+        has_bias=(w1_bias is not None or w2_bias is not None),
+        has_expert_map=(expert_map is not None),
+        apply_router_weight_on_input=apply_router_weight_on_input,
+    ):
+        return _attpatt_ops.moe_decode(hidden_states, w1, w2, topk_weights, topk_ids)
+
     config_dtype = _get_config_dtype_str(
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a16=use_int8_w8a16,

@@ -129,7 +129,8 @@ elseif(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
   set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;11.0;12.0")
 elseif(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
    CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
-  set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.1;10.3;12.0;12.1")
+  # vllm-v100: nvcc 12.8 / 12.9 still targets sm_70 (V100); v0.19.0 listed 7.0 here
+  set(CUDA_SUPPORTED_ARCHS "7.0;7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.1;10.3;12.0;12.1")
 else()
   set(CUDA_SUPPORTED_ARCHS "7.0;7.5;8.0;8.6;8.7;8.9;9.0")
 endif()
@@ -1287,6 +1288,15 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     USE_SABI 3
     WITH_SOABI)
 
+  # Keep Linux x86_64 wheels built on glibc >= 2.38 hosts (Ubuntu 24.04) loadable
+  # on Ubuntu 22.04 (glibc 2.35) by routing C23 __isoc23_strtol(l) back to GLIBC_2.2.5.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
+    target_sources(_C_stable_libtorch PRIVATE csrc/glibc_compat.cpp)
+    target_link_options(_C_stable_libtorch PRIVATE
+      "LINKER:--wrap=__isoc23_strtol"
+      "LINKER:--wrap=__isoc23_strtoll")
+  endif()
+
   # Set TORCH_TARGET_VERSION for stable ABI compatibility.
   # This ensures we only use C-shim APIs available in PyTorch 2.11.
   # _C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
@@ -1839,7 +1849,16 @@ endif()
 
 # DeepGEMM and DeepSelect host code uses C++20 <format>, which libstdc++
 # provides only from GCC 13 onward.
-if (VLLM_GPU_LANG STREQUAL "CUDA"
+# vllm-v100: both compile only for sm90 and newer (cmake/external_projects/deepgemm.cmake, deepselect.cmake);
+# a build whose CUDA_ARCHS are all below 9.0 (TORCH_CUDA_ARCH_LIST=7.0) never compiles their host code.
+set(VLLM_NEEDS_GCC13 OFF)
+foreach(_ARCH ${CUDA_ARCHS})
+  string(REGEX REPLACE "[a-z]+$" "" _ARCH_NUM "${_ARCH}")
+  if(_ARCH_NUM VERSION_GREATER_EQUAL 9.0)
+    set(VLLM_NEEDS_GCC13 ON)
+  endif()
+endforeach()
+if (VLLM_GPU_LANG STREQUAL "CUDA" AND VLLM_NEEDS_GCC13
     AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
     AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "13")
   message(FATAL_ERROR
@@ -1856,6 +1875,10 @@ if (VLLM_GPU_LANG STREQUAL "CUDA")
     include(cmake/external_projects/flashmla.cmake)
     include(cmake/external_projects/flashkda.cmake)
     include(cmake/external_projects/tml_fa4.cmake)
+    # V100 D256 prefill attention (1Cat-vLLM Split-D); a no-op without sm70 in CUDA_ARCHS
+    include(cmake/external_projects/attpatt_sm70_fa.cmake)
+    # V100 hand-written sm70 decode ops (MoE, Skinny-GEMM, Page-Aware Decode Attn); no-op without sm70
+    include(cmake/external_projects/attpatt_v100_ops.cmake)
 
     # vllm-flash-attn should be last as it overwrites some CMake functions
     include(cmake/external_projects/vllm_flash_attn.cmake)

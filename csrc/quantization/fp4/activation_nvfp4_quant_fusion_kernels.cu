@@ -120,16 +120,16 @@ __global__ void __launch_bounds__(512, VLLM_BLOCKS_PER_SM(512))
       // Columns from numCols to outputCols are the K padding of the output
       // (scaled_fp4_quant's padded_n); out_val is zero there.
       if (rowIdx < numRows && elem_idx < outputCols) {
-        if constexpr (CVT_FP4_PACK16) {
-          int64_t outOffset = rowIdx * (outputCols / 8) + colIdx * 2;
-          uint64_t packed64 =
-              (uint64_t(out_val.hi) << 32) | uint64_t(out_val.lo);
-          reinterpret_cast<uint64_t*>(out)[outOffset >> 1] = packed64;
-        } else {
-          int64_t outOffset =
-              rowIdx * (outputCols / CVT_FP4_ELTS_PER_THREAD) + colIdx;
-          reinterpret_cast<fp4_packed_t*>(out)[outOffset] = out_val;
-        }
+#if CVT_FP4_PACK16
+        int64_t outOffset = rowIdx * (outputCols / 8) + colIdx * 2;
+        uint64_t packed64 =
+            (uint64_t(out_val.hi) << 32) | uint64_t(out_val.lo);
+        reinterpret_cast<uint64_t*>(out)[outOffset >> 1] = packed64;
+#else
+        int64_t outOffset =
+            rowIdx * (outputCols / CVT_FP4_ELTS_PER_THREAD) + colIdx;
+        reinterpret_cast<fp4_packed_t*>(out)[outOffset] = out_val;
+#endif
       }
     }
   }

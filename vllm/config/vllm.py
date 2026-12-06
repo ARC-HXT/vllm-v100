@@ -1273,7 +1273,7 @@ class VllmConfig:
                 "requires fixed verification boundaries; disable adaptive "
                 "verification"
             )
-        if model_config.is_diffusion:
+        if model_config.is_diffusion or model_config.is_full_sequence_diffusion:
             raise ValueError(
                 "sampling distribution replay does not support diffusion models"
             )
@@ -3149,7 +3149,10 @@ class VllmConfig:
         if self.model_config is not None:
             if self.model_config.enable_prompt_embeds:
                 unsupported.append("prompt embeddings")
-            if self.model_config.is_diffusion:
+            if (
+                self.model_config.is_diffusion
+                or self.model_config.is_full_sequence_diffusion
+            ):
                 unsupported.append("diffusion models")
             if self.model_config.logits_processors:
                 unsupported.append("custom logits processors")

@@ -747,6 +747,162 @@ def _indexer_sparse_logits_supported(vllm_config: "VllmConfig") -> bool:
     return True
 
 
+class FullSequenceDiffusionConfig(VerifyAndUpdateConfig):
+    """LLaDA / Dream: masked diffusion that re-runs the whole sequence
+    (prompt + canvas) bidirectionally at every denoising step.
+
+    ``is_causal=False`` makes the Llama / Qwen2 layers use EncoderOnlyAttention,
+    so the engine holds no KV cache and the model's own ModelState
+    (``FullSeqDiffusionModelState``) is selected. ``full_sequence_diffusion``
+    is the flag the engine keys on (``ModelConfig.is_full_sequence_diffusion``);
+    ``is_diffusion`` (DiffusionGemma) is left untouched.
+    """
+
+    family: str = ""
+
+    @classmethod
+    def verify_and_update_model_config(cls, model_config: "ModelConfig") -> None:
+        hf_config = model_config.hf_config
+        if getattr(hf_config, "mask_token_id", None) is None:
+            raise ValueError(f"{cls.family}: config.json has no mask_token_id")
+        hf_config.is_causal = False
+        hf_config.full_sequence_diffusion = cls.family
+        # Plan section 2.9: the lm_head writes fp32 logits (HMMA fp32
+        # accumulation, no fp16 rounding) and all sampling runs in fp32.
+        if getattr(hf_config, "head_dtype", None) is None:
+            hf_config.head_dtype = "float32"
+        cls.convert_hf_config(hf_config)
+        cls.set_generation_defaults(model_config)
+
+    @staticmethod
+    def convert_hf_config(hf_config: "PreTrainedConfig") -> None:
+        return
+
+    @staticmethod
+    def set_generation_defaults(model_config: "ModelConfig") -> None:
+        return
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        name = vllm_config.model_config.architecture
+        parallel_config = vllm_config.parallel_config
+        unsupported = []
+        if parallel_config.pipeline_parallel_size > 1:
+            unsupported.append("pipeline parallelism")
+        if parallel_config.data_parallel_size > 1:
+            unsupported.append("data parallelism")
+        if parallel_config.enable_batch_sharded_sampling:
+            unsupported.append("batch-sharded sampling")
+        if vllm_config.diffusion_config is not None:
+            unsupported.append("--diffusion-config (DiffusionGemma only)")
+        if vllm_config.speculative_config is not None:
+            unsupported.append("speculative decoding")
+        if vllm_config.lora_config is not None:
+            unsupported.append("LoRA")
+        if vllm_config.model_config.logprobs_mode.startswith("processed"):
+            # Logprobs come from the raw model distribution of the step that
+            # wrote each token; there is no processed distribution.
+            unsupported.append("logprobs_mode processed_*")
+        if unsupported:
+            raise ValueError(f"{name} does not support: {', '.join(unsupported)}")
+        # The prompt's hidden states depend on the canvas (bidirectional), so
+        # nothing is a function of a prefix; there is no KV cache either.
+        if vllm_config.cache_config.enable_prefix_caching:
+            logger.info("%s: disabling prefix caching (no KV cache).", name)
+            vllm_config.cache_config.enable_prefix_caching = False
+        # Plan 2.8 middle 1. A request occupies P + G token slots in the
+        # scheduler (prompt + canvas) and G more for the output written on its
+        # last step, so it needs P + 2G <= max_model_len; the model itself
+        # runs P + G positions. With no KV cache, max_model_len only sizes the
+        # per-request token rows, so it is widened to hold the largest canvas
+        # (G < P + G <= dlm_max_seq_len) and admission bounds P + G by
+        # dlm_max_seq_len: the model's positions, or the configured
+        # max_model_len if smaller (vllm.utils.diffusion).
+        model_config = vllm_config.model_config
+        hf_config = model_config.hf_config
+        seq_len = getattr(hf_config, "dlm_max_seq_len", None)
+        if seq_len is None:  # the hook may see an already widened config
+            positions = getattr(hf_config, "max_position_embeddings", None)
+            seq_len = min(model_config.max_model_len, positions or 1 << 62)
+            hf_config.dlm_max_seq_len = seq_len
+        model_config.max_model_len = 2 * seq_len
+
+
+class LLaDAModelLMConfig(FullSequenceDiffusionConfig):
+    family = "llada"
+
+    @staticmethod
+    def convert_hf_config(hf_config: "PreTrainedConfig") -> None:
+        # LLaDAConfig (configuration_llada.py) keeps OLMo names; only the
+        # Llama block layout is supported (config.json `block_type: llama`).
+        expected = {
+            "block_type": "llama",
+            "rope": True,
+            "alibi": False,
+            "weight_tying": False,
+            "scale_logits": False,
+            "input_emb_norm": False,
+            "attention_layer_norm": False,
+            "include_bias": False,
+            "include_qkv_bias": False,
+            "layer_norm_type": "rms",
+            "activation_type": "silu",
+        }
+        for key, value in expected.items():
+            if getattr(hf_config, key, value) != value:
+                raise ValueError(
+                    f"LLaDA: unsupported config {key}={getattr(hf_config, key)!r}"
+                )
+        # modeling_llada.py:412-415 rotates q / k in fp32 only when
+        # rope_full_precision (llada.py always does).
+        if not getattr(hf_config, "rope_full_precision", True):
+            raise ValueError(
+                "LLaDA: unsupported config rope_full_precision=False "
+                "(RoPE in the model dtype)"
+            )
+        # LLaDAConfig.effective_n_kv_heads (configuration_llada.py:366-384).
+        n_kv = getattr(hf_config, "n_kv_heads", None)
+        mqa = getattr(hf_config, "multi_query_attention", None)
+        if n_kv is None:
+            n_kv = 1 if mqa is True else hf_config.n_heads
+        elif mqa is not None and n_kv != (1 if mqa else hf_config.n_heads):
+            raise ValueError(
+                f"LLaDA: multi_query_attention={mqa!r} contradicts "
+                f"n_kv_heads={n_kv} (the official config refuses both)"
+            )
+        hf_config.num_key_value_heads = n_kv
+        # LLaDALlamaBlock (modeling_llada.py:530-532).
+        mlp = getattr(hf_config, "mlp_hidden_size", None)
+        if mlp is None:
+            mlp = getattr(hf_config, "mlp_ratio", 4) * hf_config.d_model
+        if not isinstance(mlp, int) or isinstance(mlp, bool) or mlp <= 0:
+            raise ValueError(f"LLaDA: unsupported config mlp_hidden_size={mlp!r}")
+        hf_config.intermediate_size = mlp
+        # clip_qkv is not read: the official model never reads it either
+        # (no use in configuration_llada.py / modeling_llada.py).
+        hf_config.hidden_act = "silu"
+        # LLaDAConfig does not define tie_word_embeddings, and transformers'
+        # default is True; the checkpoint has a separate output head
+        # (`model.transformer.ff_out`, weight_tying false).
+        hf_config.tie_word_embeddings = False
+        hf_config.attention_bias = False
+        hf_config.max_position_embeddings = hf_config.max_sequence_length
+        hf_config.rope_parameters = {
+            "rope_type": "default",
+            "rope_theta": hf_config.rope_theta,
+        }
+
+    @staticmethod
+    def set_generation_defaults(model_config: "ModelConfig") -> None:
+        # Official generate() samples greedily by default (generate.py:96-97);
+        # LLaDA's generation_config.json does not say so.
+        model_config.override_generation_config.setdefault("temperature", 0.0)
+
+
+class DreamModelConfig(FullSequenceDiffusionConfig):
+    family = "dream"
+
+
 class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -1550,6 +1706,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "DeepseekV41ForCausalLM": DeepseekV4ForCausalLMConfig,
     "DeepseekV32ForCausalLM": DeepseekV32ForCausalLM,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaModelForBlockDiffusionConfig,  # noqa: E501
+    "DreamModel": DreamModelConfig,
     "EmbeddingGemma2Model": EmbeddingGemma2ModelConfig,
     "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501
     "FalconMambaForCausalLM": MambaModelConfig,
@@ -1572,6 +1729,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "KimiK3ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,
     "KimiK3MTPModel": KimiK3ForConditionalGenerationConfig,
     "Lfm3VlForConditionalGeneration": Lfm3VlForConditionalGenerationConfig,
+    "LLaDAModelLM": LLaDAModelLMConfig,
     "LlamaBidirectionalForSequenceClassification": LlamaBidirectionalConfig,
     "LlamaBidirectionalModel": LlamaBidirectionalConfig,
     "LlamaNemotronVLForSequenceClassification": LlamaNemotronVLConfig,
