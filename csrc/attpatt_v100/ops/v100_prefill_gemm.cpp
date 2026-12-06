@@ -7,7 +7,6 @@
 // (device, M, N, K, has_bias). Strictly CUBLAS_COMPUTE_32F (FP32 accum), zero offline tables,
 // zero workspace (splitK=1), and safe fallback (returns false) if AlgoCheck does not accept.
 #include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cublasLt.h>
 #include <cstring>
@@ -50,6 +49,18 @@ struct CachedPlan {
 
 static std::mutex g_plan_mu;
 static std::unordered_map<PrefillKey, CachedPlan, PrefillKeyHash> g_plans;
+static cublasLtHandle_t g_lt_handles[32] = {};
+
+static cublasLtHandle_t get_lt_handle(int32_t dev) {
+  if (dev < 0 || dev >= 32) return nullptr;
+  std::lock_guard<std::mutex> lock(g_plan_mu);
+  if (g_lt_handles[dev] == nullptr) {
+    if (cublasLtCreate(&g_lt_handles[dev]) != CUBLAS_STATUS_SUCCESS) {
+      g_lt_handles[dev] = nullptr;
+    }
+  }
+  return g_lt_handles[dev];
+}
 
 struct AlgoSpec {
   int32_t id;
@@ -185,8 +196,9 @@ bool prefill_gemm_fp16(
     if ((reinterpret_cast<uintptr_t>(bias_ptr) & 15) != 0) return false;
   }
 
-  cublasLtHandle_t lt = at::cuda::getCurrentCUDABlasLtHandle();
   const int32_t dev = x.device().index();
+  cublasLtHandle_t lt = get_lt_handle(dev);
+  if (lt == nullptr) return false;
   const CachedPlan& plan = get_or_build_plan(lt, dev, M, N, K, has_bias);
   if (!plan.valid) return false;
 
