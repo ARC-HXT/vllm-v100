@@ -194,10 +194,20 @@ def fused_recurrent_gated_delta_rule_fwd(
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
-    NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
-    assert NK == 1, "NK > 1 is not supported yet"
     num_stages = 3
     num_warps = 1
+    if (
+        K == V == 128
+        and initial_state is not None
+        and initial_state.dtype == torch.float32
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(70, device_id=q.device.index)
+    ):
+        BV = 4 if N * HV <= 256 else 8
+        num_warps = 2 if (BV == 8 or N * HV <= 32) else 1
+        num_stages = 1
+    NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
+    assert NK == 1, "NK > 1 is not supported yet"
 
     o = q.new_empty(NK, *v.shape)
     if inplace_final_state:
@@ -440,6 +450,8 @@ def fused_recurrent_gated_delta_rule_packed_decode(
             f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK})."
         )
     BV = min(triton.next_power_of_2(V), 32)
+    num_stages = 3
+    num_warps = 1
     if (
         K == V == 128
         and current_platform.is_cuda()
@@ -460,8 +472,24 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         # Tuned on H200: with an FP32 state BV=4 is fastest at every measured shape.
         # No BF16-state tile wins everywhere on SM90, so BF16 keeps 32.
         BV = 4
-    num_stages = 3
-    num_warps = 1
+    elif (
+        K == V == 128
+        and initial_state.dtype == torch.float32
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(70, device_id=dev.index)
+    ):
+        # Tuned on V100-SXM2 (sm_70): BV=32 spills/starves occupancy; BV=4..8
+        # with num_stages=1 reaches 92-100% of HBM2 bandwidth across B*HV=8..3584.
+        if B * HV <= 32:
+            BV = 4
+            num_warps = 2
+        elif B * HV <= 256:
+            BV = 4
+            num_warps = 1
+        else:
+            BV = 8
+            num_warps = 2
+        num_stages = 1
 
     stride_mixed_qkv_tok = mixed_qkv.stride(0)
     stride_a_tok = a.stride(0)

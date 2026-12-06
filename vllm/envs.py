@@ -2610,6 +2610,8 @@ def compile_factors() -> dict[str, object]:
 
         factors["ATTPATT_V100_GEMM"] = "1"
         factors["ATTPATT_V100_GEMM_SHAPES"] = fingerprint()
+    if os.environ.get("ATTPATT_V100_SKINNY_GEMM") in ("0", "1"):
+        factors["ATTPATT_V100_SKINNY_GEMM"] = os.environ["ATTPATT_V100_SKINNY_GEMM"]
 
     ray_noset_env_vars = [
         # Refer to

@@ -868,6 +868,32 @@ class TritonAttentionImpl(AttentionImpl):
                 block_table = block_table[nd:]
                 k_descale = k_descale[nd:]
                 v_descale = v_descale[nd:]
+            if (
+                max_seqlen_q >= 128
+                and attn_metadata.causal
+                and window is not None
+                and (window > 0 or (self.logits_soft_cap or 0.0) > 0.0)
+                and query.dtype == torch.float16
+                and query.shape[2] in (128, 256)
+                and self.alibi_slopes is None
+                and self.sinks is None
+            ):
+                from vllm.attpatt_v100 import ops as _attpatt_ops
+                if _attpatt_ops.sw_prefill_enabled(query.device):
+                    _attpatt_ops.sw_prefill(
+                        query[q_lo:num_actual_tokens],
+                        key_cache,
+                        value_cache,
+                        output[q_lo:num_actual_tokens],
+                        block_table,
+                        cu_seqlens_q,
+                        seqused_k,
+                        max_seqlen_q,
+                        self.scale,
+                        window=window,
+                        softcap=float(self.logits_soft_cap or 0.0),
+                    )
+                    return output
         unified_attention(
             q=query[q_lo:num_actual_tokens],
             k=key_cache,

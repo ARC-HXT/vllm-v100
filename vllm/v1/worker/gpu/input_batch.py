@@ -569,6 +569,8 @@ def _post_update_kernel(
     last_sampled_tokens_ptr,
     output_bin_counts_ptr,
     output_bin_counts_stride,
+    output_bin_mask_ptr,
+    output_bin_mask_stride,
     sampled_tokens_ptr,
     sampled_tokens_stride,
     num_sampled_ptr,
@@ -619,6 +621,16 @@ def _post_update_kernel(
             count = tl.load(token_ptr)
             tl.store(token_ptr, count + 1)
 
+        if output_bin_mask_ptr is not None:
+            mask_ptr = (
+                output_bin_mask_ptr
+                + req_state_idx * output_bin_mask_stride
+                + (token_id // 32)
+            )
+            bit = tl.cast(1, tl.int32) << (token_id % 32)
+            prev_mask = tl.load(mask_ptr)
+            tl.store(mask_ptr, prev_mask | bit)
+
     if query_start_loc_ptr is None:
         query_len = 0
     else:
@@ -658,6 +670,8 @@ def post_update(
     draft_tokens: torch.Tensor | None = None,
     # [max_num_reqs, num_speculative_steps], contiguous; required with draft_tokens
     draft_tokens_out: torch.Tensor | None = None,
+    # [max_num_reqs, cdiv(vocab_size, 32)], optional 1-bit presence mask
+    output_bin_mask: torch.Tensor | None = None,
 ) -> None:
     num_reqs = idx_mapping.shape[0]
     if draft_tokens is not None:
@@ -671,6 +685,8 @@ def post_update(
         last_sampled_tokens,
         output_bin_counts,
         output_bin_counts.stride(0) if output_bin_counts is not None else 0,
+        output_bin_mask,
+        output_bin_mask.stride(0) if output_bin_mask is not None else 0,
         sampled_tokens,
         sampled_tokens.stride(0),
         num_sampled,

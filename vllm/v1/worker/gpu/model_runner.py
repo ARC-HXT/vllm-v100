@@ -1809,9 +1809,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> None:
         # Update the number of computed tokens.
         output_bin_counts = None
+        output_bin_mask = None
         if self.is_last_pp_rank:
             assert self.sampler is not None
             output_bin_counts = self.sampler.penalties_state.output_bin_counts
+            output_bin_mask = getattr(
+                self.sampler.penalties_state, "output_bin_mask", None
+            )
         post_update(
             idx_mapping,
             self.req_states.num_computed_tokens.gpu,
@@ -1825,6 +1829,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.total_len.gpu,
             draft_tokens,
             self.req_states.draft_tokens,
+            output_bin_mask=output_bin_mask,
         )
 
         self.model_state.postprocess_state(

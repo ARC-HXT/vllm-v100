@@ -120,7 +120,7 @@ __global__ void __launch_bounds__(128, 8) moe_smallm_w1_silu_kernel(
   if (lane == 0 && khalf == 0 && nr < N) {
     const float g = s_g[row_local][0] + s_g[row_local][1];
     const float u = s_u[row_local][0] + s_u[row_local][1];
-    const float silu = g / (1.0f + __expf(-g));
+    const float silu = g / (1.0f + expf(-g));
     inter[static_cast<int64_t>(pair) * N + nr] = __float2half(silu * u);
   }
 }
@@ -376,7 +376,7 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, 4) moe_w1_silu_nosync_kernel(
         const float g = warp_reduce_sum(g_acc[m]);
         const float u = warp_reduce_sum(u_acc[m]);
         if (lane == 0) {
-          const float silu = g / (1.0f + __expf(-g));
+          const float silu = g / (1.0f + expf(-g));
           inter[static_cast<int64_t>(pairs[m]) * N + nr] = __float2half(silu * u);
         }
       }
@@ -641,7 +641,7 @@ __global__ void __launch_bounds__(128, 4) moe_wmma_w1_silu_kernel(
       if (gn < N) {
         const float g = smem.C[m][ln];
         const float u = smem.C[m][32 + ln];
-        const float silu = g / (1.0f + __expf(-g));
+        const float silu = g / (1.0f + expf(-g));
         inter[static_cast<int64_t>(s_pair[m]) * N + gn] = __float2half(silu * u);
       }
     }

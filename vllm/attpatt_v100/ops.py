@@ -41,6 +41,7 @@ _retired: list[torch.Tensor] = []
 _moe_scratch_i32: dict[int, torch.Tensor] = {}
 _gemm_ws_f32: dict[int, torch.Tensor] = {}
 _attn_scratch_f32: dict[int, torch.Tensor] = {}
+_sample_scratch_i32: dict[int, torch.Tensor] = {}
 _attn_locked: set[int] = set()
 
 
@@ -63,6 +64,13 @@ def available() -> bool:
                 p = os.path.join(torch_lib, lib)
                 if os.path.exists(p):
                     ctypes.CDLL(p, mode=ctypes.RTLD_GLOBAL)
+            try:
+                import nvidia.cublas as _nv_cublas
+                _lt_so = os.path.join(list(_nv_cublas.__path__)[0], "lib", "libcublasLt.so.12")
+                if os.path.exists(_lt_so):
+                    ctypes.CDLL(_lt_so, mode=ctypes.RTLD_GLOBAL)
+            except Exception:  # noqa: BLE001
+                pass
             torch.ops.load_library(override)
             _loaded = hasattr(torch.ops, "_attpatt_v100_ops")
             if _loaded:
@@ -73,6 +81,13 @@ def available() -> bool:
             _loaded = False
             return False
     try:
+        try:
+            import nvidia.cublas as _nv_cublas
+            _lt_so = os.path.join(list(_nv_cublas.__path__)[0], "lib", "libcublasLt.so.12")
+            if os.path.exists(_lt_so):
+                ctypes.CDLL(_lt_so, mode=ctypes.RTLD_GLOBAL)
+        except Exception:  # noqa: BLE001
+            pass
         import vllm._attpatt_v100_ops_C  # noqa: F401
         _loaded = hasattr(torch.ops, "_attpatt_v100_ops")
     except Exception:  # noqa: BLE001
@@ -85,8 +100,8 @@ def is_sm70(device=None) -> bool:
         return False
     dev = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
     try:
-        major, _ = torch.cuda.get_device_capability(dev)
-        return major == 7
+        major, minor = torch.cuda.get_device_capability(dev)
+        return (major, minor) == (7, 0)
     except Exception:  # noqa: BLE001
         return False
 
@@ -96,17 +111,15 @@ def moe_enabled() -> bool:
     val = os.environ.get("ATTPATT_V100_MOE")
     if val == "0":
         return False
-    if val == "1":
-        return available()
-    return available() and is_sm70()
+    return is_sm70() and available()
 
 
 def skinny_gemm_enabled() -> bool:
-    """Layer-1 zero-table CUDA skinny-GEMM enabled when ATTPATT_V100_SKINNY_GEMM=1 or ATTPATT_V100_GEMM=1."""
+    """Layer-1 zero-table CUDA skinny-GEMM enabled on sm70 when ATTPATT_V100_SKINNY_GEMM=1 or ATTPATT_V100_GEMM=1."""
     if os.environ.get("ATTPATT_V100_SKINNY_GEMM") == "0":
         return False
     if os.environ.get("ATTPATT_V100_SKINNY_GEMM") == "1" or os.environ.get("ATTPATT_V100_GEMM") == "1":
-        return available()
+        return is_sm70() and available()
     return False
 
 
@@ -231,6 +244,8 @@ def moe_decode(
     inter: torch.Tensor | None = None,
     cache3: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if _loaded is None:
+        available()
     M, K = x.shape
     E = w1.shape[0]
     N_inter = w2.shape[2]
@@ -265,6 +280,34 @@ def moe_decode(
     )
 
 
+def skinny_gemm_split_k(M: int, N: int, K: int) -> int:
+    """Exact split-K factor for Regime 1 (M <= 4) matching v100_skinny_gemm.cu."""
+    if M <= 4:
+        rows_per_cta = 4 if N <= 2048 else (8 if N <= 5120 else 16)
+        n_blocks = (N + rows_per_cta - 1) // rows_per_cta
+        if n_blocks >= 160 and N * K <= 3_000_000:
+            return 1
+        sk = 1
+        while n_blocks * sk < 320 and sk < 8 and (K // (sk * 2)) >= 512:
+            sk *= 2
+        return sk
+    return 1
+
+
+def skinny_gemm_workspace_floats(M: int, N: int, K: int) -> int:
+    """Minimum FP32 workspace floats required by v100_skinny_gemm.cu (<= 10 MiB for Stream-K)."""
+    if M <= 4:
+        sk = skinny_gemm_split_k(M, N, K)
+        return 0 if sk <= 1 else sk * M * N
+    if M <= 16:
+        return 240 * 2 * 16 * 128
+    if M <= 32:
+        return 160 * 2 * 32 * 128
+    if M <= 48:
+        return 160 * 2 * 48 * 128
+    return 160 * 2 * 64 * 128
+
+
 def reserve_gemm_workspace(device, min_floats: int = 8 * 1024 * 1024) -> torch.Tensor:
     """Reserve per-device FP32 split-K workspace for skinny_gemm (default 32 MB = 8M floats)."""
     i = _dev_idx(device)
@@ -286,6 +329,8 @@ def skinny_gemm(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Layer-1 zero-table CUDA skinny-GEMM for 1 <= M <= 128, FP16 contiguous, K % 8 == 0."""
+    if _loaded is None:
+        available()
     N, K = weight.shape
     M = x.numel() // K
     x2 = x.view(M, K)
@@ -293,14 +338,17 @@ def skinny_gemm(
         y = torch.empty((*x.shape[:-1], N), dtype=x.dtype, device=x.device)
     else:
         y = out
-    # Max split-K is 8 (for M<=4) or 4 (for M=5..128)
-    max_sk = 8 if M <= 4 else 4
-    need = max_sk * M * N
-    ws = _gemm_ws_f32.get(_dev_idx(x.device))
+    need = skinny_gemm_workspace_floats(M, N, K)
+    dev_i = _dev_idx(x.device)
+    ws = _gemm_ws_f32.get(dev_i)
     if ws is None or ws.numel() < need:
         if torch.cuda.is_current_stream_capturing():
-            return torch.nn.functional.linear(x, weight, bias)
-        ws = reserve_gemm_workspace(x.device, max(need, 8 * 1024 * 1024))
+            if need == 0:
+                ws = torch.empty(1, dtype=torch.float32, device=x.device)
+            else:
+                return torch.nn.functional.linear(x, weight, bias)
+        else:
+            ws = reserve_gemm_workspace(x.device, max(need, 8 * 1024 * 1024))
     torch.ops._attpatt_v100_ops.skinny_gemm_fp16(x2, weight, bias, ws, y.view(M, N))
     return y
 
@@ -362,9 +410,260 @@ def decode_attention(q, k_cache, v_cache, out, block_table, seq_lens, scale, win
                                  window=window, softcap=softcap)
 
 
+def sample_topk_available() -> bool:
+    """True when SM70 fused single-pass sampling+logprobs op is loaded and enabled."""
+    if os.environ.get("ATTPATT_V100_FUSED_SAMPLE", "1") == "0":
+        return False
+    return is_sm70() and available() and hasattr(torch.ops._attpatt_v100_ops, "fused_sample_topk_fp16")
+
+
+def _get_sample_scratch(device, need_words: int) -> torch.Tensor:
+    i = _dev_idx(device)
+    buf = _sample_scratch_i32.get(i)
+    if buf is None or buf.numel() < need_words:
+        if buf is not None:
+            _retired.append(buf)
+        # Generous default (covers up to B=256, S=64/16, K_CAP=64, 4 arrays -> ~1.1M words = 4.4 MB)
+        cap = max(need_words, 1024 * 1024)
+        buf = torch.empty(cap, dtype=torch.int32, device=torch.device("cuda", i))
+        _sample_scratch_i32[i] = buf
+    return buf
+
+
+def fused_sample_topk(
+    logits: torch.Tensor,
+    idx_map: torch.Tensor,
+    positions: torch.Tensor,
+    temperature: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    min_p: torch.Tensor,
+    seeds: torch.Tensor,
+    rep_penalty: torch.Tensor,
+    pres_penalty: torch.Tensor,
+    prompt_bin_mask: torch.Tensor,
+    output_bin_mask: torch.Tensor,
+    max_k: int,
+    num_logprobs: int,
+    want_logprobs: bool,
+    raw_logits_mode: bool,
+    has_penalties: bool,
+    use_fp64: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Single-pass SM70 FP16 fused sampling + penalties + top-k/top-p + Murmur3 Gumbel + logprobs."""
+    if _loaded is None:
+        available()
+    B, V = logits.shape
+    if idx_map.dtype != torch.int32 or not idx_map.is_contiguous():
+        idx_map = idx_map.to(torch.int32).contiguous()
+    if positions.dtype != torch.int64 or not positions.is_contiguous():
+        positions = positions.to(torch.int64).contiguous()
+
+    k_cap = 32 if (max_k <= 32 and (not want_logprobs or num_logprobs <= 32)) else 64
+    splits = 1
+    while splits < 64 and B * splits < 160 and (V // (splits * 2)) >= 2048:
+        splits *= 2
+    track_raw = want_logprobs and has_penalties
+    bs = B * splits
+    need_words = (4 if track_raw else 2) * bs * k_cap + 2 * bs + 2 * B + 16
+    scratch = _get_sample_scratch(logits.device, need_words)
+
+    sampled = torch.empty(B, dtype=torch.int64, device=logits.device)
+    if want_logprobs:
+        lp_ids = torch.empty((B, 1 + num_logprobs), dtype=torch.int64, device=logits.device)
+        lp_vals = torch.empty((B, 1 + num_logprobs), dtype=torch.float32, device=logits.device)
+        ranks = torch.empty(B, dtype=torch.int64, device=logits.device)
+    else:
+        lp_ids = sampled
+        lp_vals = logits.new_empty((1,), dtype=torch.float32)
+        ranks = sampled
+
+    torch.ops._attpatt_v100_ops.fused_sample_topk_fp16(
+        logits,
+        idx_map,
+        positions,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        seeds,
+        rep_penalty,
+        pres_penalty,
+        prompt_bin_mask,
+        output_bin_mask,
+        scratch,
+        sampled,
+        lp_ids,
+        lp_vals,
+        ranks,
+        int(max_k),
+        int(num_logprobs),
+        bool(want_logprobs),
+        bool(raw_logits_mode),
+        bool(has_penalties),
+        bool(use_fp64),
+    )
+    if want_logprobs:
+        return sampled, lp_ids, lp_vals, ranks
+    return sampled, None, None, None
+
+
+def gdn_prefill_enabled(device=None) -> bool:
+    """True when SM70 Volta HMMA GDN chunked prefill op is loaded and enabled."""
+    if os.environ.get("ATTPATT_V100_GDN_PREFILL", "1") == "0":
+        return False
+    return (
+        is_sm70(device)
+        and available()
+        and hasattr(torch.ops._attpatt_v100_ops, "gdn_chunk_prefill_fp16")
+    )
+
+
+def gdn_chunk_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: torch.Tensor | None = None,
+    chunk_indices: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
+    core_attn_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Volta HMMA.884 WMMA GDN chunked prefill (K=128, V=128, BT=64, FP16 I/O, FP32 state)."""
+    if _loaded is None:
+        available()
+    if not q.is_contiguous():
+        q = q.contiguous()
+    if not k.is_contiguous():
+        k = k.contiguous()
+    if not v.is_contiguous():
+        v = v.contiguous()
+    if g.dtype != torch.float32 or not g.is_contiguous():
+        g = g.to(torch.float32).contiguous()
+    if beta.dtype != torch.float32 or not beta.is_contiguous():
+        beta = beta.to(torch.float32).contiguous()
+    if initial_state is not None and (initial_state.dtype != torch.float32 or not initial_state.is_contiguous()):
+        initial_state = initial_state.to(torch.float32).contiguous()
+
+    if cu_seqlens is not None:
+        from vllm.third_party.flash_linear_attention.ops.index import (
+            prepare_chunk_indices,
+        )
+
+        if cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_contiguous():
+            cu_seqlens = cu_seqlens.to(torch.int32).contiguous()
+        if chunk_indices is None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, 64)
+        if chunk_indices.dtype != torch.int32 or not chunk_indices.is_contiguous():
+            chunk_indices = chunk_indices.to(torch.int32).contiguous()
+        chunk_offsets = None
+        N = cu_seqlens.size(0) - 1
+    else:
+        N = q.size(0)
+
+    if core_attn_out is not None:
+        assert core_attn_out.numel() >= v.numel(), (
+            f"core_attn_out too small: {core_attn_out.numel()} < {v.numel()}"
+        )
+        out = core_attn_out.reshape(-1)[: v.numel()].view(*v.shape)
+        if not out.is_contiguous():
+            out = torch.empty_like(v)
+    else:
+        out = torch.empty_like(v)
+
+    H = v.size(2)
+    final_state = (
+        torch.empty((N, H, 128, 128), dtype=torch.float32, device=q.device)
+        if output_final_state
+        else None
+    )
+
+    torch.ops._attpatt_v100_ops.gdn_chunk_prefill_fp16(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        initial_state,
+        cu_seqlens,
+        chunk_indices,
+        chunk_offsets,
+        out,
+        final_state,
+        float(scale),
+    )
+    if core_attn_out is not None and out.data_ptr() != core_attn_out.data_ptr():
+        core_attn_out.reshape(-1)[: v.numel()].view(*v.shape).copy_(out)
+        out = core_attn_out.reshape(-1)[: v.numel()].view(*v.shape)
+    return out, final_state
+
+
+def sw_prefill_enabled(device=None) -> bool:
+    """True when SM70 Volta HMMA paged causal sliding-window / softcap prefill is enabled."""
+    if os.environ.get("ATTPATT_V100_SW_PREFILL", "1") == "0":
+        return False
+    return is_sm70(device) and available() and hasattr(torch.ops._attpatt_v100_ops, "sw_prefill_fp16")
+
+
+def sw_prefill(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    output: torch.Tensor,
+    block_table: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    seqused_k: torch.Tensor,
+    max_seqlen_q: int,
+    scale: float,
+    window: int = 0,
+    softcap: float = 0.0,
+) -> torch.Tensor:
+    """Volta HMMA.884 paged causal sliding-window / softcap prefill (D in {128, 256}, FP16 I/O, FP32 softmax)."""
+    if _loaded is None:
+        available()
+    torch.ops._attpatt_v100_ops.sw_prefill_fp16(
+        query,
+        key_cache,
+        value_cache,
+        output,
+        block_table,
+        cu_seqlens_q,
+        seqused_k,
+        int(max_seqlen_q),
+        float(scale),
+        int(window),
+        float(softcap),
+    )
+    return output
+
+
+def prefill_gemm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Zero-table SM70 cuBLASLt prefill GEMM (M >= 512, FP16 I/O, strict FP32 accum); None on fallback."""
+    if _loaded is None:
+        available()
+    if not _loaded or not hasattr(torch.ops._attpatt_v100_ops, "prefill_gemm_fp16"):
+        return None
+    N, K = weight.shape
+    M = x.numel() // K
+    if M < 512 or (N & 7) != 0 or (K & 7) != 0:
+        return None
+    y = torch.empty((*x.shape[:-1], N), dtype=torch.float16, device=x.device)
+    ok = torch.ops._attpatt_v100_ops.prefill_gemm_fp16(x.view(M, K), weight, bias, y.view(M, N))
+    return y if ok else None
+
+
 def _reset_for_tests() -> None:
     _moe_scratch_i32.clear()
     _gemm_ws_f32.clear()
     _attn_scratch_f32.clear()
+    _sample_scratch_i32.clear()
     _attn_locked.clear()
     _retired.clear()

@@ -37,6 +37,35 @@ def chunk_gated_delta_rule_fwd(
     g = chunk_local_cumsum(
         g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
     )
+    if (
+        SUPPRESS_LEVEL < 3
+        and FLA_CHUNK_SIZE == 64
+        and q.dtype == torch.float16
+        and k.dtype == torch.float16
+        and v.dtype == torch.float16
+        and q.shape[-1] == 128
+        and v.shape[-1] == 128
+        and v.shape[-2] % q.shape[-2] == 0
+        and (initial_state is None or initial_state.dtype == torch.float32)
+    ):
+        from vllm.attpatt_v100 import ops as _v100_ops
+
+        if _v100_ops.gdn_prefill_enabled(q.device):
+            o, final_state = _v100_ops.gdn_chunk_prefill(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                scale=scale,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+                core_attn_out=core_attn_out,
+            )
+            return g, o, None, final_state, None, None, None
     # obtain WY representation. u is actually the new v.
     A = chunk_scaled_dot_kkt_fwd(
         k=k,

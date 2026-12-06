@@ -364,12 +364,16 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     b12x_warmup(worker, cudagraph_capture_sizes)
 
     if current_platform.is_cuda():
-        # The MSA kernels, and the CuTe DSL their modules import, are CUDA-only.
-        from vllm.model_executor.warmup.minimax_m3_msa_warmup import (
-            minimax_m3_msa_warmup,
-        )
-
-        minimax_m3_msa_warmup(worker)
+        # The MSA kernels, and the CuTe DSL their modules import, are CUDA-only
+        # and require nvidia-cutlass-dsl (SM80+); skip gracefully when absent.
+        try:
+            from vllm.model_executor.warmup.minimax_m3_msa_warmup import (
+                minimax_m3_msa_warmup,
+            )
+        except ImportError:
+            minimax_m3_msa_warmup = None
+        if minimax_m3_msa_warmup is not None:
+            minimax_m3_msa_warmup(worker)
 
     # Allocate the exact decode-sized workspace, autotune cache misses, and
     # resolve every CUDA Graph bucket before capture begins.

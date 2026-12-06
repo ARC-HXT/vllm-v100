@@ -140,6 +140,10 @@ def convert_prompt_ids_to_tokens(
     return new_tokens, prefix_offset, read_offset
 
 
+_CACHED_TOKEN_STR_KEY = "_vllm_cached_token_str"
+_MAX_TOKEN_STR_CACHE_SIZE = 65536
+
+
 def convert_ids_list_to_tokens(
     tokenizer: TokenizerLike,
     token_ids: list[int],
@@ -160,6 +164,34 @@ def convert_ids_list_to_tokens(
     """
     if not token_ids:
         return []
+    cache: dict[int, str] | None = getattr(tokenizer, _CACHED_TOKEN_STR_KEY, None)
+    if cache is None:
+        cache = {}
+        try:
+            setattr(tokenizer, _CACHED_TOKEN_STR_KEY, cache)
+        except (AttributeError, TypeError):
+            cache = None
+
+    if cache is not None:
+        missing = [tid for tid in token_ids if tid not in cache]
+        if missing:
+            marker = get_leading_space_marker(tokenizer)
+            if marker is None:
+                vals = [tokenizer.decode([tid]) or "" for tid in missing]
+            else:
+                raw_tokens = tokenizer.convert_ids_to_tokens(missing)
+                vals = [
+                    _restore_leading_spaces(
+                        raw, tokenizer.decode([tid]) or "", marker
+                    )
+                    for tid, raw in zip(missing, raw_tokens)
+                ]
+            if len(cache) + len(missing) > _MAX_TOKEN_STR_CACHE_SIZE:
+                cache.clear()
+            for tid, val in zip(missing, vals):
+                cache[tid] = val
+        return [cache[tid] for tid in token_ids]
+
     marker = get_leading_space_marker(tokenizer)
     if marker is None:
         return [tokenizer.decode([tid]) or "" for tid in token_ids]

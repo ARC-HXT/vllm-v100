@@ -175,8 +175,113 @@ def _fused_gdn_gated_rms_norm_quant(
     )
 
 
+from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
+
+
+@triton.jit
+def _sm70_gemma_rmsnorm_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    n_cols,
+    stride_row,
+    eps,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < n_cols
+    x = tl.load(x_ptr + row * stride_row + cols, mask=mask, other=0.0).to(tl.float32)
+    var = tl.sum(x * x, axis=0) / n_cols
+    rstd = tl.math.rsqrt(var + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    out = x * rstd * (1.0 + w)
+    tl.store(
+        out_ptr + row * n_cols + cols,
+        out.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+@triton.jit
+def _sm70_gemma_fused_add_rmsnorm_inplace_kernel(
+    x_ptr,
+    res_ptr,
+    w_ptr,
+    n_cols,
+    stride_xrow,
+    stride_rrow,
+    eps,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < n_cols
+    x_off = row * stride_xrow + cols
+    r_off = row * stride_rrow + cols
+    x = tl.load(x_ptr + x_off, mask=mask, other=0.0).to(tl.float32)
+    r = tl.load(res_ptr + r_off, mask=mask, other=0.0).to(tl.float32)
+    s = x + r
+    tl.store(res_ptr + r_off, s.to(res_ptr.dtype.element_ty), mask=mask)
+    var = tl.sum(s * s, axis=0) / n_cols
+    rstd = tl.math.rsqrt(var + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    out = s * rstd * (1.0 + w)
+    tl.store(x_ptr + x_off, out.to(x_ptr.dtype.element_ty), mask=mask)
+
+
+def _triton_gemma_rmsnorm(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    orig_shape = x.shape
+    n = orig_shape[-1]
+    x2 = x.reshape(-1, n)
+    if x2.stride(-1) != 1:
+        x2 = x2.contiguous()
+    m = x2.shape[0]
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    block_n = triton.next_power_of_2(n)
+    _sm70_gemma_rmsnorm_kernel[(m,)](
+        x2,
+        weight,
+        out,
+        n,
+        x2.stride(0),
+        eps,
+        BLOCK_N=block_n,
+        num_warps=8 if block_n >= 1024 else 4,
+        num_stages=1,
+    )
+    return out.reshape(orig_shape)
+
+
+def _triton_gemma_fused_add_rmsnorm_inplace(
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+) -> None:
+    n = x.shape[-1]
+    x2 = x.reshape(-1, n)
+    r2 = residual.reshape(-1, n)
+    assert x2.stride(-1) == 1 and r2.stride(-1) == 1
+    m = x2.shape[0]
+    block_n = triton.next_power_of_2(n)
+    _sm70_gemma_fused_add_rmsnorm_inplace_kernel[(m,)](
+        x2,
+        r2,
+        weight,
+        n,
+        x2.stride(0),
+        r2.stride(0),
+        eps,
+        BLOCK_N=block_n,
+        num_warps=8 if block_n >= 1024 else 4,
+        num_stages=1,
+    )
+
+
 class Qwen3_5RMSNorm(nn.Module):
-    """Gemma-style RMS normalization backed by flashinfer kernels.
+    """Gemma-style RMS normalization backed by flashinfer kernels (SM75+) or
+    Triton fallback on SM70 (V100).
 
     When ``residual`` is given, the fused add + norm runs in place and the
     updated ``(x, residual)`` pair is returned.
@@ -195,12 +300,23 @@ class Qwen3_5RMSNorm(nn.Module):
         set_weight_attrs(self.weight, {"dummy_weight_value": 0.0})
         self.variance_epsilon = eps
         self.reduce_inputs = reduce_inputs
+        self._use_sm70_triton = bool(
+            current_platform.is_cuda() and current_platform.is_device_capability(70)
+        )
 
     def forward(
         self,
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if self._use_sm70_triton:
+            if residual is None:
+                return _triton_gemma_rmsnorm(x, self.weight, self.variance_epsilon)
+            _triton_gemma_fused_add_rmsnorm_inplace(
+                x, residual, self.weight, self.variance_epsilon
+            )
+            return x, residual
+
         from flashinfer.norm import gemma_fused_add_rmsnorm, gemma_rmsnorm
 
         if residual is None:

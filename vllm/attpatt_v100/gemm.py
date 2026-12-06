@@ -454,10 +454,20 @@ def gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
             return y
     # Layer 1: zero-table CUDA skinny-GEMM fast path (16-byte alignment, works on ANY model/TP for M=1..128)
     from vllm.attpatt_v100 import ops as _v100_ops
-    if (_v100_ops.skinny_gemm_enabled()
-            and x.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0
-            and _v100_ops.skinny_gemm_eligible(M=M, N=N, K=K, is_fp16=True, is_contiguous=True)):
-        return _v100_ops.skinny_gemm(x, weight, bias)
+    if _v100_ops.skinny_gemm_enabled() and _v100_ops.is_sm70(x.device):
+        # Ensure split-K workspace is reserved eagerly (e.g. during profile_run when M > 128)
+        # before any CUDA graph capture begins so M=1..128 decode graphs never fall back to F.linear.
+        if i not in _v100_ops._gemm_ws_f32 and not torch.cuda.is_current_stream_capturing():
+            _v100_ops.reserve_gemm_workspace(x.device)
+        if (x.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0
+                and _v100_ops.skinny_gemm_eligible(M=M, N=N, K=K, is_fp16=True, is_contiguous=True)):
+            return _v100_ops.skinny_gemm(x, weight, bias)
+        if (M >= 512 and (N & 7) == 0 and (K & 7) == 0
+                and x.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0
+                and not torch.cuda.is_current_stream_capturing()):
+            out = _v100_ops.prefill_gemm(x, weight, bias)
+            if out is not None:
+                return out
     return F.linear(x, weight, bias)
 
 

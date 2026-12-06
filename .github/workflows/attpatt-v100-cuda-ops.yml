@@ -2,7 +2,7 @@ name: V100 hand-written CUDA ops (.so)
 
 # Fast sm_70 compilation & linking of hand-written V100 CUDA decode kernels (csrc/attpatt_v100/ops/):
 # - Caches extracted torch==2.14.0+cu126 headers (~25 MiB) so subsequent runs take ~90 s
-# - Compiles all .cu/.cpp with nvcc -arch=sm_70 -Xptxas -v -O3 --use_fast_math
+# - Compiles all .cu/.cpp with nvcc -arch=sm_70 -Xptxas -v -O3 (strict IEEE math, no --use_fast_math)
 # - Enforces 0 register spill & <= 48 KiB static shared memory gate
 # - Links standalone loadable libattpatt_v100_ops.so (via -Wl,--allow-shlib-undefined, ABI=1)
 # - Uploads .so + ptxas register/smem report as artifact for immediate V100 GPU benchmarking
@@ -62,6 +62,7 @@ jobs:
           cuda: '12.8.1'
           method: network
           sub-packages: '["nvcc", "cudart-dev", "cccl", "cuobjdump"]'
+          non-cuda-sub-packages: '["libcublas-dev"]'
           use-github-cache: 'false'
 
       - name: Compile and link sm_70 CUDA ops (.so) with ptxas 0-spill gate

@@ -10,6 +10,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.sampling_params import SamplingParams
+from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.sample.ops.topk_topp_sampler import (
     apply_top_k_top_p,
     flashinfer_sample,
@@ -63,15 +64,16 @@ class Sampler:
 
         lp_req_state = LogitsProcRequestState.from_request_state(req_states)
         self.penalties_state = PenaltiesState(vllm_config, lp_req_state)
-        logit_bias_state = LogitBiasState(vllm_config, lp_req_state)
-        bad_words_state = BadWordsState(vllm_config, lp_req_state)
+        self.logit_bias_state = LogitBiasState(vllm_config, lp_req_state)
+        self.bad_words_state = BadWordsState(vllm_config, lp_req_state)
+        self._has_custom_logits_processors = bool(custom_logits_processors)
 
         # List order is pipeline order: bias adds, penalties scale, so the
         # two do not commute.
         self.logits_processors: list[LogitsProcessor] = [
-            logit_bias_state,
+            self.logit_bias_state,
             self.penalties_state,
-            bad_words_state,
+            self.bad_words_state,
             *custom_logits_processors,
         ]
 
@@ -95,6 +97,16 @@ class Sampler:
         self.use_xpu_sampler = (
             not return_sampling_mask and not use_fp64_gumbel and xpu_sampler_supported()
         )
+        self._use_sm70_fused_sampler = False
+        if not return_sampling_mask and device.type == "cuda":
+            try:
+                from vllm.attpatt_v100 import ops as _v100_ops
+
+                self._use_sm70_fused_sampler = (
+                    _v100_ops.is_sm70(device) and _v100_ops.sample_topk_available()
+                )
+            except Exception:
+                self._use_sm70_fused_sampler = False
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
@@ -148,41 +160,87 @@ class Sampler:
 
         logprobs_dims = self.get_logprobs_dims(idx_mapping_np)
 
-        sampled, processed_logits = self.sample(
-            logits,
-            expanded_idx_mapping,
-            idx_mapping,
-            idx_mapping_np,
-            pos,
-            input_ids,
-            expanded_local_pos,
-            seq_lens_upper_bound_np,
-            return_logprobs=logprobs_dims is not None,
-        )
+        if self._can_use_sm70_fused_sample(logits, idx_mapping_np, logprobs_dims):
+            from vllm.attpatt_v100 import ops as _v100_ops
 
-        if self.trace_replay_state is not None:
-            # Overwrite sampled tokens with the replay trace up-front so that
-            # computed logprobs reflect the real distribution of the forced token.
-            self.trace_replay_state.apply_trace(sampled, idx_mapping)
-
-        if logprobs_dims is not None:
-            num_logprobs, max_per_req_token_ids = logprobs_dims
-            if self.logprobs_mode in PROCESSED_LOGPROBS_MODES:
-                logits = processed_logits
-            expanded_logits = logits.shape[0] != idx_mapping_np.shape[0]
-            cu_num_logits = cu_num_logits_np.tolist() if expanded_logits else None
-            logprobs_tensors = compute_topk_scores(
-                logits,
-                num_logprobs,
-                sampled,
-                cu_num_logits,
-                logprob_token_ids_state=self.logprob_token_ids_state,
-                expanded_idx_mapping=input_batch.expanded_idx_mapping,
-                max_per_req_token_ids=max_per_req_token_ids,
-                logits_mode=self.logprobs_mode in ("raw_logits", "processed_logits"),
+            temp_np = self.sampling_states.temperature.np[idx_mapping_np]
+            non_greedy = temp_np != 0.0
+            max_k = (
+                int(self.sampling_states.top_k.np[idx_mapping_np][non_greedy].max())
+                if np.any(non_greedy)
+                else 1
             )
+            want_lp = logprobs_dims is not None
+            num_lp = logprobs_dims[0] if want_lp else 0
+            has_pen = bool(np.any(self.penalties_state.use_penalty[idx_mapping_np]))
+            sampled, lp_ids, lp_vals, token_ranks = _v100_ops.fused_sample_topk(
+                logits,
+                expanded_idx_mapping,
+                pos,
+                self.sampling_states.temperature.gpu,
+                self.sampling_states.top_k.gpu,
+                self.sampling_states.top_p.gpu,
+                self.sampling_states.min_p.gpu,
+                self.sampling_states.seeds.gpu,
+                self.penalties_state.repetition_penalty.gpu,
+                self.penalties_state.presence_penalty.gpu,
+                self.penalties_state.prompt_bin_mask,
+                self.penalties_state.output_bin_mask,
+                max_k=max_k,
+                num_logprobs=num_lp,
+                want_logprobs=want_lp,
+                raw_logits_mode=(self.logprobs_mode == "raw_logits"),
+                has_penalties=has_pen,
+                use_fp64=self.use_fp64_gumbel,
+            )
+            if want_lp:
+                assert lp_ids is not None and lp_vals is not None and token_ranks is not None
+                logprobs_tensors = LogprobsTensors(
+                    logprob_token_ids=lp_ids,
+                    logprobs=lp_vals,
+                    selected_token_ranks=token_ranks,
+                    cu_num_generated_tokens=None,
+                    cu_num_generated_tokens_tensor=None,
+                )
+            else:
+                logprobs_tensors = None
+            processed_logits = logits
         else:
-            logprobs_tensors = None
+            sampled, processed_logits = self.sample(
+                logits,
+                expanded_idx_mapping,
+                idx_mapping,
+                idx_mapping_np,
+                pos,
+                input_ids,
+                expanded_local_pos,
+                seq_lens_upper_bound_np,
+                return_logprobs=logprobs_dims is not None,
+            )
+
+            if self.trace_replay_state is not None:
+                # Overwrite sampled tokens with the replay trace up-front so that
+                # computed logprobs reflect the real distribution of the forced token.
+                self.trace_replay_state.apply_trace(sampled, idx_mapping)
+
+            if logprobs_dims is not None:
+                num_logprobs, max_per_req_token_ids = logprobs_dims
+                if self.logprobs_mode in PROCESSED_LOGPROBS_MODES:
+                    logits = processed_logits
+                expanded_logits = logits.shape[0] != idx_mapping_np.shape[0]
+                cu_num_logits = cu_num_logits_np.tolist() if expanded_logits else None
+                logprobs_tensors = compute_topk_scores(
+                    logits,
+                    num_logprobs,
+                    sampled,
+                    cu_num_logits,
+                    logprob_token_ids_state=self.logprob_token_ids_state,
+                    expanded_idx_mapping=input_batch.expanded_idx_mapping,
+                    max_per_req_token_ids=max_per_req_token_ids,
+                    logits_mode=self.logprobs_mode in ("raw_logits", "processed_logits"),
+                )
+            else:
+                logprobs_tensors = None
 
         # 1 sampled token per request, except chunked-prefill requests
         # (seq_len < prefill_len) which aren't done prefilling and produce no
@@ -219,6 +277,53 @@ class Sampler:
             sampling_mask_tensors=sampling_mask_tensors,
         )
         return sampler_output
+
+    def _can_use_sm70_fused_sample(
+        self,
+        logits: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        logprobs_dims: tuple[int, int] | None,
+    ) -> bool:
+        if not self._use_sm70_fused_sampler:
+            return False
+        if (
+            self.trace_replay_state is not None
+            or self._has_custom_logits_processors
+            or logits.dtype != torch.float16
+            or not logits.is_cuda
+            or logits.stride(1) != 1
+            or logits.shape[0] != idx_mapping_np.shape[0]
+            or logits.shape[0] == 0
+        ):
+            return False
+        if logprobs_dims is not None:
+            num_lp, max_custom_lp = logprobs_dims
+            if (
+                self.logprobs_mode in PROCESSED_LOGPROBS_MODES
+                or max_custom_lp > 0
+                or num_lp < 0
+                or num_lp > 64
+            ):
+                return False
+        if (
+            np.any(self.logit_bias_state.use_logit_bias[idx_mapping_np])
+            or np.any(self.bad_words_state.num_bad_words.np[idx_mapping_np] > 0)
+            or (
+                self.thinking_budget_state.enabled
+                and np.any(
+                    self.thinking_budget_state.use_thinking_budget[idx_mapping_np]
+                )
+            )
+            or np.any(self.penalties_state.frequency_penalty.np[idx_mapping_np] != 0.0)
+        ):
+            return False
+        temp_np = self.sampling_states.temperature.np[idx_mapping_np]
+        non_greedy = temp_np != 0.0
+        if np.any(non_greedy):
+            tk = self.sampling_states.top_k.np[idx_mapping_np][non_greedy]
+            if np.any((tk < 1) | (tk > 64)):
+                return False
+        return True
 
     def apply_sampling_params(
         self,

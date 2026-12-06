@@ -20,7 +20,7 @@ from vllm.v1.worker.gpu.sample.logits_processor.interface import (
 # Penalty stub for samplers that apply no penalties (the diffusion
 # samplers): the runner reads penalties_state.output_bin_counts, and
 # post_update treats None as "no penalty bookkeeping".
-NO_PENALTIES_STATE = SimpleNamespace(output_bin_counts=None)
+NO_PENALTIES_STATE = SimpleNamespace(output_bin_counts=None, output_bin_mask=None)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -47,6 +47,11 @@ class PenaltiesState(LogitsProcessor):
 
         # Statistics for penalties.
         self.prompt_bin_mask = torch.zeros(
+            max_num_reqs, cdiv(vocab_size, 32), dtype=torch.int32, device=self.device
+        )
+        # 1-bit presence mask for output tokens (32x smaller than output_bin_counts;
+        # used whenever frequency_penalty == 0 to avoid reading int32 counts per step).
+        self.output_bin_mask = torch.zeros(
             max_num_reqs, cdiv(vocab_size, 32), dtype=torch.int32, device=self.device
         )
         # TODO(woosuk): This tensor is rarely used but can be very large, taking up
@@ -84,6 +89,7 @@ class PenaltiesState(LogitsProcessor):
                 self.prompt_bin_mask,
                 self.output_bin_counts,
                 max_prefill_len,
+                output_bin_mask=self.output_bin_mask,
             )
             self._new_penalties_reqs.clear()
 
@@ -106,6 +112,7 @@ class PenaltiesState(LogitsProcessor):
             self.presence_penalty.gpu,
             self.prompt_bin_mask,
             self.output_bin_counts,
+            output_bin_mask=self.output_bin_mask,
         )
         return logits
 
@@ -124,8 +131,11 @@ def _penalties_kernel(
     prompt_bin_mask_stride,
     output_bin_counts_ptr,
     output_bin_counts_stride,
+    output_bin_mask_ptr,
+    output_bin_mask_stride,
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
+    HAS_OUTPUT_MASK: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
@@ -148,6 +158,35 @@ def _penalties_kernel(
     logits = tl.load(logits_ptr + token_idx * logits_stride + block, mask=mask)
     logits = logits.to(tl.float32)
 
+    pos = tl.load(expanded_local_pos_ptr + token_idx)
+    start_idx = token_idx - pos
+
+    if HAS_OUTPUT_MASK and (not use_freq_penalty):
+        packed_block = block_idx * BLOCK_SIZE // 32 + tl.arange(0, BLOCK_SIZE // 32)
+        packed_out_mask = tl.load(
+            output_bin_mask_ptr + req_state_idx * output_bin_mask_stride + packed_block,
+            mask=packed_block < tl.cdiv(vocab_size, 32),
+            other=0,
+        )
+        output_bin_mask = (packed_out_mask[:, None] >> (tl.arange(0, 32)[None, :])) & 1
+        output_bin_mask = output_bin_mask.to(tl.int1).reshape(BLOCK_SIZE)
+        for prev_pos in tl.range(pos):
+            prev_token = tl.load(token_ids_ptr + start_idx + prev_pos + 1)
+            output_bin_mask = output_bin_mask | (block == prev_token)
+        if use_rep_penalty:
+            packed_mask = tl.load(
+                prompt_bin_mask_ptr + req_state_idx * prompt_bin_mask_stride + packed_block,
+                mask=packed_block < tl.cdiv(vocab_size, 32),
+                other=0,
+            )
+            prompt_bin_mask = (packed_mask[:, None] >> (tl.arange(0, 32)[None, :])) & 1
+            prompt_bin_mask = prompt_bin_mask.to(tl.int1).reshape(BLOCK_SIZE)
+            scale = tl.where(prompt_bin_mask | output_bin_mask, rep_penalty, 1.0)
+            logits *= tl.where(logits > 0, 1.0 / scale, scale)
+        logits -= pres_penalty * output_bin_mask
+        tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)
+        return
+
     base_output_counts = tl.load(
         output_bin_counts_ptr + req_state_idx * output_bin_counts_stride + block,
         mask=mask,
@@ -157,8 +196,6 @@ def _penalties_kernel(
     # Accumulate draft token counts from previous positions directly into
     # output_bin_counts (preserves its native tensor layout, avoiding an
     # expensive shared-memory layout conversion after the loop).
-    pos = tl.load(expanded_local_pos_ptr + token_idx)
-    start_idx = token_idx - pos
     output_bin_counts = base_output_counts
     for prev_pos in tl.range(pos):
         prev_token = tl.load(token_ids_ptr + start_idx + prev_pos + 1)
@@ -201,10 +238,12 @@ def apply_penalties(
     presence_penalty: torch.Tensor,
     prompt_bin_mask: torch.Tensor,
     output_bin_counts: torch.Tensor,
+    output_bin_mask: torch.Tensor | None = None,
 ) -> None:
     num_tokens, vocab_size = logits.shape
     BLOCK_SIZE = PENALTIES_BLOCK_SIZE
     num_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
+    has_output_mask = output_bin_mask is not None
     _penalties_kernel[(num_tokens, num_blocks)](
         logits,
         logits.stride(0),
@@ -218,8 +257,11 @@ def apply_penalties(
         prompt_bin_mask.stride(0),
         output_bin_counts,
         output_bin_counts.stride(0),
+        output_bin_mask if has_output_mask else prompt_bin_mask,
+        output_bin_mask.stride(0) if has_output_mask else 0,
         vocab_size,
         BLOCK_SIZE=BLOCK_SIZE,
+        HAS_OUTPUT_MASK=has_output_mask,
     )
 
 
@@ -234,7 +276,10 @@ def _bincount_kernel(
     prompt_bin_mask_stride,
     output_bin_counts_ptr,
     output_bin_counts_stride,
+    output_bin_mask_ptr,
+    output_bin_mask_stride,
     BLOCK_SIZE: tl.constexpr,
+    HAS_OUTPUT_MASK: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
     block_idx = tl.program_id(1)
@@ -273,6 +318,15 @@ def _bincount_kernel(
             1,
             mask=mask,
         )
+        if HAS_OUTPUT_MASK:
+            idx = output_tokens // 32
+            bit_idx = output_tokens % 32
+            bit = tl.full((BLOCK_SIZE,), 1, tl.int32) << bit_idx
+            tl.atomic_or(
+                output_bin_mask_ptr + req_state_idx * output_bin_mask_stride + idx,
+                bit,
+                mask=mask,
+            )
 
 
 def bincount(
@@ -283,11 +337,16 @@ def bincount(
     prompt_bin_mask: torch.Tensor,
     output_bin_counts: torch.Tensor,
     max_prefill_len: int,
+    output_bin_mask: torch.Tensor | None = None,
 ) -> None:
     # Use index_fill_ instead of `tensor[idx] = 0` to avoid sync.
     idx_long = expanded_idx_mapping.long()
     prompt_bin_mask.index_fill_(0, idx_long, 0)
     output_bin_counts.index_fill_(0, idx_long, 0)
+    has_output_mask = output_bin_mask is not None
+    if has_output_mask:
+        assert output_bin_mask is not None
+        output_bin_mask.index_fill_(0, idx_long, 0)
     num_tokens = expanded_idx_mapping.shape[0]
     BLOCK_SIZE = 1024
     num_blocks = triton.cdiv(max_prefill_len, BLOCK_SIZE)
@@ -301,7 +360,10 @@ def bincount(
         prompt_bin_mask.stride(0),
         output_bin_counts,
         output_bin_counts.stride(0),
+        output_bin_mask if has_output_mask else prompt_bin_mask,
+        output_bin_mask.stride(0) if has_output_mask else 0,
         BLOCK_SIZE=BLOCK_SIZE,
+        HAS_OUTPUT_MASK=has_output_mask,
     )
 
 

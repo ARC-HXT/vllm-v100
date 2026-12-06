@@ -10,7 +10,11 @@ set(ATTPATT_V100_OPS_SOURCES
   csrc/attpatt_v100/ops/v100_ops_bind.cpp
   csrc/attpatt_v100/ops/v100_moe_decode.cu
   csrc/attpatt_v100/ops/v100_skinny_gemm.cu
-  csrc/attpatt_v100/ops/v100_decode_attn.cu)
+  csrc/attpatt_v100/ops/v100_decode_attn.cu
+  csrc/attpatt_v100/ops/v100_sample_topk.cu
+  csrc/attpatt_v100/ops/v100_gdn_prefill.cu
+  csrc/attpatt_v100/ops/v100_sw_prefill.cu
+  csrc/attpatt_v100/ops/v100_prefill_gemm.cpp)
 
 set_gencode_flags_for_srcs(
   SRCS "${ATTPATT_V100_OPS_SOURCES}"
@@ -30,5 +34,10 @@ define_extension_target(
   WITH_SOABI)
 
 target_compile_definitions(_attpatt_v100_ops_C PRIVATE ATTPATT_V100_CMAKE_EXT=1)
+if(TARGET CUDA::cublasLt)
+  target_link_libraries(_attpatt_v100_ops_C PRIVATE CUDA::cublasLt)
+else()
+  target_link_libraries(_attpatt_v100_ops_C PRIVATE cublasLt)
+endif()
 set_property(SOURCE ${ATTPATT_V100_OPS_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
-  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --expt-extended-lambda --use_fast_math -O3>)
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --expt-extended-lambda -O3>)

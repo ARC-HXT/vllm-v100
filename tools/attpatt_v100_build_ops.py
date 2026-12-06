@@ -98,7 +98,6 @@ def main():
                 "nvcc", "-c", path, "-o", obj,
                 "-std=c++20",
                 "-O3",
-                "--use_fast_math",
                 "--expt-relaxed-constexpr",
                 "--expt-extended-lambda",
                 "-gencode=arch=compute_70,code=sm_70",
