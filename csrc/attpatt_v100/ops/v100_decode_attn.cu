@@ -757,7 +757,7 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
   constexpr int LPR = D / ATTN_VEC;
   constexpr int SLOTS = ATTN_NT / LPR;
   constexpr int PR = LPR < 32 ? ATTN_NW : SLOTS;
-  constexpr int UNROLL = 4;
+  constexpr int UNROLL = (D == 512) ? 8 : 4;
   constexpr int PBUF_FLOATS = (ATTN_PART * GH > PR * D) ? (ATTN_PART * GH) : (PR * D);
   constexpr int K_CHUNKS = D / (ATTN_VEC * ATTN_TG);
 
@@ -805,7 +805,7 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
   }
   const int nq = hkv * gq;
 
-  __shared__ __align__(16) float2 qs2[2][GH][K_CHUNKS][4][ATTN_TG];
+  __shared__ __align__(16) uint4 qs_h[2][GH][K_CHUNKS][ATTN_TG];  // 1 LDS.128 per head/chunk (4x fewer LDS & half SMEM!)
   __shared__ __align__(16) float pbuf[2][PBUF_FLOATS];
   __shared__ int32_t s_blk[ATTN_PART];
   __shared__ int32_t s_off[ATTN_PART];
@@ -823,28 +823,23 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
   const int lwarp = ltid >> 5;    // 0..3
   const int lane = ltid & 31;
   const int g_base = wg * GH;
-  const float q_scale = SOFTCAP ? scale : (scale * ATTN_LOG2E);
-  const float inv_softcap = SOFTCAP ? (1.0f / softcap) : 0.0f;
+  const float q_scale = SOFTCAP ? (scale / softcap) : (scale * ATTN_LOG2E);
   const float softcap_log2 = SOFTCAP ? (softcap * ATTN_LOG2E) : 0.0f;
   const int page_mask = page - 1;
 
-  for (int i = ltid; i < GH * (D / 2); i += ATTN_NT) {
-    const int g = i / (D / 2);
-    const int d2 = i - g * (D / 2);
-    const int vec8 = d2 >> 2;
-    const int e = d2 & 3;
-    const int kc_idx = vec8 >> 3;
-    const int lane_gl = vec8 & 7;
+  for (int i = ltid; i < GH * K_CHUNKS * ATTN_TG; i += ATTN_NT) {
+    const int g = i / (K_CHUNKS * ATTN_TG);
+    const int rem = i - g * (K_CHUNKS * ATTN_TG);
+    const int kc_idx = rem / ATTN_TG;
+    const int lane_gl = rem - kc_idx * ATTN_TG;
     const int ga = g_base + g;
-    float2 qv = make_float2(0.0f, 0.0f);
+    uint4 qv = make_uint4(0u, 0u, 0u, 0u);
     if (ga < gq) {
-      const half2 h2 = *reinterpret_cast<const half2*>(
-          q + b * s_q0 + (h * gq + ga) * s_q1 + d2 * 2);
-      qv = __half22float2(h2);
-      qv.x *= q_scale;
-      qv.y *= q_scale;
+      const uint4* qp = reinterpret_cast<const uint4*>(
+          q + b * s_q0 + (h * gq + ga) * s_q1);
+      qv = __ldg(qp + kc_idx * ATTN_TG + lane_gl);
     }
-    qs2[wg][g][kc_idx][e][lane_gl] = qv;
+    qs_h[wg][g][kc_idx][lane_gl] = qv;
   }
 
   const int32_t* btrow = bt + b * s_bt;
@@ -898,42 +893,11 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
 
         float a0[GH], a1[GH];
 #pragma unroll
-        for (int g = 0; g < GH; ++g) { a0[g] = 0.0f; a1[g] = 0.0f; }
-        {
-          const half2* hv0 = reinterpret_cast<const half2*>(&r00);
-          const half2* hv1 = reinterpret_cast<const half2*>(&r01);
-#pragma unroll
-          for (int e = 0; e < 4; ++e) {
-            const float2 f0 = __half22float2(hv0[e]);
-            const float2 f1 = __half22float2(hv1[e]);
-#pragma unroll
-            for (int g = 0; g < GH; ++g) {
-              const float2 q0 = qs2[wg][g][0][e][gl];
-              const float2 q1 = qs2[wg][g][1][e][gl];
-              a0[g] = fmaf(q0.x, f0.x, a0[g]);
-              a0[g] = fmaf(q0.y, f0.y, a0[g]);
-              a0[g] = fmaf(q1.x, f1.x, a0[g]);
-              a0[g] = fmaf(q1.y, f1.y, a0[g]);
-            }
-          }
-        }
-        {
-          const half2* hv0 = reinterpret_cast<const half2*>(&r10);
-          const half2* hv1 = reinterpret_cast<const half2*>(&r11);
-#pragma unroll
-          for (int e = 0; e < 4; ++e) {
-            const float2 f0 = __half22float2(hv0[e]);
-            const float2 f1 = __half22float2(hv1[e]);
-#pragma unroll
-            for (int g = 0; g < GH; ++g) {
-              const float2 q0 = qs2[wg][g][0][e][gl];
-              const float2 q1 = qs2[wg][g][1][e][gl];
-              a1[g] = fmaf(q0.x, f0.x, a1[g]);
-              a1[g] = fmaf(q0.y, f0.y, a1[g]);
-              a1[g] = fmaf(q1.x, f1.x, a1[g]);
-              a1[g] = fmaf(q1.y, f1.y, a1[g]);
-            }
-          }
+        for (int g = 0; g < GH; ++g) {
+          const uint4 q0 = qs_h[wg][g][0][gl];
+          const uint4 q1 = qs_h[wg][g][1][gl];
+          a0[g] = attn_dot_u4(q0, r00) + attn_dot_u4(q1, r01);
+          a1[g] = attn_dot_u4(q0, r10) + attn_dot_u4(q1, r11);
         }
 #pragma unroll
         for (int mask = ATTN_TG / 2; mask; mask >>= 1) {
@@ -944,11 +908,14 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
           }
         }
         if (gl == 0) {
-          if constexpr (SOFTCAP) {
 #pragma unroll
-            for (int g = 0; g < GH; ++g) {
-              a0[g] = softcap_log2 * tanhf(a0[g] * inv_softcap);
-              a1[g] = softcap_log2 * tanhf(a1[g] * inv_softcap);
+          for (int g = 0; g < GH; ++g) {
+            if constexpr (SOFTCAP) {
+              a0[g] = softcap_log2 * tanhf(a0[g] * q_scale);
+              a1[g] = softcap_log2 * tanhf(a1[g] * q_scale);
+            } else {
+              a0[g] *= q_scale;
+              a1[g] *= q_scale;
             }
           }
           attn_store_p<GH>(pbuf[wg], t, a0);
@@ -958,23 +925,12 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
       if (t < nc) {
         const uint4* kp = reinterpret_cast<const uint4*>(
             kc_h + static_cast<int64_t>(s_blk[t]) * s_kb + static_cast<int64_t>(s_off[t]) * s_kp);
+        const uint4 r00 = __ldg(kp + gl);
+        const uint4 r01 = __ldg(kp + gl + ATTN_TG);
         float a[GH];
 #pragma unroll
-        for (int g = 0; g < GH; ++g) a[g] = 0.0f;
-#pragma unroll
-        for (int kc_idx = 0; kc_idx < 2; ++kc_idx) {
-          const uint4 raw = __ldg(kp + gl + kc_idx * ATTN_TG);
-          const half2* hv = reinterpret_cast<const half2*>(&raw);
-#pragma unroll
-          for (int e = 0; e < 4; ++e) {
-            const float2 f = __half22float2(hv[e]);
-#pragma unroll
-            for (int g = 0; g < GH; ++g) {
-              const float2 qf = qs2[wg][g][kc_idx][e][gl];
-              a[g] = fmaf(qf.x, f.x, a[g]);
-              a[g] = fmaf(qf.y, f.y, a[g]);
-            }
-          }
+        for (int g = 0; g < GH; ++g) {
+          a[g] = attn_dot_u4(qs_h[wg][g][0][gl], r00) + attn_dot_u4(qs_h[wg][g][1][gl], r01);
         }
 #pragma unroll
         for (int mask = ATTN_TG / 2; mask; mask >>= 1) {
@@ -982,9 +938,10 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
           for (int g = 0; g < GH; ++g) a[g] += __shfl_xor_sync(group_mask, a[g], mask, ATTN_TG);
         }
         if (gl == 0) {
-          if constexpr (SOFTCAP) {
 #pragma unroll
-            for (int g = 0; g < GH; ++g) a[g] = softcap_log2 * tanhf(a[g] * inv_softcap);
+          for (int g = 0; g < GH; ++g) {
+            if constexpr (SOFTCAP) a[g] = softcap_log2 * tanhf(a[g] * q_scale);
+            else a[g] *= q_scale;
           }
           attn_store_p<GH>(pbuf[wg], t, a);
         }
@@ -1006,17 +963,10 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
           }
 #pragma unroll
           for (int k = 0; k < 4; ++k) {
-            const half2* hv = reinterpret_cast<const half2*>(&rv[k]);
             const int kc_idx = b4 * 4 + k;
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-              const float2 f = __half22float2(hv[e]);
-#pragma unroll
-              for (int g = 0; g < GH; ++g) {
-                const float2 qf = qs2[wg][g][kc_idx][e][gl];
-                a[g] = fmaf(qf.x, f.x, a[g]);
-                a[g] = fmaf(qf.y, f.y, a[g]);
-              }
+            for (int g = 0; g < GH; ++g) {
+              a[g] += attn_dot_u4(qs_h[wg][g][kc_idx][gl], rv[k]);
             }
           }
         }
@@ -1026,9 +976,10 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
           for (int g = 0; g < GH; ++g) a[g] += __shfl_xor_sync(group_mask, a[g], mask, ATTN_TG);
         }
         if (gl == 0) {
-          if constexpr (SOFTCAP) {
 #pragma unroll
-            for (int g = 0; g < GH; ++g) a[g] = softcap_log2 * tanhf(a[g] * inv_softcap);
+          for (int g = 0; g < GH; ++g) {
+            if constexpr (SOFTCAP) a[g] = softcap_log2 * tanhf(a[g] * q_scale);
+            else a[g] *= q_scale;
           }
           attn_store_p<GH>(pbuf[wg], t, a);
         }
@@ -1427,11 +1378,13 @@ at::Tensor decode_attn_fp16(
   //   3 = 2 <= B <= 64 inline plan (ZERO attn_plan_kernel launch! Saves 0.20-0.23 ms/step!).
   //   0 = B > 64 multi-row adaptive plan kernel.
   //   80-SM wave-aligned targets: 160 for D=512 (2 CTAs/SM), 320 for bh<=64 D<=256 (4 CTAs/SM).
+  // Plan mode V15.1: wave-exact balanced targets for D=512 (2 CTAs/SM = 160 CTAs = 1.0 wave for B=1..8,
+  // 4 CTAs/SM = 320 CTAs = 2.0 waves at bh=64 eliminating 2-vs-3 split imbalance on B=32 hkv=2!)
   const int32_t plan_mode =
       (bh >= 256 || (bh >= 128 && (D == 512 || short_win))) ? 2 : ((B == 1) ? 1 : ((B <= 64) ? 3 : 0));
-  const int32_t target = (B == 1)
-                             ? ((D == 256) ? 240 : 160)
-                             : (short_win ? 128 : ((D == 512) ? 160 : ((bh <= 64) ? 320 : 256)));
+  int32_t target = (B == 1)
+                       ? ((D == 256) ? 240 : 160)
+                       : (short_win ? 128 : ((D == 512) ? ((bh == 64) ? 320 : 160) : ((bh <= 64) ? 320 : 256)));
   const int32_t min_seg = (B == 1)
                               ? (short_win ? 16 : 64)
                               : (short_win ? 128 : ((bh >= 96 && D >= 256) ? 256 : 128));

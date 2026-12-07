@@ -13,6 +13,8 @@ set(ATTPATT_V100_OPS_SOURCES
   csrc/attpatt_v100/ops/v100_decode_attn.cu
   csrc/attpatt_v100/ops/v100_sample_topk.cu
   csrc/attpatt_v100/ops/v100_gdn_prefill.cu
+  csrc/attpatt_v100/ops/v100_gdn_decode.cu
+  csrc/attpatt_v100/ops/v100_mla_decode.cu
   csrc/attpatt_v100/ops/v100_sw_prefill.cu
   csrc/attpatt_v100/ops/v100_prefill_gemm.cpp
   csrc/attpatt_v100/ops/v100_fused_norm_rope.cu)

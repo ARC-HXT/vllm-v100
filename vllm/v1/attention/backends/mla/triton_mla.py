@@ -259,14 +259,32 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
         # The builder reserves after memory profiling; reserve its upper bound
         # here so the KV cache is sized around it.
         vllm_config = self._vllm_config
+        max_rows = (
+            vllm_config.scheduler_config.max_num_seqs
+            * max_decode_query_len(vllm_config)
+        )
+        q_heads = self.num_heads * self.dcp_world_size
         _reserve_attn_logits_workspace(
             vllm_config,
-            vllm_config.scheduler_config.max_num_seqs
-            * max_decode_query_len(vllm_config),
-            self.num_heads * self.dcp_world_size,
+            max_rows,
+            q_heads,
             self.kv_lora_rank,
             self.decode_sliding_window,
         )
+        if (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability(70)
+            and self.kv_lora_rank == 512
+            and self.qk_rope_head_dim == 64
+        ):
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            if _v100_ops.mla_decode_enabled():
+                need = _v100_ops.mla_decode_workspace_floats(max_rows, q_heads, 0)
+                if need > 0:
+                    _v100_ops.reserve_mla_workspace(
+                        current_platform.current_device(), need
+                    )
 
     def forward_mha(self, *args, **kwargs) -> None:
         if self.decode_sliding_window is not None:
@@ -354,6 +372,32 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
             else:
                 # Non-causal draft block: every row sees the same prefix.
                 seq_lens = seq_lens.repeat_interleave(query_len)
+
+        # SM70 native Volta HMMA.884 split-K absorbed MLA fast path (3.8x-5.5x vs Triton)
+        if (
+            self.kv_lora_rank == 512
+            and self.qk_rope_head_dim == 64
+            and q.dtype == torch.float16
+            and kv_c_and_k_pe_cache.dtype == torch.float16
+            and self.kv_cache_dtype in ("auto", "float16", "half")
+            and q.stride(-1) == 1
+            and kv_c_and_k_pe_cache.stride(-1) == 1
+        ):
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            if _v100_ops.mla_decode_enabled(q.device):
+                return _v100_ops.mla_decode(
+                    q=q,
+                    kv_cache=kv_c_and_k_pe_cache,
+                    block_table=block_table,
+                    seq_lens=seq_lens,
+                    out=o,
+                    lse=lse,
+                    scale=self.scale,
+                    window=self.decode_sliding_window or 0,
+                    num_kv_splits=1 if envs.VLLM_BATCH_INVARIANT else 0,
+                    workspace=attn_logits,
+                )
 
         # Run MQA — always pass layer scales. When KV cache is
         # BF16 the kernel's `if dtype.is_fp8()` check is a no-op.

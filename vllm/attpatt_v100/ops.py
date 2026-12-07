@@ -43,6 +43,9 @@ _gemm_ws_f32: dict[int, torch.Tensor] = {}
 _attn_scratch_f32: dict[int, torch.Tensor] = {}
 _sample_scratch_i32: dict[int, torch.Tensor] = {}
 _gdn_ws_f16: dict[int, torch.Tensor] = {}
+_gdn_dec_ws_f32: dict[int, torch.Tensor] = {}
+_gdn_dec_done_i32: dict[int, torch.Tensor] = {}
+_mla_ws_f32: dict[int, torch.Tensor] = {}
 _attn_locked: set[int] = set()
 
 
@@ -193,7 +196,8 @@ def decode_attn_route(
 ) -> str:
     """Returns 'cuda_aot' or 'triton' for split-KV decode attention.
     Measured V100 crossover: hand-written CUDA AOT beats Triton on G <= 4 for D in {128, 256, 512}
-    (up to 1.41x faster, 98.3% HBM); Triton's Volta HMMA path wins on G >= 5 or D < 128."""
+    (up to 1.41x faster, 98.3% HBM) AND on D == 512 for all G <= 8 (V15.1 beats Triton 1.06x-4.81x
+    across Gemma-4 31B/E4B shapes); Triton's Volta HMMA path wins on G >= 5 for D <= 256 or D < 128."""
     if num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
         return "triton"
     g = num_q_heads // num_kv_heads
@@ -202,10 +206,30 @@ def decode_attn_route(
             return "cuda_aot"
         return "triton"
     if split_impl == "auto":
+        if head_dim == 512 and g in CUDA_AOT_MAX_GROUPS:
+            return "cuda_aot"
         if head_dim in CUDA_AOT_HEAD_DIMS and g in CUDA_AOT_AUTO_GROUPS:
             return "cuda_aot"
         return "triton"
     return "triton"
+
+
+def mla_decode_eligible(
+    *,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    is_fp16: bool,
+    kv_cache_dtype: str = "auto",
+    is_contiguous_last: bool = True,
+) -> bool:
+    """Pure-Python eligibility predicate for SM70 native Volta HMMA.884 absorbed MLA decode."""
+    return (
+        kv_lora_rank == 512
+        and qk_rope_head_dim == 64
+        and is_fp16
+        and kv_cache_dtype in ("auto", "float16", "half")
+        and is_contiguous_last
+    )
 
 
 def decode_attn_scratch_floats(max_rows: int, num_q_heads: int, head_dim: int, num_kv_heads: int) -> int:
@@ -714,7 +738,8 @@ def gdn_chunk_prefill(
         if output_final_state
         else None
     )
-    need_f16 = q.size(0) * q.size(1) * H * 320
+    # V8 minimum-bytes workspace: ONLY Ai [bth, 64] + Aqk [bth, 64] = bth * 128 halves
+    need_f16 = q.size(0) * q.size(1) * H * 128
     scratch_f16 = _get_gdn_prefill_scratch(q.device, need_f16)
 
     torch.ops._attpatt_v100_ops.gdn_chunk_prefill_fp16(
@@ -814,11 +839,255 @@ def prefill_gemm(
     return y if ok else None
 
 
+def gdn_decode_enabled(device=None) -> bool:
+    """True when SM70 fully-fused GDN decode (conv1d+L2+gate+recurrence+RMSNormGated) is enabled."""
+    if os.environ.get("ATTPATT_V100_GDN_DECODE", "1") == "0":
+        return False
+    return (
+        is_sm70(device)
+        and available()
+        and hasattr(torch.ops._attpatt_v100_ops, "gdn_decode_fused_fp16")
+    )
+
+
+def reserve_gdn_decode_workspace(
+    device,
+    max_batch: int = 256,
+    num_k_heads: int = 16,
+    num_v_heads: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pre-allocate CUDA-graph-safe scratch_f32 and zero-init self-resetting done_cnt for GDN decode."""
+    i = _dev_idx(device)
+    bh = max(1, max_batch) * max(1, num_v_heads)
+    need_f32 = 2 * max(1, max_batch) * max(1, num_k_heads) * 128 + 2 * bh * 128 + 2 * bh
+    cap_f32 = max(need_f32, 4 * 1024 * 1024)
+    ws = _gdn_dec_ws_f32.get(i)
+    if ws is None or ws.numel() < need_f32:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("attpatt V100 GDN decode scratch must be reserved before CUDA graph capture")
+        if ws is not None:
+            _retired.append(ws)
+        ws = torch.empty(cap_f32, dtype=torch.float32, device=torch.device("cuda", i))
+        _gdn_dec_ws_f32[i] = ws
+    cap_done = max(bh, 16384)
+    done = _gdn_dec_done_i32.get(i)
+    if done is None or done.numel() < bh:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("attpatt V100 GDN decode done_cnt must be reserved before CUDA graph capture")
+        if done is not None:
+            _retired.append(done)
+        done = torch.zeros(cap_done, dtype=torch.int32, device=torch.device("cuda", i))
+        _gdn_dec_done_i32[i] = done
+    return ws, done
+
+
+def gdn_decode_fused(
+    mixed_qkv: torch.Tensor,
+    z: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    conv_w: torch.Tensor,
+    conv_b: torch.Tensor | None,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_weight: torch.Tensor,
+    state_indices: torch.Tensor,
+    out: torch.Tensor,
+    num_k_heads: int,
+    scale: float,
+    norm_eps: float,
+    is_silu: bool = True,
+) -> torch.Tensor:
+    """SM70 fully-fused GDN decode (conv1d + L2-norm + gating + BV=8 recurrence + RMSNormGated)."""
+    if _loaded is None:
+        available()
+    B = mixed_qkv.shape[0]
+    if B == 0:
+        return out
+    HV = ssm_state.shape[1]
+    if not conv_w.is_contiguous():
+        conv_w = conv_w.contiguous()
+    if conv_b is not None and not conv_b.is_contiguous():
+        conv_b = conv_b.contiguous()
+    if A_log.dtype != torch.float32 or not A_log.is_contiguous():
+        A_log = A_log.to(torch.float32).contiguous()
+    if not dt_bias.is_contiguous():
+        dt_bias = dt_bias.contiguous()
+    if not norm_weight.is_contiguous():
+        norm_weight = norm_weight.contiguous()
+    if state_indices.dtype != torch.int32 or not state_indices.is_contiguous():
+        state_indices = state_indices.to(torch.int32).contiguous()
+
+    ws, done = reserve_gdn_decode_workspace(mixed_qkv.device, B, num_k_heads, HV)
+    torch.ops._attpatt_v100_ops.gdn_decode_fused_fp16(
+        mixed_qkv,
+        z,
+        b,
+        a,
+        conv_w,
+        conv_b,
+        conv_state,
+        ssm_state,
+        A_log,
+        dt_bias,
+        norm_weight,
+        state_indices,
+        out,
+        ws,
+        done,
+        int(num_k_heads),
+        float(scale),
+        float(norm_eps),
+        bool(is_silu),
+    )
+    return out
+
+
+def gdn_gated_rmsnorm_enabled(device=None) -> bool:
+    """True when SM70 zero-SMEM D=128 fused GDN gated RMSNorm is enabled."""
+    if os.environ.get("ATTPATT_V100_FUSED_NORM_ROPE", "1") == "0":
+        return False
+    return (
+        is_sm70(device)
+        and available()
+        and hasattr(torch.ops._attpatt_v100_ops, "fused_gdn_gated_rmsnorm_fp16")
+    )
+
+
+def gdn_gated_rmsnorm(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    eps: float,
+    num_v_heads: int,
+    head_v_dim: int = 128,
+    norm_before_gate: bool = True,
+    is_silu: bool = True,
+) -> torch.Tensor:
+    """SM70 16-threads/head uint4 fused GDN gated RMSNorm (D=128, supports in-place out==x)."""
+    if _loaded is None:
+        available()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    torch.ops._attpatt_v100_ops.fused_gdn_gated_rmsnorm_fp16(
+        x,
+        z,
+        weight,
+        out,
+        float(eps),
+        int(num_v_heads),
+        int(head_v_dim),
+        bool(norm_before_gate),
+        bool(is_silu),
+    )
+    return out
+
+
+def mla_decode_enabled(device=None) -> bool:
+    """True when SM70 Volta HMMA.884 split-K absorbed MLA decode (R=512, P=64) is enabled."""
+    if os.environ.get("ATTPATT_V100_MLA_DECODE", "1") == "0":
+        return False
+    return (
+        is_sm70(device)
+        and available()
+        and hasattr(torch.ops._attpatt_v100_ops, "mla_decode_fp16")
+    )
+
+
+def mla_decode_workspace_floats(B: int, H: int, num_kv_splits: int = 0) -> int:
+    """Exact FP32 workspace floats required by v100_mla_decode.cu V2."""
+    if B <= 0 or H <= 0:
+        return 0
+    mt = 4 if H >= 48 else (2 if H >= 24 else 1)
+    mh = 16 * mt
+    n_hb = (H + mh - 1) // mh
+    target_ctas = 160 if mt == 1 else 80
+    if num_kv_splits <= 0:
+        base_ctas = B * n_hb
+        cap = 32 if base_ctas <= 2 else 64
+        nsplit = 1 if base_ctas >= target_ctas else max(1, min(cap, (target_ctas + base_ctas - 1) // base_ctas))
+    else:
+        nsplit = min(128, num_kv_splits)
+    if nsplit <= 1:
+        return 0
+    return B * H * nsplit * 514
+
+
+def reserve_mla_workspace(device, min_floats: int) -> torch.Tensor:
+    """Reserve per-device CUDA-graph-safe FP32 scratch for SM70 HMMA.884 MLA decode."""
+    i = _dev_idx(device)
+    need = max(1, min_floats)
+    buf = _mla_ws_f32.get(i)
+    if buf is None or buf.numel() < need:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("attpatt V100 MLA decode scratch must be reserved before CUDA graph capture")
+        if buf is not None:
+            _retired.append(buf)
+        cap = max(need, 8 * 1024 * 1024)
+        buf = torch.empty(cap, dtype=torch.float32, device=torch.device("cuda", i))
+        _mla_ws_f32[i] = buf
+    return buf
+
+
+def mla_decode(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    scale: float,
+    window: int = 0,
+    num_kv_splits: int = 0,
+    workspace: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """SM70 Volta HMMA.884 split-K absorbed MLA decode (R=512, P=64, FP16 I/O, FP32 accum/softmax)."""
+    if _loaded is None:
+        available()
+    B, H = q.shape[0], q.shape[1]
+    if B == 0 or H == 0:
+        return out, lse
+    if block_table.dtype != torch.int32 or block_table.stride(-1) != 1:
+        block_table = block_table.to(torch.int32).contiguous()
+    if seq_lens.dtype != torch.int32 or not seq_lens.is_contiguous():
+        seq_lens = seq_lens.to(torch.int32).contiguous()
+    need = mla_decode_workspace_floats(B, H, num_kv_splits)
+    if (
+        workspace is not None
+        and workspace.is_cuda
+        and workspace.dtype == torch.float32
+        and workspace.is_contiguous()
+        and workspace.numel() >= need
+    ):
+        ws = workspace.view(-1)
+    else:
+        ws = reserve_mla_workspace(q.device, need)
+    torch.ops._attpatt_v100_ops.mla_decode_fp16(
+        q,
+        kv_cache,
+        block_table,
+        seq_lens,
+        out,
+        lse,
+        ws,
+        float(scale),
+        int(window or 0),
+        int(num_kv_splits),
+    )
+    return out, lse
+
+
 def _reset_for_tests() -> None:
     _moe_scratch_i32.clear()
     _gemm_ws_f32.clear()
     _attn_scratch_f32.clear()
     _sample_scratch_i32.clear()
     _gdn_ws_f16.clear()
+    _gdn_dec_ws_f32.clear()
+    _gdn_dec_done_i32.clear()
+    _mla_ws_f32.clear()
     _attn_locked.clear()
     _retired.clear()

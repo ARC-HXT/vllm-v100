@@ -78,7 +78,10 @@ def test_decode_attn_route_auto_splits_fma_and_hmma():
     assert ops.decode_attn_route(num_q_heads=32, num_kv_heads=8, head_dim=128, split_impl="auto") == "cuda_aot"
     assert ops.decode_attn_route(num_q_heads=8, num_kv_heads=2, head_dim=512, split_impl="auto") == "cuda_aot"
     assert ops.decode_attn_route(num_q_heads=16, num_kv_heads=4, head_dim=256, split_impl="auto") == "cuda_aot"
-    # G >= 5 or D < 128 -> Triton (Volta HMMA)
+    # D == 512, G <= 8 (e.g. Gemma-4 31B/E4B full-attention G=8) -> precompiled CUDA AOT V15.1
+    assert ops.decode_attn_route(num_q_heads=16, num_kv_heads=2, head_dim=512, split_impl="auto") == "cuda_aot"
+    assert ops.decode_attn_route(num_q_heads=8, num_kv_heads=1, head_dim=512, split_impl="auto") == "cuda_aot"
+    # G >= 5 (for D <= 256) or D < 128 -> Triton (Volta HMMA)
     assert ops.decode_attn_route(num_q_heads=28, num_kv_heads=4, head_dim=128, split_impl="auto") == "triton"
     assert ops.decode_attn_route(num_q_heads=32, num_kv_heads=4, head_dim=128, split_impl="auto") == "triton"
     assert ops.decode_attn_route(num_q_heads=14, num_kv_heads=2, head_dim=64, split_impl="auto") == "triton"

@@ -184,6 +184,39 @@ void fused_gdn_gated_rmsnorm_fp16(
     bool norm_before_gate,
     bool is_silu);
 
+void gdn_decode_fused_fp16(
+    const at::Tensor& mixed_qkv,
+    const at::Tensor& z,
+    const at::Tensor& b,
+    const at::Tensor& a,
+    const at::Tensor& conv_w,
+    const c10::optional<at::Tensor>& conv_b,
+    at::Tensor& conv_state,
+    at::Tensor& ssm_state,
+    const at::Tensor& A_log,
+    const at::Tensor& dt_bias,
+    const at::Tensor& norm_weight,
+    const at::Tensor& state_indices,
+    at::Tensor& out,
+    at::Tensor& scratch_f32,
+    at::Tensor& done_cnt,
+    int64_t num_k_heads,
+    double scale,
+    double norm_eps,
+    bool is_silu);
+
+void mla_decode_fp16(
+    const at::Tensor& q,
+    const at::Tensor& kv_cache,
+    const at::Tensor& block_table,
+    const at::Tensor& seq_lens,
+    at::Tensor& out,
+    at::Tensor& lse,
+    at::Tensor& scratch_f32,
+    double scale,
+    int64_t window,
+    int64_t num_kv_splits);
+
 inline at::Tensor rmsnorm_fp16_meta(
     const at::Tensor& x, const at::Tensor&, double, bool) {
   return at::empty_like(x);
@@ -278,6 +311,16 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
   m.def(
       "fused_gdn_gated_rmsnorm_fp16(Tensor x, Tensor z, Tensor weight, Tensor(a!) out, "
       "float eps, int num_v_heads, int head_v_dim, bool norm_before_gate, bool is_silu) -> ()");
+  m.def(
+      "gdn_decode_fused_fp16(Tensor mixed_qkv, Tensor z, Tensor b, Tensor a, "
+      "Tensor conv_w, Tensor? conv_b, Tensor(a!) conv_state, Tensor(b!) ssm_state, "
+      "Tensor A_log, Tensor dt_bias, Tensor norm_weight, Tensor state_indices, "
+      "Tensor(c!) out, Tensor(d!) scratch_f32, Tensor(e!) done_cnt, "
+      "int num_k_heads, float scale, float norm_eps, bool is_silu) -> ()");
+  m.def(
+      "mla_decode_fp16(Tensor q, Tensor kv_cache, Tensor block_table, Tensor seq_lens, "
+      "Tensor(a!) out, Tensor(b!) lse, Tensor(c!) scratch_f32, "
+      "float scale, int window, int num_kv_splits) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
@@ -296,6 +339,8 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
   m.impl("fused_post_add_scale_rmsnorm_fp16", &attpatt_v100::fused_post_add_scale_rmsnorm_fp16);
   m.impl("fused_post_add_scale_pre_rmsnorm_fp16", &attpatt_v100::fused_post_add_scale_pre_rmsnorm_fp16);
   m.impl("fused_gdn_gated_rmsnorm_fp16", &attpatt_v100::fused_gdn_gated_rmsnorm_fp16);
+  m.impl("gdn_decode_fused_fp16", &attpatt_v100::gdn_decode_fused_fp16);
+  m.impl("mla_decode_fp16", &attpatt_v100::mla_decode_fp16);
 }
 
 TORCH_LIBRARY_IMPL(_attpatt_v100_ops, Meta, m) {

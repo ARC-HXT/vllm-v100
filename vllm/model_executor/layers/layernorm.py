@@ -438,6 +438,48 @@ def _fla_rms_norm_gated(
     norm_before_gate: bool,
     activation: str,
 ) -> torch.Tensor:
+    if (
+        z is not None
+        and x.is_cuda
+        and x.dtype == torch.float16
+        and z.dtype == torch.float16
+        and x.shape == z.shape
+        and x.ndim in (2, 3)
+        and x.shape[-1] == 128
+        and weight.numel() == 128
+        and weight.dtype in (torch.float16, torch.float32)
+        and group_size in (None, 128)
+        and activation in ("silu", "swish", "sigmoid")
+    ):
+        if x.ndim == 3:
+            num_v_heads = x.shape[1]
+            x_ok = x.is_contiguous()
+            z_ok = z.is_contiguous() or (z.stride(2) == 1 and z.stride(1) == 128 and (z.stride(0) & 7) == 0)
+        else:
+            num_v_heads = 1
+            x_ok = x.stride(1) == 1 and (x.stride(0) & 7) == 0
+            z_ok = z.stride(1) == 1 and (z.stride(0) & 7) == 0
+        if x_ok and z_ok and (x.data_ptr() & 15) == 0 and (z.data_ptr() & 15) == 0:
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            if _v100_ops.gdn_gated_rmsnorm_enabled(x.device):
+                out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+                x2 = x.view(x.shape[0], -1) if x.ndim == 3 else x
+                z2 = z.as_strided((z.shape[0], num_v_heads * 128), (z.stride(0), 1)) if x.ndim == 3 else z
+                o2 = out.view(out.shape[0], -1) if out.ndim == 3 else out
+                _v100_ops.gdn_gated_rmsnorm(
+                    x2,
+                    z2,
+                    weight,
+                    o2,
+                    eps=eps,
+                    num_v_heads=num_v_heads,
+                    head_v_dim=128,
+                    norm_before_gate=norm_before_gate,
+                    is_silu=(activation != "sigmoid"),
+                )
+                return out
+
     from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
         rmsnorm_fn,
     )

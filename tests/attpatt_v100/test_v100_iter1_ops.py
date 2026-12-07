@@ -57,6 +57,8 @@ def test_v100_iter2_switches_respect_off_and_non_sm70(monkeypatch):
     # Env switches OFF must strictly disable each SM70 op path
     monkeypatch.setenv("ATTPATT_V100_GDN_PREFILL", "0")
     monkeypatch.setenv("ATTPATT_V100_GDN_FUSED_CONV", "0")
+    monkeypatch.setenv("ATTPATT_V100_GDN_DECODE", "0")
+    monkeypatch.setenv("ATTPATT_V100_MLA_DECODE", "0")
     monkeypatch.setenv("ATTPATT_V100_SW_PREFILL", "0")
     monkeypatch.setenv("ATTPATT_V100_SW_PREFILL_FULL", "0")
     monkeypatch.setenv("ATTPATT_V100_FUSED_NORM_ROPE", "0")
@@ -65,6 +67,9 @@ def test_v100_iter2_switches_respect_off_and_non_sm70(monkeypatch):
     monkeypatch.setenv("ATTPATT_V100_MOE", "0")
     assert ops.gdn_prefill_enabled() is False
     assert ops.fused_conv1d_post_conv_prefill_enabled() is False
+    assert ops.gdn_decode_enabled() is False
+    assert ops.gdn_gated_rmsnorm_enabled() is False
+    assert ops.mla_decode_enabled() is False
     assert ops.sw_prefill_enabled() is False
     assert ops.sw_prefill_full_enabled() is False
     assert ops.fused_norm_rope_enabled() is False
@@ -75,6 +80,8 @@ def test_v100_iter2_switches_respect_off_and_non_sm70(monkeypatch):
     # Even with env switches ON, non-SM70 devices (e.g., SM75/SM80/SM90) must stay disabled
     monkeypatch.setenv("ATTPATT_V100_GDN_PREFILL", "1")
     monkeypatch.setenv("ATTPATT_V100_GDN_FUSED_CONV", "1")
+    monkeypatch.setenv("ATTPATT_V100_GDN_DECODE", "1")
+    monkeypatch.setenv("ATTPATT_V100_MLA_DECODE", "1")
     monkeypatch.setenv("ATTPATT_V100_SW_PREFILL", "1")
     monkeypatch.setenv("ATTPATT_V100_SW_PREFILL_FULL", "1")
     monkeypatch.setenv("ATTPATT_V100_FUSED_NORM_ROPE", "1")
@@ -86,6 +93,9 @@ def test_v100_iter2_switches_respect_off_and_non_sm70(monkeypatch):
     ):
         assert ops.gdn_prefill_enabled() is False
         assert ops.fused_conv1d_post_conv_prefill_enabled() is False
+        assert ops.gdn_decode_enabled() is False
+        assert ops.gdn_gated_rmsnorm_enabled() is False
+        assert ops.mla_decode_enabled() is False
         assert ops.sw_prefill_enabled() is False
         assert ops.sw_prefill_full_enabled() is False
         assert ops.fused_norm_rope_enabled() is False
@@ -427,4 +437,153 @@ def test_sm70_moe_v6_hmma884_all_regimes_ep_skew_cudagraph_gpu():
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(out_e, out_g)
+
+
+@pytest.mark.cpu
+def test_mla_decode_eligibility_and_workspace_sizing():
+    assert ops.mla_decode_eligible(kv_lora_rank=512, qk_rope_head_dim=64, is_fp16=True)
+    assert ops.mla_decode_eligible(
+        kv_lora_rank=512, qk_rope_head_dim=64, is_fp16=True, kv_cache_dtype="float16"
+    )
+    assert not ops.mla_decode_eligible(kv_lora_rank=256, qk_rope_head_dim=64, is_fp16=True)
+    assert not ops.mla_decode_eligible(kv_lora_rank=512, qk_rope_head_dim=128, is_fp16=True)
+    assert not ops.mla_decode_eligible(kv_lora_rank=512, qk_rope_head_dim=64, is_fp16=False)
+    assert not ops.mla_decode_eligible(
+        kv_lora_rank=512, qk_rope_head_dim=64, is_fp16=True, kv_cache_dtype="fp8"
+    )
+    # Direct single-split needs 0 workspace floats
+    assert ops.mla_decode_workspace_floats(1, 128, num_kv_splits=1) == 0
+    assert ops.mla_decode_workspace_floats(8, 128, num_kv_splits=0) == 8 * 128 * 5 * 514
+    assert ops.mla_decode_workspace_floats(1, 16, num_kv_splits=0) == 1 * 16 * 32 * 514
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and ops.is_sm70() and ops.available()),
+    reason="Requires V100 SM70 with compiled attpatt_v100_ops",
+)
+def test_sm70_wave25_gdn_decode_prefill_mla_and_d512_gpu():
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
+    from vllm.third_party.flash_linear_attention.ops import (
+        chunk_gated_delta_rule as fla_chunk_gdn,
+        fused_recurrent_gated_delta_rule_packed_decode,
+    )
+    from vllm.third_party.flash_linear_attention.ops.cumsum import chunk_local_cumsum
+    from vllm.third_party.flash_linear_attention.ops.layernorm_guard import layer_norm_fwd
+    from vllm.v1.attention.ops.triton_decode_attention import decode_attention_fwd
+
+    dev = torch.device("cuda")
+    torch.manual_seed(7)
+
+    # 1. Pillar 1: Fully-fused GDN Decode (small atomic + large bh>=2048 no-atomic, silu & sigmoid, NULL_BLOCK_ID, CUDA Graph)
+    for H, HV, B, act in ((16, 32, 1, "silu"), (16, 32, 4, "sigmoid"), (16, 32, 64, "silu")):
+        D = 128
+        qkv_dim = (2 * H + HV) * D
+        qkvz = torch.randn(B, qkv_dim + HV * D, device=dev, dtype=torch.float16) * 0.25
+        mqkv = qkvz[:, :qkv_dim]
+        z = qkvz[:, qkv_dim:].reshape(B, HV, D)
+        ba = torch.randn(B, 2 * HV, device=dev, dtype=torch.float16) * 0.25
+        bt, at = ba.chunk(2, dim=-1)
+        cw = torch.randn(qkv_dim, 4, device=dev, dtype=torch.float16) * 0.25
+        cs_ref = torch.randn(B + 3, qkv_dim, 3, device=dev, dtype=torch.float16) * 0.25
+        cs_new = cs_ref.clone()
+        ss_ref = torch.randn(B + 3, HV, D, D, device=dev, dtype=torch.float32) * 0.1
+        ss_new = ss_ref.clone()
+        A_log = torch.randn(HV, device=dev, dtype=torch.float32) * 0.25
+        dt_bias = torch.randn(HV, device=dev, dtype=torch.float16) * 0.25
+        nw = torch.randn(D, device=dev, dtype=torch.float16) * 0.5 + 1.0
+        idx = torch.arange(1, B + 1, device=dev, dtype=torch.int32)
+        if B >= 4:
+            idx[-1] = 0  # NULL_BLOCK_ID padding guard
+
+        c_ref = causal_conv1d_update(
+            mqkv.clone(), cs_ref, cw, None, "silu", conv_state_indices=idx, validate_data=False
+        )
+        o_ref = torch.empty(B, HV, D, device=dev, dtype=torch.float16)
+        fused_recurrent_gated_delta_rule_packed_decode(
+            mixed_qkv=c_ref, a=at, b=bt, A_log=A_log, dt_bias=dt_bias.float(),
+            scale=D**-0.5, initial_state=ss_ref, out=o_ref.unsqueeze(1),
+            ssm_state_indices=idx, use_qk_l2norm_in_kernel=True,
+        )
+        y_ref = torch.empty_like(o_ref)
+        layer_norm_fwd(
+            o_ref.reshape(-1, D), nw, None, 1e-6, z=z.reshape(-1, D),
+            out=y_ref.reshape(-1, D), group_size=D, norm_before_gate=True,
+            is_rms_norm=True, activation=act,
+        )
+        if B >= 4:
+            y_ref[-1].zero_()
+
+        y_new = torch.empty_like(y_ref)
+        ops.gdn_decode_fused(
+            mqkv, z, bt, at, cw, None, cs_new, ss_new, A_log, dt_bias, nw, idx, y_new,
+            num_k_heads=H, scale=D**-0.5, norm_eps=1e-6, is_silu=(act != "sigmoid"),
+        )
+        assert (y_new.float() - y_ref.float()).abs().max().item() < 5e-3
+        assert torch.equal(cs_new, cs_ref)
+        assert (ss_new - ss_ref).abs().max().item() < 5e-4
+
+    # 2. Pillar 2: V8.2 GDN Prefill + Fused Gated RMSNorm parity
+    H, HV, D, L = 16, 32, 128, 320
+    q = torch.randn(1, L, H, D, device=dev, dtype=torch.float16) * 0.2
+    k = torch.randn(1, L, H, D, device=dev, dtype=torch.float16) * 0.2
+    v = torch.randn(1, L, HV, D, device=dev, dtype=torch.float16) * 0.2
+    g = -torch.rand(1, L, HV, device=dev, dtype=torch.float32) * 0.2
+    beta = torch.rand(1, L, HV, device=dev, dtype=torch.float32) * 0.5
+    h0 = torch.randn(1, HV, D, D, device=dev, dtype=torch.float32) * 0.1
+    cu = torch.tensor([0, L], device=dev, dtype=torch.int32)
+    nch = (L + 63) // 64
+    ci = torch.stack([torch.zeros(nch, dtype=torch.int32), torch.arange(nch, dtype=torch.int32)], dim=1).to(dev)
+    o_ref, ht_ref = fla_chunk_gdn(
+        q, k, v, g, beta, scale=D**-0.5, initial_state=h0, output_final_state=True,
+        cu_seqlens=cu, use_qk_l2norm_in_kernel=False,
+    )
+    g_cs = chunk_local_cumsum(g, chunk_size=64, cu_seqlens=cu, chunk_indices=ci)
+    o_new, ht_new = ops.gdn_chunk_prefill(
+        q, k, v, g_cs, beta, scale=D**-0.5, initial_state=h0, output_final_state=True,
+        cu_seqlens=cu, chunk_indices=ci,
+    )
+    assert (o_new.float() - o_ref.float()).abs().max().item() < 3e-3
+    assert (ht_new - ht_ref).abs().max().item() < 3e-3
+
+    # 3. Pillar 3: Volta HMMA.884 MLA Decode (MT=1/2/4, direct & split-K, sliding window, CUDA Graph)
+    for B, Hm, Lm, win, sp in ((1, 16, 1024, 0, 0), (2, 32, 777, 0, 1), (2, 64, 1024, 256, 0), (2, 128, 1024, 0, 0)):
+        page = 16
+        nblk = (Lm + page - 1) // page
+        kv = torch.randn(B * nblk, page, 1, 576, device=dev, dtype=torch.float16) * 0.2
+        qm = torch.randn(B, Hm, 576, device=dev, dtype=torch.float16) * 0.2
+        bt = torch.arange(B * nblk, device=dev, dtype=torch.int32).view(B, nblk)
+        sl = torch.full((B,), Lm, device=dev, dtype=torch.int32)
+        if B >= 2:
+            sl[-1] = Lm // 2
+        o_ref = torch.empty(B, Hm, 512, device=dev, dtype=torch.float16)
+        lse_ref = torch.empty(B, Hm, device=dev, dtype=torch.float32)
+        al = torch.empty(B, Hm, 16, 513, device=dev, dtype=torch.float32)
+        sc = torch.ones(1, device=dev, dtype=torch.float32)
+        decode_attention_fwd(
+            qm, kv, kv[..., :512], o_ref, lse_ref, bt, sl, al, 16, 576**-0.5, page,
+            k_scale=sc, v_scale=sc, is_mla=True, sliding_window=(win if win > 0 else None),
+        )
+        o_new = torch.empty_like(o_ref)
+        lse_new = torch.empty_like(lse_ref)
+        ops.mla_decode(qm, kv, bt, sl, o_new, lse_new, 576**-0.5, window=win, num_kv_splits=sp)
+        assert (o_new.float() - o_ref.float()).abs().max().item() < 3e-3
+        assert (lse_new.float() - lse_ref.float()).abs().max().item() < 3e-3
+
+    # 4. Pillar 4: Gemma-4 D=512 G=8 decode attention parity
+    B, hkv, nq, D, Lg, page = 2, 2, 16, 512, 1024, 16
+    nblk = Lg // page
+    kc = torch.randn(B * nblk, page, hkv, D, device=dev, dtype=torch.float16) * 0.2
+    vc = torch.randn(B * nblk, page, hkv, D, device=dev, dtype=torch.float16) * 0.2
+    qg = torch.randn(B, nq, D, device=dev, dtype=torch.float16) * 0.2
+    og = torch.empty_like(qg)
+    bt = torch.arange(B * nblk, device=dev, dtype=torch.int32).view(B, nblk)
+    sl = torch.full((B,), Lg, device=dev, dtype=torch.int32)
+    ops.decode_attention(qg, kc, vc, og, bt, sl, D**-0.5)
+    k_ref = kc.view(B, Lg, hkv, D).transpose(1, 2).repeat_interleave(nq // hkv, dim=1).float()
+    v_ref = vc.view(B, Lg, hkv, D).transpose(1, 2).repeat_interleave(nq // hkv, dim=1).float()
+    o_ref = torch.nn.functional.scaled_dot_product_attention(
+        qg.unsqueeze(2).float(), k_ref, v_ref, scale=D**-0.5
+    ).squeeze(2).half()
+    assert (og.float() - o_ref.float()).abs().max().item() < 2e-3
+
 

@@ -890,6 +890,31 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if self.speculative_config is not None:
             logger.info_once("GDN spec decode kernel: %s", self.gdn_decode_kernel)
 
+        conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()
+        _sm70_gdn_shape_ok = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability(70)
+            and not self.gqa_interleaved_layout
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and self.conv_kernel_size == 4
+            and self.activation in ("silu", "swish")
+            and self.norm.activation in ("silu", "swish", "sigmoid")
+            and self.norm.norm_before_gate
+            and self.norm.bias is None
+            and self.norm.group_size in (None, 128)
+            and self._fused_gdn_gated_rms_norm is None
+            and vllm_config.model_config.dtype == torch.float16
+            and conv_state_dtype == torch.float16
+            and recurrent_state_dtype == torch.float32
+        )
+        if _sm70_gdn_shape_ok:
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            self._sm70_fused_gdn_decode_eligible = _v100_ops.gdn_decode_enabled()
+        else:
+            self._sm70_fused_gdn_decode_eligible = False
+
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -1335,8 +1360,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and hidden_states.dtype == torch.bfloat16
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
         )
-        if use_fused_gdn_spec_decode:
-            core_attn_out = torch.zeros(
+        use_sm70_fused_gdn = (
+            not use_fused_gdn_spec_decode
+            and self._sm70_fused_gdn_decode_eligible
+            and hidden_states.dtype == torch.float16
+            and self.norm.weight.dtype in (torch.float16, torch.float32)
+        )
+        if use_fused_gdn_spec_decode or use_sm70_fused_gdn:
+            core_attn_out = (
+                torch.zeros
+                if use_fused_gdn_spec_decode
+                else torch.empty
+            )(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
@@ -1550,6 +1585,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         dtype = qkv_or_qkvz.dtype
         num_k_heads = self.num_k_heads // self.tp_size
         num_v_heads = self.num_v_heads // self.tp_size
+        if self._sm70_fused_gdn_decode_eligible:
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            if _v100_ops.gdn_decode_enabled(device):
+                _v100_ops.reserve_gdn_decode_workspace(
+                    device,
+                    max_batch=max(
+                        256, self.vllm_config.scheduler_config.max_num_seqs
+                    ),
+                    num_k_heads=num_k_heads,
+                    num_v_heads=num_v_heads,
+                )
         _, state_dtype = self.get_state_dtype()
 
         # All kernels use BT = chunk_size, so a single pass with T = chunk_size
@@ -2503,6 +2550,47 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         output_gate: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
+        if (
+            x.is_cuda
+            and x.dtype == torch.float16
+            and output_gate.dtype == torch.float16
+            and out.dtype == torch.float16
+            and x.ndim == 3
+            and output_gate.shape == x.shape
+            and out.shape == x.shape
+            and x.shape[2] == 128
+            and self.norm.bias is None
+            and self.norm.weight.numel() == 128
+            and self.norm.weight.dtype in (torch.float16, torch.float32)
+            and self.norm.group_size in (None, 128)
+            and self.norm.activation in ("silu", "swish", "sigmoid")
+            and x.is_contiguous()
+            and out.is_contiguous()
+            and output_gate.stride(2) == 1
+            and output_gate.stride(1) == 128
+            and (output_gate.stride(0) & 7) == 0
+        ):
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            if _v100_ops.gdn_gated_rmsnorm_enabled(x.device):
+                num_tokens = x.shape[0]
+                num_v_heads = x.shape[1]
+                z2 = output_gate.as_strided(
+                    (num_tokens, num_v_heads * 128), (output_gate.stride(0), 1)
+                )
+                _v100_ops.gdn_gated_rmsnorm(
+                    x.view(num_tokens, -1),
+                    z2,
+                    self.norm.weight,
+                    out.view(num_tokens, -1),
+                    eps=self.norm.eps,
+                    num_v_heads=num_v_heads,
+                    head_v_dim=128,
+                    norm_before_gate=self.norm.norm_before_gate,
+                    is_silu=(self.norm.activation != "sigmoid"),
+                )
+                return
+
         from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
             layer_norm_fwd,
         )
@@ -2562,6 +2650,56 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 attn_metadata=attn_metadata,
             )
             return
+        if (
+            self._sm70_fused_gdn_decode_eligible
+            and attn_metadata.spec_sequence_masks is None
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.num_decodes > 0
+            and mixed_qkv.dtype == torch.float16
+            and output_gate.dtype == torch.float16
+            and core_attn_out.dtype == torch.float16
+            and attn_metadata.non_spec_state_indices_tensor is not None
+        ):
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            if _v100_ops.gdn_decode_enabled(mixed_qkv.device):
+                conv_state = (
+                    self.kv_cache[0]
+                    if is_conv_state_dim_first()
+                    else self.kv_cache[0].transpose(-1, -2)
+                )
+                ssm_state = self.kv_cache[1]
+                if (
+                    conv_state.dtype == torch.float16
+                    and conv_state.size(2) == 3
+                    and ssm_state.dtype == torch.float32
+                ):
+                    num_actual_tokens = attn_metadata.num_actual_tokens
+                    conv_weights = self.conv1d.weight.view(
+                        self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+                    )
+                    _v100_ops.gdn_decode_fused(
+                        mixed_qkv=mixed_qkv[:num_actual_tokens],
+                        z=output_gate[:num_actual_tokens],
+                        b=b[:num_actual_tokens],
+                        a=a[:num_actual_tokens],
+                        conv_w=conv_weights,
+                        conv_b=self.conv1d.bias,
+                        conv_state=conv_state,
+                        ssm_state=ssm_state,
+                        A_log=self.A_log,
+                        dt_bias=self.dt_bias,
+                        norm_weight=self.norm.weight,
+                        state_indices=attn_metadata.non_spec_state_indices_tensor[
+                            :num_actual_tokens
+                        ],
+                        out=core_attn_out[:num_actual_tokens],
+                        num_k_heads=self.num_k_heads // self.tp_size,
+                        scale=self.head_k_dim**-0.5,
+                        norm_eps=self.norm.eps,
+                        is_silu=(self.norm.activation != "sigmoid"),
+                    )
+                    return
         self._forward_core(
             mixed_qkv=mixed_qkv,
             b=b.contiguous(),
