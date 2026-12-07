@@ -30,6 +30,22 @@ at::Tensor skinny_gemm_fp16(
     at::Tensor& ws,
     at::Tensor& y);
 
+at::Tensor fused_gate_up_act_mul_fp16(
+    const at::Tensor& x,
+    const at::Tensor& w,
+    int64_t act_type);
+
+at::Tensor fused_ple_gate_gelu_mul_fp16(
+    const at::Tensor& x,
+    const at::Tensor& w_gate,
+    const at::Tensor& ple_in);
+
+void reshape_and_cache_fp16(
+    const at::Tensor& key,
+    const at::Tensor& value,
+    at::Tensor& kv_cache,
+    const at::Tensor& slot_mapping);
+
 at::Tensor decode_attn_fp16(
     const at::Tensor& q,
     const at::Tensor& k_cache,
@@ -100,6 +116,55 @@ void fused_conv1d_post_conv_prefill_fp16(
     at::Tensor& v_out,
     at::Tensor& g_out,
     at::Tensor& beta_out);
+
+void gdn_prefill_full_fp16(
+    const at::Tensor& mixed_qkv,
+    const at::Tensor& conv_w,
+    const c10::optional<at::Tensor>& conv_b,
+    at::Tensor& conv_state,
+    at::Tensor& ssm_state,
+    const c10::optional<at::Tensor>& conv_has_initial_state,
+    const c10::optional<at::Tensor>& conv_cache_indices,
+    const at::Tensor& ssm_state_indices,
+    const at::Tensor& ssm_has_initial_state,
+    const at::Tensor& query_start_loc,
+    const at::Tensor& chunk_indices,
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& A_log,
+    const at::Tensor& dt_bias,
+    at::Tensor& out,
+    at::Tensor& scratch_f16,
+    at::Tensor& scratch_f32,
+    int64_t num_k_heads,
+    double scale);
+
+void gdn_prefill_full_norm_fp16(
+    const at::Tensor& mixed_qkv,
+    const at::Tensor& conv_w,
+    const c10::optional<at::Tensor>& conv_b,
+    at::Tensor& conv_state,
+    at::Tensor& ssm_state,
+    const c10::optional<at::Tensor>& conv_has_initial_state,
+    const c10::optional<at::Tensor>& conv_cache_indices,
+    const at::Tensor& ssm_state_indices,
+    const at::Tensor& ssm_has_initial_state,
+    const at::Tensor& query_start_loc,
+    const at::Tensor& chunk_indices,
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& A_log,
+    const at::Tensor& dt_bias,
+    const at::Tensor& z_flat,
+    const at::Tensor& norm_weight,
+    at::Tensor& out,
+    at::Tensor& scratch_f16,
+    at::Tensor& scratch_f32,
+    int64_t num_k_heads,
+    double scale,
+    double norm_eps,
+    bool norm_before_gate,
+    bool is_silu);
 
 void sw_prefill_fp16(
     const at::Tensor& q,
@@ -184,6 +249,30 @@ void fused_gdn_gated_rmsnorm_fp16(
     bool norm_before_gate,
     bool is_silu);
 
+at::Tensor fused_act_and_mul_fp16(
+    const at::Tensor& x,
+    int64_t act_type);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qk_rmsnorm_rope_gate_fp16(
+    const at::Tensor& q_gate,
+    const at::Tensor& k,
+    const at::Tensor& q_weight,
+    const at::Tensor& k_weight,
+    const at::Tensor& cos_sin_cache,
+    const at::Tensor& positions,
+    double eps,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    int64_t head_dim,
+    int64_t rotary_dim,
+    double norm_beta,
+    int64_t mrope_section_h,
+    int64_t mrope_section_w);
+
+at::Tensor fused_sigmoid_gate_mul_fp16(
+    const at::Tensor& x,
+    const at::Tensor& gate);
+
 void gdn_decode_fused_fp16(
     const at::Tensor& mixed_qkv,
     const at::Tensor& z,
@@ -251,6 +340,44 @@ inline void fused_gdn_gated_rmsnorm_fp16_meta(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&,
     double, int64_t, int64_t, bool, bool) {}
 
+inline at::Tensor fused_act_and_mul_fp16_meta(
+    const at::Tensor& x, int64_t) {
+  auto out_sizes = x.sym_sizes().vec();
+  out_sizes.back() = out_sizes.back() / 2;
+  return at::empty_symint(out_sizes, x.options());
+}
+
+inline at::Tensor fused_gate_up_act_mul_fp16_meta(
+    const at::Tensor& x, const at::Tensor& w, int64_t) {
+  auto out_sizes = x.sym_sizes().vec();
+  out_sizes.back() = w.sym_size(0) / 2;
+  return at::empty_symint(out_sizes, x.options());
+}
+
+inline at::Tensor fused_ple_gate_gelu_mul_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor& ple_in) {
+  return at::empty_like(ple_in);
+}
+
+inline void reshape_and_cache_fp16_meta(
+    const at::Tensor&, const at::Tensor&, at::Tensor&, const at::Tensor&) {}
+
+inline std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qk_rmsnorm_rope_gate_fp16_meta(
+    const at::Tensor& q_gate, const at::Tensor& k, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, double, int64_t num_q_heads, int64_t num_kv_heads,
+    int64_t head_dim, int64_t, double, int64_t, int64_t) {
+  auto n = q_gate.sym_size(0);
+  auto q_out = at::empty_symint({n, c10::SymInt(num_q_heads * head_dim)}, q_gate.options());
+  auto k_out = at::empty_symint({n, c10::SymInt(num_kv_heads * head_dim)}, k.options());
+  auto g_out = at::empty_symint({n, c10::SymInt(num_q_heads * head_dim)}, q_gate.options());
+  return {q_out, k_out, g_out};
+}
+
+inline at::Tensor fused_sigmoid_gate_mul_fp16_meta(
+    const at::Tensor& x, const at::Tensor&) {
+  return at::empty_like(x);
+}
+
 }  // namespace attpatt_v100
 
 TORCH_LIBRARY(_attpatt_v100_ops, m) {
@@ -284,6 +411,21 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "Tensor A_log, Tensor dt_bias, Tensor(b!) q_out, Tensor(c!) k_out, "
       "Tensor(d!) v_out, Tensor(e!) g_out, Tensor(f!) beta_out) -> ()");
   m.def(
+      "gdn_prefill_full_fp16(Tensor mixed_qkv, Tensor conv_w, Tensor? conv_b, "
+      "Tensor(a!) conv_state, Tensor(b!) ssm_state, Tensor? conv_has_initial_state, "
+      "Tensor? conv_cache_indices, Tensor ssm_state_indices, Tensor ssm_has_initial_state, "
+      "Tensor query_start_loc, Tensor chunk_indices, Tensor a, Tensor b, "
+      "Tensor A_log, Tensor dt_bias, Tensor(c!) out, Tensor(d!) scratch_f16, "
+      "Tensor(e!) scratch_f32, int num_k_heads, float scale) -> ()");
+  m.def(
+      "gdn_prefill_full_norm_fp16(Tensor mixed_qkv, Tensor conv_w, Tensor? conv_b, "
+      "Tensor(a!) conv_state, Tensor(b!) ssm_state, Tensor? conv_has_initial_state, "
+      "Tensor? conv_cache_indices, Tensor ssm_state_indices, Tensor ssm_has_initial_state, "
+      "Tensor query_start_loc, Tensor chunk_indices, Tensor a, Tensor b, "
+      "Tensor A_log, Tensor dt_bias, Tensor z_flat, Tensor norm_weight, Tensor(c!) out, "
+      "Tensor(d!) scratch_f16, Tensor(e!) scratch_f32, int num_k_heads, float scale, "
+      "float norm_eps, bool norm_before_gate, bool is_silu) -> ()");
+  m.def(
       "sw_prefill_fp16(Tensor q, Tensor k_cache, Tensor v_cache, Tensor(a!) out, "
       "Tensor block_table, Tensor cu_seqlens_q, Tensor seqused_k, "
       "int max_seqlen_q, float scale, int window, float softcap) -> ()");
@@ -312,6 +454,8 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "fused_gdn_gated_rmsnorm_fp16(Tensor x, Tensor z, Tensor weight, Tensor(a!) out, "
       "float eps, int num_v_heads, int head_v_dim, bool norm_before_gate, bool is_silu) -> ()");
   m.def(
+      "fused_act_and_mul_fp16(Tensor x, int act_type) -> Tensor");
+  m.def(
       "gdn_decode_fused_fp16(Tensor mixed_qkv, Tensor z, Tensor b, Tensor a, "
       "Tensor conv_w, Tensor? conv_b, Tensor(a!) conv_state, Tensor(b!) ssm_state, "
       "Tensor A_log, Tensor dt_bias, Tensor norm_weight, Tensor state_indices, "
@@ -321,6 +465,19 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "mla_decode_fp16(Tensor q, Tensor kv_cache, Tensor block_table, Tensor seq_lens, "
       "Tensor(a!) out, Tensor(b!) lse, Tensor(c!) scratch_f32, "
       "float scale, int window, int num_kv_splits) -> ()");
+  m.def(
+      "fused_gate_up_act_mul_fp16(Tensor x, Tensor w, int act_type) -> Tensor");
+  m.def(
+      "fused_ple_gate_gelu_mul_fp16(Tensor x, Tensor w_gate, Tensor ple_in) -> Tensor");
+  m.def(
+      "reshape_and_cache_fp16(Tensor key, Tensor value, Tensor(a!) kv_cache, Tensor slot_mapping) -> ()");
+  m.def(
+      "fused_qk_rmsnorm_rope_gate_fp16(Tensor q_gate, Tensor k, Tensor q_weight, Tensor k_weight, "
+      "Tensor cos_sin_cache, Tensor positions, float eps, int num_q_heads, int num_kv_heads, "
+      "int head_dim, int rotary_dim, float norm_beta, int mrope_section_h, int mrope_section_w) "
+      "-> (Tensor, Tensor, Tensor)");
+  m.def(
+      "fused_sigmoid_gate_mul_fp16(Tensor x, Tensor gate) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
@@ -330,6 +487,8 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
   m.impl("fused_sample_topk_fp16", &attpatt_v100::fused_sample_topk_fp16);
   m.impl("gdn_chunk_prefill_fp16", &attpatt_v100::gdn_chunk_prefill_fp16);
   m.impl("fused_conv1d_post_conv_prefill_fp16", &attpatt_v100::fused_conv1d_post_conv_prefill_fp16);
+  m.impl("gdn_prefill_full_fp16", &attpatt_v100::gdn_prefill_full_fp16);
+  m.impl("gdn_prefill_full_norm_fp16", &attpatt_v100::gdn_prefill_full_norm_fp16);
   m.impl("sw_prefill_fp16", &attpatt_v100::sw_prefill_fp16);
   m.impl("prefill_gemm_fp16", &attpatt_v100::prefill_gemm_fp16);
   m.impl("rmsnorm_fp16", &attpatt_v100::rmsnorm_fp16);
@@ -339,8 +498,14 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
   m.impl("fused_post_add_scale_rmsnorm_fp16", &attpatt_v100::fused_post_add_scale_rmsnorm_fp16);
   m.impl("fused_post_add_scale_pre_rmsnorm_fp16", &attpatt_v100::fused_post_add_scale_pre_rmsnorm_fp16);
   m.impl("fused_gdn_gated_rmsnorm_fp16", &attpatt_v100::fused_gdn_gated_rmsnorm_fp16);
+  m.impl("fused_act_and_mul_fp16", &attpatt_v100::fused_act_and_mul_fp16);
   m.impl("gdn_decode_fused_fp16", &attpatt_v100::gdn_decode_fused_fp16);
   m.impl("mla_decode_fp16", &attpatt_v100::mla_decode_fp16);
+  m.impl("fused_gate_up_act_mul_fp16", &attpatt_v100::fused_gate_up_act_mul_fp16);
+  m.impl("fused_ple_gate_gelu_mul_fp16", &attpatt_v100::fused_ple_gate_gelu_mul_fp16);
+  m.impl("reshape_and_cache_fp16", &attpatt_v100::reshape_and_cache_fp16);
+  m.impl("fused_qk_rmsnorm_rope_gate_fp16", &attpatt_v100::fused_qk_rmsnorm_rope_gate_fp16);
+  m.impl("fused_sigmoid_gate_mul_fp16", &attpatt_v100::fused_sigmoid_gate_mul_fp16);
 }
 
 TORCH_LIBRARY_IMPL(_attpatt_v100_ops, Meta, m) {
@@ -351,6 +516,12 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, Meta, m) {
   m.impl("fused_post_add_scale_rmsnorm_fp16", &attpatt_v100::fused_post_add_scale_rmsnorm_fp16_meta);
   m.impl("fused_post_add_scale_pre_rmsnorm_fp16", &attpatt_v100::fused_post_add_scale_pre_rmsnorm_fp16_meta);
   m.impl("fused_gdn_gated_rmsnorm_fp16", &attpatt_v100::fused_gdn_gated_rmsnorm_fp16_meta);
+  m.impl("fused_act_and_mul_fp16", &attpatt_v100::fused_act_and_mul_fp16_meta);
+  m.impl("fused_gate_up_act_mul_fp16", &attpatt_v100::fused_gate_up_act_mul_fp16_meta);
+  m.impl("fused_ple_gate_gelu_mul_fp16", &attpatt_v100::fused_ple_gate_gelu_mul_fp16_meta);
+  m.impl("reshape_and_cache_fp16", &attpatt_v100::reshape_and_cache_fp16_meta);
+  m.impl("fused_qk_rmsnorm_rope_gate_fp16", &attpatt_v100::fused_qk_rmsnorm_rope_gate_fp16_meta);
+  m.impl("fused_sigmoid_gate_mul_fp16", &attpatt_v100::fused_sigmoid_gate_mul_fp16_meta);
 }
 
 #ifdef ATTPATT_V100_CMAKE_EXT

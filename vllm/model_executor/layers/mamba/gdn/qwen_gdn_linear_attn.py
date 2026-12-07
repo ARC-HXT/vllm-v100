@@ -903,17 +903,43 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and self.norm.norm_before_gate
             and self.norm.bias is None
             and self.norm.group_size in (None, 128)
-            and self._fused_gdn_gated_rms_norm is None
+            and (
+                self._fused_gdn_gated_rms_norm is None
+                or vllm_config.quant_config is None
+            )
             and vllm_config.model_config.dtype == torch.float16
             and conv_state_dtype == torch.float16
-            and recurrent_state_dtype == torch.float32
+            and recurrent_state_dtype in (torch.float16, torch.float32)
         )
         if _sm70_gdn_shape_ok:
+            from vllm.attpatt_v100 import gemm as _v100_gemm
             from vllm.attpatt_v100 import ops as _v100_ops
 
+            self._sm70_ops = _v100_ops
+            self._sm70_gemm = _v100_gemm
             self._sm70_fused_gdn_decode_eligible = _v100_ops.gdn_decode_enabled()
+            self._sm70_gdn_prefill_full_norm_en = (
+                self.gdn_prefill_backend != "flashinfer"
+                and _v100_ops.gdn_prefill_full_norm_enabled()
+            )
+            self._sm70_can_merge_qkvzba = (
+                self._ba_stream is None
+                and isinstance(self.in_proj_qkvz.quant_method, UnquantizedLinearMethod)
+                and isinstance(self.in_proj_ba.quant_method, UnquantizedLinearMethod)
+                and self.in_proj_qkvz.bias is None
+                and self.in_proj_ba.bias is None
+                and not self.disable_tp_for_ba_proj
+                and vllm_config.lora_config is None
+                and os.environ.get("ATTPATT_V100_GDN_MERGE_PROJ", "1") != "0"
+            )
         else:
+            self._sm70_ops = None
+            self._sm70_gemm = None
             self._sm70_fused_gdn_decode_eligible = False
+            self._sm70_gdn_prefill_full_norm_en = False
+            self._sm70_can_merge_qkvzba = False
+        self._sm70_qkvzba_w: torch.Tensor | None = None
+        self._sm70_qkvzba_split: tuple[int, int] | None = None
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -1336,7 +1362,55 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Part 1: Input Projection
         # ============================================================
         qkvz_in = hidden_states if qkvz_input is None else qkvz_input
-        if self._ba_stream is None:
+        if (
+            self._sm70_can_merge_qkvzba
+            and qkvz_input is None
+            and hidden_states.dtype == torch.float16
+        ):
+            if (
+                self._sm70_qkvzba_w is None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                wq = self.in_proj_qkvz.weight
+                wb = self.in_proj_ba.weight
+                if (
+                    wq.is_cuda
+                    and wb.is_cuda
+                    and wq.dtype == torch.float16
+                    and wb.dtype == torch.float16
+                    and wq.shape[1] == wb.shape[1]
+                    and ((wq.shape[0] + wb.shape[0]) & 7) == 0
+                ):
+                    merged = torch.cat((wq.data, wb.data), dim=0).contiguous()
+                    nq = wq.shape[0]
+                    wq.data = merged[:nq]
+                    wb.data = merged[nq:]
+                    self._sm70_qkvzba_w = merged
+                    self._sm70_qkvzba_split = (nq, wb.shape[0])
+                else:
+                    self._sm70_can_merge_qkvzba = False
+            if self._sm70_qkvzba_w is not None:
+                qkvzba = self._sm70_gemm.linear(
+                    None, hidden_states, self._sm70_qkvzba_w, None
+                )
+                nq = self._sm70_qkvzba_split[0]
+                mixed_qkvz = qkvzba[:, :nq]
+                ba = qkvzba[:, nq:]
+            elif self._ba_stream is None:
+                mixed_qkvz, _ = self.in_proj_qkvz(qkvz_in)
+                ba, _ = self.in_proj_ba(hidden_states)
+            else:
+                start, done = self._ba_events
+                mixed_qkvz, (ba,) = execute_in_parallel(
+                    lambda: self.in_proj_qkvz(qkvz_in)[0],
+                    [lambda: self.in_proj_ba(hidden_states)[0]],
+                    start,
+                    [done],
+                    [self._ba_stream],
+                    enable=num_tokens <= _BA_PROJ_OVERLAP_MAX_TOKENS
+                    and torch.cuda.is_current_stream_capturing(),
+                )
+        elif self._ba_stream is None:
             mixed_qkvz, _ = self.in_proj_qkvz(qkvz_in)
             ba, _ = self.in_proj_ba(hidden_states)
         else:
@@ -1944,6 +2018,47 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         ):
             from vllm.attpatt_v100 import ops as _v100_ops
 
+            prefill_state_indices = attn_metadata.prefill_state_indices
+            prefill_has_initial_state = attn_metadata.prefill_has_initial_state
+            prefill_qsl = attn_metadata.prefill_query_start_loc
+            prefill_out_slice = core_attn_out[:num_actual_tokens]
+            if (
+                ssm_state.dtype == torch.float32
+                and ssm_state.dim() == 4
+                and ssm_state.stride(3) == 1
+                and ssm_state.stride(2) == 128
+                and ssm_state.stride(1) == 16384
+                and prefill_out_slice.dtype == torch.float16
+                and prefill_out_slice.is_contiguous()
+                and prefill_state_indices is not None
+                and prefill_has_initial_state is not None
+                and prefill_qsl is not None
+                and prefill_qsl.shape == non_spec_query_start_loc.shape
+                and prefill_qsl.data_ptr() == non_spec_query_start_loc.data_ptr()
+                and _v100_ops.gdn_prefill_full_enabled(mixed_qkv_non_spec.device)
+            ):
+                _v100_ops.gdn_prefill_full(
+                    mixed_qkv=mixed_qkv_non_spec,
+                    conv_w=conv_weights,
+                    conv_b=self.conv1d.bias,
+                    conv_state=conv_state,
+                    ssm_state=ssm_state,
+                    conv_has_initial_state=has_initial_state,
+                    conv_cache_indices=non_spec_state_indices_tensor,
+                    ssm_state_indices=prefill_state_indices,
+                    ssm_has_initial_state=prefill_has_initial_state,
+                    query_start_loc=non_spec_query_start_loc,
+                    chunk_indices=attn_metadata.chunk_indices,
+                    a=a,
+                    b=b,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    out=prefill_out_slice,
+                    num_k_heads=self.num_k_heads // self.tp_size,
+                    scale=0.08838834764831845,  # 128 ** -0.5
+                )
+                return
+
             if _v100_ops.fused_conv1d_post_conv_prefill_enabled(
                 mixed_qkv_non_spec.device
             ):
@@ -2154,6 +2269,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
                 prefill_in_place = prefill_out is not None
             else:
+                prefill_out = (
+                    core_attn_out[num_decode_tokens:num_actual_tokens]
+                    if spec_sequence_masks is None
+                    else None
+                )
                 initial_state = gather_initial_states(
                     ssm_state, prefill_state_indices, prefill_has_initial_state
                 )
@@ -2172,7 +2292,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     chunk_indices=attn_metadata.chunk_indices,
                     chunk_offsets=attn_metadata.chunk_offsets,
                     use_qk_l2norm_in_kernel=False,
+                    core_attn_out=prefill_out,
                     aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
+                )
+                prefill_in_place = (
+                    prefill_out is not None
+                    and core_attn_out_non_spec.data_ptr() == prefill_out.data_ptr()
                 )
             # Init cache
             scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
@@ -2515,9 +2640,19 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         mixed_qkv, output_gate_flat = mixed_qkvz.split(
             [qkv_size, self.value_dim // self.tp_size], dim=-1
         )
-        output_gate = output_gate_flat.reshape(
-            output_gate_flat.size(0), -1, self.head_v_dim
-        )
+        if output_gate_flat.stride(-1) == 1:
+            output_gate = output_gate_flat.as_strided(
+                (
+                    output_gate_flat.size(0),
+                    self.num_v_heads // self.tp_size,
+                    self.head_v_dim,
+                ),
+                (output_gate_flat.stride(0), self.head_v_dim, 1),
+            )
+        else:
+            output_gate = output_gate_flat.reshape(
+                output_gate_flat.size(0), -1, self.head_v_dim
+            )
         b, a = self.split_ba(ba)
         self._forward_core_fused_norm(
             mixed_qkv=mixed_qkv,
@@ -2660,50 +2795,124 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and core_attn_out.dtype == torch.float16
             and attn_metadata.non_spec_state_indices_tensor is not None
         ):
-            from vllm.attpatt_v100 import ops as _v100_ops
-
-            if _v100_ops.gdn_decode_enabled(mixed_qkv.device):
-                conv_state = (
-                    self.kv_cache[0]
-                    if is_conv_state_dim_first()
-                    else self.kv_cache[0].transpose(-1, -2)
+            _v100_ops = self._sm70_ops
+            conv_state = (
+                self.kv_cache[0]
+                if is_conv_state_dim_first()
+                else self.kv_cache[0].transpose(-1, -2)
+            )
+            ssm_state = self.kv_cache[1]
+            if (
+                conv_state.dtype == torch.float16
+                and conv_state.size(2) == 3
+                and ssm_state.dtype in (torch.float16, torch.float32)
+            ):
+                num_actual_tokens = attn_metadata.num_actual_tokens
+                conv_weights = self.conv1d.weight.view(
+                    self.conv1d.weight.size(0), self.conv1d.weight.size(2)
                 )
-                ssm_state = self.kv_cache[1]
-                if (
-                    conv_state.dtype == torch.float16
-                    and conv_state.size(2) == 3
-                    and ssm_state.dtype == torch.float32
-                ):
-                    num_actual_tokens = attn_metadata.num_actual_tokens
-                    conv_weights = self.conv1d.weight.view(
-                        self.conv1d.weight.size(0), self.conv1d.weight.size(2)
-                    )
-                    _v100_ops.gdn_decode_fused(
-                        mixed_qkv=mixed_qkv[:num_actual_tokens],
-                        z=output_gate[:num_actual_tokens],
-                        b=b[:num_actual_tokens],
-                        a=a[:num_actual_tokens],
-                        conv_w=conv_weights,
-                        conv_b=self.conv1d.bias,
-                        conv_state=conv_state,
-                        ssm_state=ssm_state,
-                        A_log=self.A_log,
-                        dt_bias=self.dt_bias,
-                        norm_weight=self.norm.weight,
-                        state_indices=attn_metadata.non_spec_state_indices_tensor[
-                            :num_actual_tokens
-                        ],
-                        out=core_attn_out[:num_actual_tokens],
-                        num_k_heads=self.num_k_heads // self.tp_size,
-                        scale=self.head_k_dim**-0.5,
-                        norm_eps=self.norm.eps,
-                        is_silu=(self.norm.activation != "sigmoid"),
-                    )
-                    return
+                _v100_ops.gdn_decode_fused(
+                    mixed_qkv=mixed_qkv[:num_actual_tokens],
+                    z=output_gate[:num_actual_tokens],
+                    b=b[:num_actual_tokens],
+                    a=a[:num_actual_tokens],
+                    conv_w=conv_weights,
+                    conv_b=self.conv1d.bias,
+                    conv_state=conv_state,
+                    ssm_state=ssm_state,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    norm_weight=self.norm.weight,
+                    state_indices=attn_metadata.non_spec_state_indices_tensor[
+                        :num_actual_tokens
+                    ],
+                    out=core_attn_out[:num_actual_tokens],
+                    num_k_heads=self.num_k_heads // self.tp_size,
+                    scale=self.head_k_dim**-0.5,
+                    norm_eps=self.norm.eps,
+                    is_silu=(self.norm.activation != "sigmoid"),
+                )
+                return
+        if (
+            self._sm70_gdn_prefill_full_norm_en
+            and attn_metadata.spec_sequence_masks is None
+            and attn_metadata.num_prefills > 0
+            and attn_metadata.num_decodes == 0
+            and mixed_qkv.dtype == torch.float16
+            and output_gate.dtype == torch.float16
+            and core_attn_out.dtype == torch.float16
+        ):
+            conv_state = (
+                self.kv_cache[0]
+                if is_conv_state_dim_first()
+                else self.kv_cache[0].transpose(-1, -2)
+            )
+            ssm_state = self.kv_cache[1]
+            num_actual_tokens = attn_metadata.num_actual_tokens
+            prefill_qsl = attn_metadata.prefill_query_start_loc
+            non_spec_qsl = attn_metadata.non_spec_query_start_loc
+            prefill_state_indices = attn_metadata.prefill_state_indices
+            prefill_has_initial_state = attn_metadata.prefill_has_initial_state
+            mq = mixed_qkv[:num_actual_tokens]
+            og = output_gate[:num_actual_tokens]
+            out_slice = core_attn_out[:num_actual_tokens]
+            if (
+                conv_state.dtype == torch.float16
+                and conv_state.size(2) == 3
+                and ssm_state.dtype == torch.float32
+                and ssm_state.dim() == 4
+                and ssm_state.stride(3) == 1
+                and ssm_state.stride(2) == 128
+                and ssm_state.stride(1) == 16384
+                and mq.stride(-1) == 1
+                and (mq.stride(0) & 7) == 0
+                and og.stride(2) == 1
+                and og.stride(1) == 128
+                and (og.stride(0) & 7) == 0
+                and out_slice.is_contiguous()
+                and prefill_state_indices is not None
+                and prefill_has_initial_state is not None
+                and prefill_qsl is not None
+                and non_spec_qsl is not None
+                and prefill_qsl.shape == non_spec_qsl.shape
+                and prefill_qsl.data_ptr() == non_spec_qsl.data_ptr()
+            ):
+                conv_weights = self.conv1d.weight.view(
+                    self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+                )
+                z_flat = og.as_strided(
+                    (num_actual_tokens, og.shape[1] * 128), (og.stride(0), 1)
+                )
+                self._sm70_ops.gdn_prefill_full_norm(
+                    mixed_qkv=mq,
+                    conv_w=conv_weights,
+                    conv_b=self.conv1d.bias,
+                    conv_state=conv_state,
+                    ssm_state=ssm_state,
+                    conv_has_initial_state=attn_metadata.has_initial_state,
+                    conv_cache_indices=attn_metadata.non_spec_state_indices_tensor,
+                    ssm_state_indices=prefill_state_indices,
+                    ssm_has_initial_state=prefill_has_initial_state,
+                    query_start_loc=non_spec_qsl,
+                    chunk_indices=attn_metadata.chunk_indices,
+                    a=a[:num_actual_tokens],
+                    b=b[:num_actual_tokens],
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    z_flat=z_flat,
+                    norm_weight=self.norm.weight,
+                    out=out_slice,
+                    num_k_heads=self.num_k_heads // self.tp_size,
+                    scale=0.08838834764831845,
+                    norm_eps=self.norm.eps,
+                    norm_before_gate=self.norm.norm_before_gate,
+                    is_silu=(self.norm.activation != "sigmoid"),
+                )
+                return
         self._forward_core(
             mixed_qkv=mixed_qkv,
-            b=b.contiguous(),
-            a=a.contiguous(),
+            b=b,
+            a=a,
             core_attn_out=core_attn_out,
         )
         num_actual_tokens = attn_metadata.num_actual_tokens

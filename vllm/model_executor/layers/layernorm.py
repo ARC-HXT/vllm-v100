@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.determinism.batch_invariant import rms_norm_batch_invariant
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
@@ -75,6 +76,18 @@ class RMSNorm(CustomOp):
         # op priority when weight=None is unsupported.
         self.pass_weight = self.has_weight
         self.pass_weight_add = self.has_weight
+        self._use_sm70_cuda = False
+        if (
+            self.has_weight
+            and self.variance_size_override is None
+            and (hidden_size % 8 == 0)
+            and not envs.VLLM_BATCH_INVARIANT
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(70)
+        ):
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            self._use_sm70_cuda = _v100_ops.fused_norm_rope_enabled()
 
     def forward_native(
         self,
@@ -82,6 +95,43 @@ class RMSNorm(CustomOp):
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """PyTorch-native implementation equivalent to forward()."""
+        if (
+            self._use_sm70_cuda
+            and x.dtype == torch.float16
+            and self.weight.dtype == torch.float16
+            and x.is_cuda
+            and x.is_contiguous()
+        ):
+            if residual is None:
+                if x.ndim == 2:
+                    return torch.ops._attpatt_v100_ops.rmsnorm_fp16(
+                        x, self.weight, self.variance_epsilon, False
+                    )
+                orig_shape = x.shape
+                return torch.ops._attpatt_v100_ops.rmsnorm_fp16(
+                    x.view(-1, orig_shape[-1]),
+                    self.weight,
+                    self.variance_epsilon,
+                    False,
+                ).view(orig_shape)
+            elif (
+                residual.dtype == torch.float16
+                and residual.is_cuda
+                and residual.is_contiguous()
+                and residual.shape == x.shape
+            ):
+                if x.ndim == 2:
+                    torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
+                        x, residual, self.weight, self.variance_epsilon, False
+                    )
+                    return x, residual
+                orig_shape = x.shape
+                x2 = x.view(-1, orig_shape[-1])
+                r2 = residual.view(-1, orig_shape[-1])
+                torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
+                    x2, r2, self.weight, self.variance_epsilon, False
+                )
+                return x, residual
         if residual is None:
             return ir.ops.rms_norm(
                 x,
@@ -161,6 +211,16 @@ class GemmaRMSNorm(CustomOp):
         self.weight = nn.Parameter(torch.zeros(hidden_size))
         set_weight_attrs(self.weight, {"dummy_weight_value": 0.0})
         self.variance_epsilon = eps
+        self._use_sm70_cuda = False
+        if (
+            (hidden_size % 8 == 0)
+            and not envs.VLLM_BATCH_INVARIANT
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(70)
+        ):
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            self._use_sm70_cuda = _v100_ops.fused_norm_rope_enabled()
 
     def forward_native(
         self,
@@ -168,6 +228,43 @@ class GemmaRMSNorm(CustomOp):
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """PyTorch-native implementation equivalent to forward()."""
+        if (
+            self._use_sm70_cuda
+            and x.dtype == torch.float16
+            and self.weight.dtype == torch.float16
+            and x.is_cuda
+            and x.is_contiguous()
+        ):
+            if residual is None:
+                if x.ndim == 2:
+                    return torch.ops._attpatt_v100_ops.rmsnorm_fp16(
+                        x, self.weight, self.variance_epsilon, True
+                    )
+                orig_shape = x.shape
+                return torch.ops._attpatt_v100_ops.rmsnorm_fp16(
+                    x.view(-1, orig_shape[-1]),
+                    self.weight,
+                    self.variance_epsilon,
+                    True,
+                ).view(orig_shape)
+            elif (
+                residual.dtype == torch.float16
+                and residual.is_cuda
+                and residual.is_contiguous()
+                and residual.shape == x.shape
+            ):
+                if x.ndim == 2:
+                    torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
+                        x, residual, self.weight, self.variance_epsilon, True
+                    )
+                    return x, residual
+                orig_shape = x.shape
+                x2 = x.view(-1, orig_shape[-1])
+                r2 = residual.view(-1, orig_shape[-1])
+                torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
+                    x2, r2, self.weight, self.variance_epsilon, True
+                )
+                return x, residual
         weight = self.weight.float() + 1.0
         if residual is None:
             return ir.ops.rms_norm(x, weight, self.variance_epsilon)

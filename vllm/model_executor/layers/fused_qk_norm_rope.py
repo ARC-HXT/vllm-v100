@@ -136,6 +136,18 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
         tl.store(gate_out_base + head_offs, g, mask=head_mask)
 
 
+_SM70_QKRG_CACHE: bool | None = None
+
+
+def _sm70_qkrg_available(device: torch.device) -> bool:
+    global _SM70_QKRG_CACHE
+    if _SM70_QKRG_CACHE is None:
+        from vllm.attpatt_v100 import ops as _v100_ops
+
+        _SM70_QKRG_CACHE = _v100_ops.fused_qk_rmsnorm_rope_gate_enabled(device)
+    return _SM70_QKRG_CACHE
+
+
 def fused_qk_rmsnorm_rope_gate(
     q_gate: torch.Tensor,
     k: torch.Tensor,
@@ -173,6 +185,47 @@ def fused_qk_rmsnorm_rope_gate(
         ``gate_out`` is the raw (pre-sigmoid) gate.
 
     """
+    if (
+        q_gate.is_cuda
+        and q_gate.dtype == torch.float16
+        and k.dtype == torch.float16
+        and q_weight.dtype == torch.float16
+        and k_weight.dtype == torch.float16
+        and head_dim in (128, 256)
+        and rotary_dim in (32, 64, 128, 256)
+        and q_gate.dim() == 2
+        and k.dim() == 2
+        and q_gate.stride(1) == 1
+        and k.stride(1) == 1
+        and (q_gate.stride(0) & 7) == 0
+        and (k.stride(0) & 7) == 0
+        and q_weight.is_contiguous()
+        and k_weight.is_contiguous()
+        and cos_sin_cache.stride(-1) == 1
+        and cos_sin_cache.dtype in (torch.float16, torch.float32)
+        and positions.dtype in (torch.int32, torch.int64)
+        and positions.ndim in (1, 2)
+        and positions.shape[-1] == q_gate.shape[0]
+        and _sm70_qkrg_available(q_gate.device)
+    ):
+        mh = mrope_section[1] if (positions.ndim == 2 and mrope_section is not None) else 0
+        mw = mrope_section[2] if (positions.ndim == 2 and mrope_section is not None) else 0
+        return torch.ops._attpatt_v100_ops.fused_qk_rmsnorm_rope_gate_fp16(
+            q_gate,
+            k,
+            q_weight,
+            k_weight,
+            cos_sin_cache,
+            positions,
+            float(eps),
+            int(num_q_heads),
+            int(num_kv_heads),
+            int(head_dim),
+            int(rotary_dim),
+            float(norm_beta),
+            int(mh),
+            int(mw),
+        )
     if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
         raise ValueError(
             f"rotary_dim must be a positive even integer <= head_dim, "

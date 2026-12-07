@@ -43,10 +43,20 @@ _gemm_ws_f32: dict[int, torch.Tensor] = {}
 _attn_scratch_f32: dict[int, torch.Tensor] = {}
 _sample_scratch_i32: dict[int, torch.Tensor] = {}
 _gdn_ws_f16: dict[int, torch.Tensor] = {}
+_gdn_ws_f32: dict[int, torch.Tensor] = {}
 _gdn_dec_ws_f32: dict[int, torch.Tensor] = {}
 _gdn_dec_done_i32: dict[int, torch.Tensor] = {}
 _mla_ws_f32: dict[int, torch.Tensor] = {}
 _attn_locked: set[int] = set()
+_sm70_cache: dict[int, bool] = {}
+_has_prefill_gemm: bool | None = None
+_has_gdn_prefill_full: bool | None = None
+_has_gdn_prefill_full_norm: bool | None = None
+_has_qk_rmsnorm_rope_gate: bool | None = None
+_has_sigmoid_gate_mul: bool | None = None
+_ORIG_GET_DEV_CAP = torch.cuda.get_device_capability
+_ORIG_CUDA_IS_AVAIL = torch.cuda.is_available
+_cuda_avail_cache: bool | None = None
 
 
 def _log(msg: str) -> None:
@@ -100,6 +110,41 @@ def available() -> bool:
 
 
 def is_sm70(device=None) -> bool:
+    global _cuda_avail_cache
+    unpatched = (
+        torch.cuda.get_device_capability is _ORIG_GET_DEV_CAP
+        and torch.cuda.is_available is _ORIG_CUDA_IS_AVAIL
+    )
+    if unpatched:
+        avail = _cuda_avail_cache
+        if avail is None:
+            avail = _ORIG_CUDA_IS_AVAIL()
+            _cuda_avail_cache = avail
+        if not avail:
+            return False
+        if device is None:
+            idx = torch.cuda.current_device()
+        elif isinstance(device, torch.device):
+            if device.type != "cuda":
+                return False
+            idx = device.index if device.index is not None else torch.cuda.current_device()
+        elif isinstance(device, int):
+            idx = device
+        else:
+            dev = torch.device(device)
+            if dev.type != "cuda":
+                return False
+            idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        cached = _sm70_cache.get(idx)
+        if cached is not None:
+            return cached
+        try:
+            major, minor = _ORIG_GET_DEV_CAP(idx)
+            res = (major, minor) == (7, 0)
+        except Exception:  # noqa: BLE001
+            res = False
+        _sm70_cache[idx] = res
+        return res
     if not torch.cuda.is_available():
         return False
     dev = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
@@ -120,9 +165,10 @@ def moe_enabled() -> bool:
 
 def skinny_gemm_enabled() -> bool:
     """Layer-1 zero-table CUDA skinny-GEMM enabled on sm70 when ATTPATT_V100_SKINNY_GEMM=1 or ATTPATT_V100_GEMM=1."""
-    if os.environ.get("ATTPATT_V100_SKINNY_GEMM") == "0":
+    sg = os.environ.get("ATTPATT_V100_SKINNY_GEMM")
+    if sg == "0":
         return False
-    if os.environ.get("ATTPATT_V100_SKINNY_GEMM") == "1" or os.environ.get("ATTPATT_V100_GEMM") == "1":
+    if sg == "1" or os.environ.get("ATTPATT_V100_GEMM") == "1":
         return is_sm70() and available()
     return False
 
@@ -353,8 +399,8 @@ def skinny_gemm_split_k(M: int, N: int, K: int) -> int:
 
 
 def skinny_gemm_workspace_floats(M: int, N: int, K: int) -> int:
-    """Minimum FP32 workspace floats required by v100_skinny_gemm.cu V10 (256-word lock header + partials)."""
-    lock_reserve = 256
+    """Minimum FP32 workspace floats required by v100_skinny_gemm.cu V14 (512-word lock header + partials)."""
+    lock_reserve = 512
     if M <= 4:
         sk = skinny_gemm_split_k(M, N, K)
         return 0 if sk <= 1 else lock_reserve + sk * M * N
@@ -401,8 +447,8 @@ def skinny_gemm(
         dev_i = torch.cuda.current_device()
     ws = _gemm_ws_f32.get(dev_i)
     # Default 8M-float reservation exceeds worst-case workspace for all valid M <= 128 shapes
-    # (256-word lock header + max Stream-K = 2,621,696 floats; max Regime-1 split-K = 41,216 floats).
-    if ws is None or ws.numel() < 2_621_696:
+    # (512-word lock header + max Stream-K = 2,621,952 floats; max Regime-1 split-K = 41,472 floats).
+    if ws is None or ws.numel() < 2_621_952:
         need = skinny_gemm_workspace_floats(M, N, K)
         if ws is None or ws.numel() < need:
             if torch.cuda.is_current_stream_capturing():
@@ -583,7 +629,7 @@ def gdn_prefill_enabled(device=None) -> bool:
 
 
 def _get_gdn_prefill_scratch(device, need_f16: int) -> torch.Tensor:
-    i = _dev_idx(device)
+    i = device.index if isinstance(device, torch.device) and device.index is not None else _dev_idx(device)
     buf = _gdn_ws_f16.get(i)
     if buf is None or buf.numel() < need_f16:
         if buf is not None:
@@ -591,6 +637,219 @@ def _get_gdn_prefill_scratch(device, need_f16: int) -> torch.Tensor:
         buf = torch.empty(need_f16, dtype=torch.float16, device=torch.device("cuda", i))
         _gdn_ws_f16[i] = buf
     return buf
+
+
+def _get_gdn_prefill_scratch_f32(device, need_f32: int) -> torch.Tensor:
+    i = device.index if isinstance(device, torch.device) and device.index is not None else _dev_idx(device)
+    buf = _gdn_ws_f32.get(i)
+    if buf is None or buf.numel() < need_f32:
+        if buf is not None:
+            _retired.append(buf)
+        buf = torch.empty(need_f32, dtype=torch.float32, device=torch.device("cuda", i))
+        _gdn_ws_f32[i] = buf
+    return buf
+
+
+def gdn_prefill_full_enabled(device=None) -> bool:
+    """True when single-call zero-Triton SM70 GDN prefill (conv+cumsum+kkt+recurrence+in-place state) is enabled."""
+    global _has_gdn_prefill_full
+    if os.environ.get("ATTPATT_V100_GDN_FUSED_CONV", "1") == "0":
+        return False
+    if os.environ.get("ATTPATT_V100_GDN_PREFILL", "1") == "0":
+        return False
+    if not (is_sm70(device) and available()):
+        return False
+    if _has_gdn_prefill_full is None:
+        _has_gdn_prefill_full = hasattr(torch.ops._attpatt_v100_ops, "gdn_prefill_full_fp16")
+    return _has_gdn_prefill_full
+
+
+def gdn_prefill_full(
+    mixed_qkv: torch.Tensor,
+    conv_w: torch.Tensor,
+    conv_b: torch.Tensor | None,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    conv_has_initial_state: torch.Tensor | None,
+    conv_cache_indices: torch.Tensor | None,
+    ssm_state_indices: torch.Tensor,
+    ssm_has_initial_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    chunk_indices: torch.Tensor | None,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    out: torch.Tensor,
+    num_k_heads: int,
+    scale: float,
+) -> None:
+    """Single-call zero-Triton SM70 GDN prefill: conv1d+L2+g_cumsum+kkt_inv+recurrence with in-place ssm_state."""
+    if _loaded is None:
+        available()
+    L = mixed_qkv.shape[0]
+    if L == 0:
+        return
+    if query_start_loc.dtype != torch.int32 or not query_start_loc.is_contiguous():
+        query_start_loc = query_start_loc.to(torch.int32).contiguous()
+    if chunk_indices is None:
+        from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
+
+        chunk_indices = prepare_chunk_indices(query_start_loc, 64)
+    if chunk_indices.dtype != torch.int32 or not chunk_indices.is_contiguous():
+        chunk_indices = chunk_indices.to(torch.int32).contiguous()
+    if conv_cache_indices is not None and (conv_cache_indices.dtype != torch.int32 or not conv_cache_indices.is_contiguous()):
+        conv_cache_indices = conv_cache_indices.to(torch.int32).contiguous()
+    if conv_has_initial_state is not None and not conv_has_initial_state.is_contiguous():
+        conv_has_initial_state = conv_has_initial_state.contiguous()
+    if ssm_state_indices.dtype != torch.int32 or not ssm_state_indices.is_contiguous():
+        ssm_state_indices = ssm_state_indices.to(torch.int32).contiguous()
+    if not ssm_has_initial_state.is_contiguous():
+        ssm_has_initial_state = ssm_has_initial_state.contiguous()
+    if not conv_w.is_contiguous():
+        conv_w = conv_w.contiguous()
+    if conv_b is not None and not conv_b.is_contiguous():
+        conv_b = conv_b.contiguous()
+    if A_log.dtype != torch.float32 or not A_log.is_contiguous():
+        A_log = A_log.to(torch.float32).contiguous()
+    if not dt_bias.is_contiguous():
+        dt_bias = dt_bias.contiguous()
+
+    HV = ssm_state.shape[1]
+    need_f16 = L * (2 * num_k_heads + 2 * HV) * 128
+    g_stride = (L * HV + 63) & ~63
+    need_f32 = 2 * g_stride
+    dev = mixed_qkv.device
+    ws16 = _get_gdn_prefill_scratch(dev, need_f16)
+    ws32 = _get_gdn_prefill_scratch_f32(dev, need_f32)
+    torch.ops._attpatt_v100_ops.gdn_prefill_full_fp16(
+        mixed_qkv,
+        conv_w,
+        conv_b,
+        conv_state,
+        ssm_state,
+        conv_has_initial_state,
+        conv_cache_indices,
+        ssm_state_indices,
+        ssm_has_initial_state,
+        query_start_loc,
+        chunk_indices,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        out,
+        ws16,
+        ws32,
+        int(num_k_heads),
+        float(scale),
+    )
+
+
+def gdn_prefill_full_norm_enabled(device=None) -> bool:
+    """True when single-call SM70 GDN prefill + fused gated RMSNorm op is loaded and enabled."""
+    global _has_gdn_prefill_full_norm
+    if not gdn_prefill_full_enabled(device):
+        return False
+    if _has_gdn_prefill_full_norm is None:
+        _has_gdn_prefill_full_norm = hasattr(
+            torch.ops._attpatt_v100_ops, "gdn_prefill_full_norm_fp16"
+        )
+    return _has_gdn_prefill_full_norm
+
+
+def gdn_prefill_full_norm(
+    mixed_qkv: torch.Tensor,
+    conv_w: torch.Tensor,
+    conv_b: torch.Tensor | None,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    conv_has_initial_state: torch.Tensor | None,
+    conv_cache_indices: torch.Tensor | None,
+    ssm_state_indices: torch.Tensor,
+    ssm_has_initial_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    chunk_indices: torch.Tensor | None,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    z_flat: torch.Tensor,
+    norm_weight: torch.Tensor,
+    out: torch.Tensor,
+    num_k_heads: int,
+    scale: float,
+    norm_eps: float,
+    norm_before_gate: bool = True,
+    is_silu: bool = True,
+) -> None:
+    """Single-call zero-Triton SM70 GDN prefill + gated RMSNorm (4 kernels in 1 C++ op)."""
+    if _loaded is None:
+        available()
+    L = mixed_qkv.shape[0]
+    if L == 0:
+        return
+    if query_start_loc.dtype != torch.int32 or not query_start_loc.is_contiguous():
+        query_start_loc = query_start_loc.to(torch.int32).contiguous()
+    if chunk_indices is None:
+        from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
+
+        chunk_indices = prepare_chunk_indices(query_start_loc, 64)
+    if chunk_indices.dtype != torch.int32 or not chunk_indices.is_contiguous():
+        chunk_indices = chunk_indices.to(torch.int32).contiguous()
+    if conv_cache_indices is not None and (conv_cache_indices.dtype != torch.int32 or not conv_cache_indices.is_contiguous()):
+        conv_cache_indices = conv_cache_indices.to(torch.int32).contiguous()
+    if conv_has_initial_state is not None and not conv_has_initial_state.is_contiguous():
+        conv_has_initial_state = conv_has_initial_state.contiguous()
+    if ssm_state_indices.dtype != torch.int32 or not ssm_state_indices.is_contiguous():
+        ssm_state_indices = ssm_state_indices.to(torch.int32).contiguous()
+    if not ssm_has_initial_state.is_contiguous():
+        ssm_has_initial_state = ssm_has_initial_state.contiguous()
+    if not conv_w.is_contiguous():
+        conv_w = conv_w.contiguous()
+    if conv_b is not None and not conv_b.is_contiguous():
+        conv_b = conv_b.contiguous()
+    if A_log.dtype != torch.float32 or not A_log.is_contiguous():
+        A_log = A_log.to(torch.float32).contiguous()
+    if not dt_bias.is_contiguous():
+        dt_bias = dt_bias.contiguous()
+    if not norm_weight.is_contiguous():
+        norm_weight = norm_weight.contiguous()
+
+    HV = ssm_state.shape[1]
+    need_f16 = L * (2 * num_k_heads + 2 * HV) * 128
+    g_stride = (L * HV + 63) & ~63
+    need_f32 = 2 * g_stride
+    dev = mixed_qkv.device
+    ws16 = _get_gdn_prefill_scratch(dev, need_f16)
+    ws32 = _get_gdn_prefill_scratch_f32(dev, need_f32)
+    torch.ops._attpatt_v100_ops.gdn_prefill_full_norm_fp16(
+        mixed_qkv,
+        conv_w,
+        conv_b,
+        conv_state,
+        ssm_state,
+        conv_has_initial_state,
+        conv_cache_indices,
+        ssm_state_indices,
+        ssm_has_initial_state,
+        query_start_loc,
+        chunk_indices,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        z_flat,
+        norm_weight,
+        out,
+        ws16,
+        ws32,
+        int(num_k_heads),
+        float(scale),
+        float(norm_eps),
+        bool(norm_before_gate),
+        bool(is_silu),
+    )
 
 
 def fused_conv1d_post_conv_prefill_enabled(device=None) -> bool:
@@ -788,6 +1047,80 @@ def fused_norm_rope_enabled(device=None) -> bool:
     )
 
 
+def fused_act_and_mul_enabled(device=None) -> bool:
+    """True when SM70 vectorized 2D-grid fused act-and-mul (SiLU / GELU) ops are enabled."""
+    if os.environ.get("ATTPATT_V100_FUSED_ACT_MUL", "1") == "0":
+        return False
+    return (
+        is_sm70(device)
+        and available()
+        and hasattr(torch.ops._attpatt_v100_ops, "fused_act_and_mul_fp16")
+    )
+
+
+def fused_mlp_enabled(device=None) -> bool:
+    """True when SM70 fused GateUp+Act+Mul (M=1..inf) op is enabled."""
+    if os.environ.get("ATTPATT_V100_FUSED_MLP", "1") == "0":
+        return False
+    if os.environ.get("ATTPATT_V100_SKINNY_GEMM") == "0":
+        return False
+    return (
+        is_sm70(device)
+        and available()
+        and hasattr(torch.ops._attpatt_v100_ops, "fused_gate_up_act_mul_fp16")
+    )
+
+
+def fused_ple_enabled(device=None) -> bool:
+    """True when SM70 fused Gemma-4 PLE gate+gelu_tanh*ple op is enabled."""
+    if os.environ.get("ATTPATT_V100_FUSED_PLE", "1") == "0":
+        return False
+    return (
+        is_sm70(device)
+        and available()
+        and hasattr(torch.ops._attpatt_v100_ops, "fused_ple_gate_gelu_mul_fp16")
+    )
+
+
+def fused_qk_rmsnorm_rope_gate_enabled(device=None) -> bool:
+    """True when SM70 native zero-SMEM QK-RMSNorm+RoPE+Gate op is enabled (replaces Triton)."""
+    global _has_qk_rmsnorm_rope_gate
+    if os.environ.get("ATTPATT_V100_FUSED_NORM_ROPE", "1") == "0":
+        return False
+    if not (is_sm70(device) and available()):
+        return False
+    if _has_qk_rmsnorm_rope_gate is None:
+        _has_qk_rmsnorm_rope_gate = hasattr(
+            torch.ops._attpatt_v100_ops, "fused_qk_rmsnorm_rope_gate_fp16"
+        )
+    return _has_qk_rmsnorm_rope_gate
+
+
+def fused_sigmoid_gate_mul_enabled(device=None) -> bool:
+    """True when SM70 native vectorized sigmoid-gate-mul op is enabled (replaces Triton)."""
+    global _has_sigmoid_gate_mul
+    if os.environ.get("ATTPATT_V100_FUSED_ACT_MUL", "1") == "0":
+        return False
+    if not (is_sm70(device) and available()):
+        return False
+    if _has_sigmoid_gate_mul is None:
+        _has_sigmoid_gate_mul = hasattr(
+            torch.ops._attpatt_v100_ops, "fused_sigmoid_gate_mul_fp16"
+        )
+    return _has_sigmoid_gate_mul
+
+
+def reshape_and_cache_enabled(device=None) -> bool:
+    """True when SM70 native CUDA reshape_and_cache_fp16 op is enabled."""
+    if os.environ.get("ATTPATT_V100_CUDA_KV_CACHE", "1") == "0":
+        return False
+    return (
+        is_sm70(device)
+        and available()
+        and hasattr(torch.ops._attpatt_v100_ops, "reshape_and_cache_fp16")
+    )
+
+
 def sw_prefill(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -820,19 +1153,55 @@ def sw_prefill(
     return output
 
 
+def prefill_gemm_eligible(M: int, N: int, K: int) -> bool:
+    """Exact pure-Python match of v100_prefill_gemm.cpp V8.2 rules; avoids wasted torch.empty() on fallback shapes."""
+    if (N & 7) != 0 or (K & 7) != 0:
+        return False
+    if M < 512:
+        return 129 <= M <= 192 and N >= 12288
+    if M < 1024:
+        if N == 4096 and (K >= 10000 or K == 4096):
+            return True
+        if 5120 <= N <= 8192 and K == 4096:
+            return True
+        if K <= 3072 and ((12288 <= N <= 19456) or (2048 <= N <= 2560)):
+            return True
+        return False
+    if M < 3072:
+        if K == 4096 and (N >= 20480 or N == 4096):
+            return True
+        if K <= 3072 and (N >= 12288 or (3072 <= N <= 4096)):
+            return True
+        if N <= 3072 and ((9000 <= K <= 9728) or (10000 <= K <= 11264) or K == 4096 or K == 2048):
+            return True
+        return False
+    if K == 4096 and (N >= 20480 or N == 4096 or (5120 <= N <= 8192)):
+        return True
+    if K <= 3072 and (N >= 10240 or (2048 <= N <= 2560)):
+        return True
+    if N <= 3072 and ((10000 <= K <= 11264) or K == 4096 or K == 2048):
+        return True
+    return False
+
+
 def prefill_gemm(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Zero-table SM70 cuBLASLt GEMM (M >= 512 or 129 <= M <= 192 with N >= 12288, FP32 accum); None on fallback."""
+    """Zero-table SM70 cuBLASLt GEMM V7 (FP32 accum); None on fallback without wasted output allocation."""
+    global _has_prefill_gemm
     if _loaded is None:
         available()
-    if not _loaded or not hasattr(torch.ops._attpatt_v100_ops, "prefill_gemm_fp16"):
+    if not _loaded:
+        return None
+    if _has_prefill_gemm is None:
+        _has_prefill_gemm = hasattr(torch.ops._attpatt_v100_ops, "prefill_gemm_fp16")
+    if not _has_prefill_gemm:
         return None
     N, K = weight.shape
     M = x.numel() // K
-    if (M < 512 and not (129 <= M <= 192 and N >= 12288)) or (N & 7) != 0 or (K & 7) != 0:
+    if not prefill_gemm_eligible(M, N, K):
         return None
     y = torch.empty((*x.shape[:-1], N), dtype=torch.float16, device=x.device)
     ok = torch.ops._attpatt_v100_ops.prefill_gemm_fp16(x.view(M, K), weight, bias, y.view(M, N))

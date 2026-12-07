@@ -91,6 +91,10 @@ elif _attpatt_mixed and _os.environ.get("ATTPATT_V100_PREFILL") == "2":
     from vllm.attpatt_v100.prefill_attention import splitd_available as _attpatt_splitd_available
     _attpatt_prefill_kind = "cutlass"
 from vllm.attpatt_v100 import dispatch as _attpatt_dispatch  # pure rules, no CUDA; used only with the patches on
+try:
+    from vllm.attpatt_v100 import ops as _attpatt_ops_mod
+except Exception:  # noqa: BLE001
+    _attpatt_ops_mod = None
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVQuantMode,
@@ -677,6 +681,24 @@ class TritonAttentionImpl(AttentionImpl):
         else:
             self.use_td = td_override
         self._set_kv_ptr_range = current_platform.is_rocm()
+        self._is_quantized_kv = is_quantized_kv_cache(self.kv_cache_dtype)
+        self._use_sm70_kv_cache_update = (
+            _attpatt_ops_mod is not None
+            and not self._is_per_token_head_quant
+            and not self._is_quantized_kv
+            and self.kv_cache_dtype in ("auto", "float16")
+            and (self.head_size & 7) == 0
+            and _attpatt_ops_mod.reshape_and_cache_enabled()
+        )
+        self._attpatt_sw_full = (
+            _attpatt_ops_mod is not None and _attpatt_ops_mod.sw_prefill_full_enabled()
+        )
+        self._attpatt_sw_en = (
+            _attpatt_ops_mod is not None and _attpatt_ops_mod.sw_prefill_enabled()
+        )
+        self._kv_view_cache: (
+            tuple[torch.Tensor, int, tuple[int, ...], torch.Tensor, torch.Tensor] | None
+        ) = None
 
     def forward(
         self,
@@ -754,31 +776,31 @@ class TritonAttentionImpl(AttentionImpl):
             q_descale = k_descale = v_descale = None
         # FP8 per-tensor / auto path (original flow).
         else:
-            kv_cache = kv_cache.transpose(1, 2)
-            hs = self.head_size
-            key_cache, value_cache = kv_cache.split(hs, dim=-1)
+            c = self._kv_view_cache
             if (
-                is_quantized_kv_cache(self.kv_cache_dtype)
-                and key_cache.dtype != self.fp8_dtype
+                c is not None
+                and c[0] is kv_cache
+                and c[1] == kv_cache.data_ptr()
+                and c[2] == kv_cache.shape
             ):
-                key_cache = key_cache.view(self.fp8_dtype)
-                value_cache = value_cache.view(self.fp8_dtype)
-            if self._set_kv_ptr_range:
-                set_triton_ptr_range(kv_cache, key_cache, value_cache)
-            descale_shape = (
-                attn_metadata.query_start_loc.shape[0] - 1,
-                key_cache.shape[2],
-            )
-            q_descale = (
-                layer._q_scale
-                if (
-                    self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
-                    and query.dtype == self.fp8_dtype
-                )
-                else None
-            )
-            k_descale = layer._k_scale.expand(descale_shape)
-            v_descale = layer._v_scale.expand(descale_shape)
+                key_cache, value_cache = c[3], c[4]
+            else:
+                kv_t = kv_cache.transpose(1, 2)
+                key_cache, value_cache = kv_t.split(self.head_size, dim=-1)
+                if self._is_quantized_kv and key_cache.dtype != self.fp8_dtype:
+                    key_cache = key_cache.view(self.fp8_dtype)
+                    value_cache = value_cache.view(self.fp8_dtype)
+                if self._set_kv_ptr_range:
+                    set_triton_ptr_range(kv_t, key_cache, value_cache)
+                else:
+                    self._kv_view_cache = (
+                        kv_cache,
+                        kv_cache.data_ptr(),
+                        kv_cache.shape,
+                        key_cache,
+                        value_cache,
+                    )
+            q_descale = k_descale = v_descale = None
             k_scale_cache = None
             v_scale_cache = None
 
@@ -787,12 +809,6 @@ class TritonAttentionImpl(AttentionImpl):
         max_seqlen_q = attn_metadata.max_query_len
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
-
-        seq_threshold_3D = attn_metadata.seq_threshold_3D
-        num_par_softmax_segments = attn_metadata.num_par_softmax_segments
-        softmax_segm_output = attn_metadata.softmax_segm_output
-        softmax_segm_max = attn_metadata.softmax_segm_max
-        softmax_segm_expsum = attn_metadata.softmax_segm_expsum
 
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
@@ -815,17 +831,18 @@ class TritonAttentionImpl(AttentionImpl):
                     kind=_attpatt_prefill_kind, head_dim=query.shape[2], sliding_window=tuple(self.sliding_window),
                     softcap=self.logits_soft_cap, alibi=self.alibi_slopes is not None,
                     sinks=self.sinks is not None, decode=dec, chunk_lookback=self.chunk_lookback)
-                route = self._attpatt_route = (dec, pre, _attpatt_dispatch.window_tokens(tuple(self.sliding_window)))
-            dec, pre, window = route
-            # causal sliding window (decoder: (window - 1, 0)) runs on the split kernel as its last `window` tokens;
-            # a softcap layer passes its cap (decode_ok admits softcap only for the split kernel)
-            _attpatt_kw = {"window": window} if window else {}
-            if self.logits_soft_cap:
-                _attpatt_kw["softcap"] = self.logits_soft_cap
+                win_toks = _attpatt_dispatch.window_tokens(tuple(self.sliding_window))
+                kw = {"window": win_toks} if win_toks else {}
+                if self.logits_soft_cap:
+                    kw["softcap"] = self.logits_soft_cap
+                route = self._attpatt_route = (dec, pre, win_toks, kw)
+            dec, pre, window, _attpatt_kw = route
             # v0.33 KV layout: key_cache / value_cache are strided views [blocks, page, kv_heads, D] of the
             # [blocks, kv_heads, page, 2 * D] cache (the kernels take strides; head_dim stays contiguous)
             if dec and max_seqlen_q == 1:
-                _attpatt_v100_decode(query[:num_actual_tokens], key_cache, value_cache, output[:num_actual_tokens],
+                q_in = query if num_actual_tokens == query.shape[0] else query[:num_actual_tokens]
+                o_in = output if num_actual_tokens == output.shape[0] else output[:num_actual_tokens]
+                _attpatt_v100_decode(q_in, key_cache, value_cache, o_in,
                                      block_table, seqused_k, self.scale, **_attpatt_kw)
                 return output
             nd = getattr(attn_metadata, "attpatt_num_decodes", 0)
@@ -842,43 +859,55 @@ class TritonAttentionImpl(AttentionImpl):
                     _attpatt_v100_decode(query[:nd], key_cache, value_cache, output[:nd], block_table[:nd],
                                          seqused_k[:nd], self.scale, **_attpatt_kw)
                 elif nd > 0:
+                    if not self._is_per_token_head_quant:
+                        descale_shape = (cu_seqlens_q.shape[0] - 1, key_cache.shape[2])
+                        q_descale = (
+                            layer._q_scale
+                            if (self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR and query.dtype == self.fp8_dtype)
+                            else None
+                        )
+                        k_descale = layer._k_scale.expand(descale_shape)
+                        v_descale = layer._v_scale.expand(descale_shape)
                     unified_attention(
                         q=query[:nd], k=key_cache, v=value_cache, out=output[:nd],
                         cu_seqlens_q=cu_seqlens_q[:nd + 1], max_seqlen_q=1, seqused_k=seqused_k[:nd],
                         max_seqlen_k=max_seqlen_k, softmax_scale=self.scale, causal=attn_metadata.causal,
                         alibi_slopes=None, use_alibi_sqrt=self.use_alibi_sqrt, window_size=self.sliding_window,
                         block_table=block_table[:nd], softcap=0, q_descale=q_descale, k_descale=k_descale[:nd],
-                        v_descale=v_descale[:nd], seq_threshold_3D=seq_threshold_3D,
-                        num_par_softmax_segments=num_par_softmax_segments, softmax_segm_output=softmax_segm_output,
-                        softmax_segm_max=softmax_segm_max, softmax_segm_expsum=softmax_segm_expsum, sinks=None,
+                        v_descale=v_descale[:nd], seq_threshold_3D=attn_metadata.seq_threshold_3D,
+                        num_par_softmax_segments=attn_metadata.num_par_softmax_segments,
+                        softmax_segm_output=attn_metadata.softmax_segm_output,
+                        softmax_segm_max=attn_metadata.softmax_segm_max,
+                        softmax_segm_expsum=attn_metadata.softmax_segm_expsum, sinks=None,
                         output_scale=None, mm_prefix_range=None, rswa_prefix_lens=None, rswa_window=None,
                         kv_quant_mode=self._kv_quant_mode, k_scale_cache=k_scale_cache, v_scale_cache=v_scale_cache,
                         chunk_lookback=self.chunk_lookback, use_td=self.use_td,
                         mm_prefix_clamp_sliding_window=getattr(layer, "mm_prefix_clamp_sliding_window", False))
                 if (
-                    max_seqlen_q >= 128
+                    self._attpatt_sw_full
+                    and max_seqlen_q >= 128
                     and query.dtype == torch.float16
-                    and query.shape[2] in (128, 256, 512)
+                    and self.head_size in (128, 256, 512)
                     and window is not None
                     and self.alibi_slopes is None
                     and self.sinks is None
                 ):
-                    from vllm.attpatt_v100 import ops as _attpatt_ops
-                    if _attpatt_ops.sw_prefill_full_enabled(query.device):
-                        _attpatt_ops.sw_prefill(
-                            query[nd:num_actual_tokens],
-                            key_cache,
-                            value_cache,
-                            output[nd:num_actual_tokens],
-                            block_table[nd:] if nd > 0 else block_table,
-                            (cu_seqlens_q[nd:] - nd) if nd > 0 else cu_seqlens_q,
-                            seqused_k[nd:] if nd > 0 else seqused_k,
-                            max_seqlen_q,
-                            self.scale,
-                            window=window,
-                            softcap=float(self.logits_soft_cap or 0.0),
-                        )
-                        return output
+                    q_in = query if (nd == 0 and num_actual_tokens == query.shape[0]) else query[nd:num_actual_tokens]
+                    o_in = output if (nd == 0 and num_actual_tokens == output.shape[0]) else output[nd:num_actual_tokens]
+                    _attpatt_ops_mod.sw_prefill(
+                        q_in,
+                        key_cache,
+                        value_cache,
+                        o_in,
+                        block_table[nd:] if nd > 0 else block_table,
+                        (cu_seqlens_q[nd:] - nd) if nd > 0 else cu_seqlens_q,
+                        seqused_k[nd:] if nd > 0 else seqused_k,
+                        max_seqlen_q,
+                        self.scale,
+                        window=window,
+                        softcap=float(self.logits_soft_cap or 0.0),
+                    )
+                    return output
                 _attpatt_prefill(query, key_cache, value_cache, output, block_table, qsl_cpu, seq_lens_cpu, nd,
                                  qsl_cpu.shape[0] - 1, self.scale, **_attpatt_kw)
                 return output
@@ -890,34 +919,56 @@ class TritonAttentionImpl(AttentionImpl):
                 cu_seqlens_q = cu_seqlens_q[nd:] - nd
                 seqused_k = seqused_k[nd:]
                 block_table = block_table[nd:]
-                k_descale = k_descale[nd:]
-                v_descale = v_descale[nd:]
             if (
-                max_seqlen_q >= 128
+                self._attpatt_sw_en
+                and max_seqlen_q >= 128
                 and attn_metadata.causal
                 and window is not None
                 and (window > 0 or (self.logits_soft_cap or 0.0) > 0.0)
                 and query.dtype == torch.float16
-                and query.shape[2] in (128, 256, 512)
+                and self.head_size in (128, 256, 512)
                 and self.alibi_slopes is None
                 and self.sinks is None
             ):
-                from vllm.attpatt_v100 import ops as _attpatt_ops
-                if _attpatt_ops.sw_prefill_enabled(query.device):
-                    _attpatt_ops.sw_prefill(
-                        query[q_lo:num_actual_tokens],
-                        key_cache,
-                        value_cache,
-                        output[q_lo:num_actual_tokens],
-                        block_table,
-                        cu_seqlens_q,
-                        seqused_k,
-                        max_seqlen_q,
-                        self.scale,
-                        window=window,
-                        softcap=float(self.logits_soft_cap or 0.0),
-                    )
-                    return output
+                q_in = query if (q_lo == 0 and num_actual_tokens == query.shape[0]) else query[q_lo:num_actual_tokens]
+                o_in = output if (q_lo == 0 and num_actual_tokens == output.shape[0]) else output[q_lo:num_actual_tokens]
+                _attpatt_ops_mod.sw_prefill(
+                    q_in,
+                    key_cache,
+                    value_cache,
+                    o_in,
+                    block_table,
+                    cu_seqlens_q,
+                    seqused_k,
+                    max_seqlen_q,
+                    self.scale,
+                    window=window,
+                    softcap=float(self.logits_soft_cap or 0.0),
+                )
+                return output
+        if not self._is_per_token_head_quant:
+            descale_shape = (
+                attn_metadata.query_start_loc.shape[0] - 1,
+                key_cache.shape[2],
+            )
+            q_descale = (
+                layer._q_scale
+                if (
+                    self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+                    and query.dtype == self.fp8_dtype
+                )
+                else None
+            )
+            k_descale = layer._k_scale.expand(descale_shape)
+            v_descale = layer._v_scale.expand(descale_shape)
+            if q_lo > 0:
+                k_descale = k_descale[q_lo:]
+                v_descale = v_descale[q_lo:]
+        seq_threshold_3D = attn_metadata.seq_threshold_3D
+        num_par_softmax_segments = attn_metadata.num_par_softmax_segments
+        softmax_segm_output = attn_metadata.softmax_segm_output
+        softmax_segm_max = attn_metadata.softmax_segm_max
+        softmax_segm_expsum = attn_metadata.softmax_segm_expsum
         unified_attention(
             q=query[q_lo:num_actual_tokens],
             k=key_cache,
@@ -1088,10 +1139,30 @@ class TritonAttentionImpl(AttentionImpl):
                 kv_quant_mode=self._kv_quant_mode,
             )
             return
+        # Fast SM70 native CUDA FP16 KV-cache scatter (zero transpose/split/Triton overhead!)
+        if (
+            self._use_sm70_kv_cache_update
+            and key.dtype == torch.float16
+            and value.dtype == torch.float16
+            and kv_cache.dtype == torch.float16
+        ):
+            ks0, ks1, ks2 = key.stride()
+            vs0, vs1, vs2 = value.stride()
+            cs0, cs1, cs2, cs3 = kv_cache.stride()
+            if (
+                ks2 == 1
+                and vs2 == 1
+                and cs3 == 1
+                and ((ks0 | ks1 | vs0 | vs1 | cs0 | cs1 | cs2) & 7) == 0
+            ):
+                torch.ops._attpatt_v100_ops.reshape_and_cache_fp16(
+                    key, value, kv_cache, slot_mapping
+                )
+                return
         # For decoder and cross-attention, use KV cache as before.
         # (B, H, N, 2*hs) -> ((B, N, H, hs), (B, N, H, hs))
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
-        if is_quantized_kv_cache(self.kv_cache_dtype):
+        if self._is_quantized_kv:
             key_cache = key_cache.view(self.fp8_dtype)
             value_cache = value_cache.view(self.fp8_dtype)
         if self._set_kv_ptr_range:

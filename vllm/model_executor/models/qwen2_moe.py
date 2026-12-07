@@ -112,8 +112,26 @@ class Qwen2MoeMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
         self.expert_gate = expert_gate
+        self._use_sm70_fused_mlp = False
+        if quant_config is None and self.gate_up_proj.bias is None:
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            self._use_sm70_fused_mlp = _v100_ops.fused_mlp_enabled()
 
     def forward(self, x):
+        if (
+            self._use_sm70_fused_mlp
+            and type(self.gate_up_proj) is MergedColumnParallelLinear
+            and x.dtype == torch.float16
+            and x.ndim >= 2
+        ):
+            out = torch.ops._attpatt_v100_ops.fused_gate_up_act_mul_fp16(
+                x, self.gate_up_proj.weight, 0
+            )
+            out, _ = self.down_proj(out)
+            if self.expert_gate is not None:
+                out = F.sigmoid(self.expert_gate(x)[0]) * out
+            return out
         gate_up, _ = self.gate_up_proj(x)
         out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         out, _ = self.down_proj(out)

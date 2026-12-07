@@ -426,12 +426,34 @@ def entry(dev, M, N, K, bias=False):
     return _table.get((dev if isinstance(dev, int) else torch.device(dev).index, M, N, K, bool(bias)))
 
 
+_v100_ops_mod = None
+_ENV_DATA = getattr(os.environ, "_data", None)
+_ENV_BYTES = isinstance(_ENV_DATA, dict) and os.name == "posix"
+
+
+def _get_v100_ops():
+    global _v100_ops_mod
+    m = _v100_ops_mod
+    if m is None:
+        from vllm.attpatt_v100 import ops as m
+        _v100_ops_mod = m
+    return m
+
+
 def gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
     """y = x @ weight^T (+ bias) for the ON_SHAPES; table entry -> cuBLASLt algo (bias in its epilogue) or Triton
     configuration (gemm_triton, bias before the single rounding), otherwise F.linear"""
     N, K = weight.shape
     i = x.device.index
-    use_l2_table = os.environ.get("ATTPATT_V100_GEMM") == "1"
+    if _ENV_BYTES:
+        use_l2_table = _ENV_DATA.get(b"ATTPATT_V100_GEMM") == b"1"
+        sg_raw = _ENV_DATA.get(b"ATTPATT_V100_SKINNY_GEMM")
+        sg_on = sg_raw != b"0" and (sg_raw == b"1" or use_l2_table)
+    else:
+        env_get = os.environ.get
+        use_l2_table = env_get("ATTPATT_V100_GEMM") == "1"
+        sg_env = env_get("ATTPATT_V100_SKINNY_GEMM")
+        sg_on = sg_env != "0" and (sg_env == "1" or use_l2_table)
     if use_l2_table and i not in _ready:
         if torch.cuda.is_current_stream_capturing():
             _log("table not ready under graph capture -> F.linear")
@@ -445,33 +467,42 @@ def gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
         return F.linear(x, weight, bias)
     M = x.numel() // K
     # Layer 2: optional offline table entry (only when ATTPATT_V100_GEMM=1; requires 256-byte alignment)
-    row = _table.get((i, M, N, K, bias is not None)) if use_l2_table else None
-    if row is not None and (x.data_ptr() % ALIGN == 0 and weight.data_ptr() % ALIGN == 0
-                            and (bias is None or bias.data_ptr() % ALIGN == 0)):
-        y = torch.empty((*x.shape[:-1], N), dtype=x.dtype, device=x.device)
-        if y.data_ptr() % ALIGN == 0:
-            if isinstance(row, tuple):
-                tri.matmul(x.view(M, K), weight, y.view(M, N), row, _ws32[i], bias)
-            else:
-                lt.matmul(x.view(M, K), weight, y.view(M, N), row, _ws[i], bias)
-            return y
-    # Layer 1: zero-table CUDA skinny-GEMM fast path (16-byte alignment, works on ANY model/TP for M=1..128)
-    from vllm.attpatt_v100 import ops as _v100_ops
-    if _v100_ops.skinny_gemm_enabled() and _v100_ops.is_sm70(x.device):
-        # Ensure split-K workspace is reserved eagerly (e.g. during profile_run when M > 128)
-        # before any CUDA graph capture begins so M=1..128 decode graphs never fall back to F.linear.
-        if i not in _v100_ops._gemm_ws_f32 and not torch.cuda.is_current_stream_capturing():
-            _v100_ops.reserve_gemm_workspace(x.device)
-        if (x.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0
-                and _v100_ops.skinny_gemm_eligible(M=M, N=N, K=K, is_fp16=True, is_contiguous=True)):
-            return _v100_ops.skinny_gemm(x, weight, bias)
-        if ((M >= 512 or (129 <= M <= 192 and N >= 12288))
-                and (N & 7) == 0 and (K & 7) == 0
-                and x.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0
-                and (M < 512 or not torch.cuda.is_current_stream_capturing())):
-            out = _v100_ops.prefill_gemm(x, weight, bias)
-            if out is not None:
-                return out
+    if use_l2_table:
+        row = _table.get((i, M, N, K, bias is not None))
+        if row is not None and (x.data_ptr() % ALIGN == 0 and weight.data_ptr() % ALIGN == 0
+                                and (bias is None or bias.data_ptr() % ALIGN == 0)):
+            y = torch.empty((*x.shape[:-1], N), dtype=x.dtype, device=x.device)
+            if y.data_ptr() % ALIGN == 0:
+                if isinstance(row, tuple):
+                    tri.matmul(x.view(M, K), weight, y.view(M, N), row, _ws32[i], bias)
+                else:
+                    lt.matmul(x.view(M, K), weight, y.view(M, N), row, _ws[i], bias)
+                return y
+    # Layer 1: zero-table CUDA skinny-GEMM / prefill-GEMM fast path (16-byte alignment, any model/TP)
+    if sg_on:
+        _v100_ops = _v100_ops_mod
+        if _v100_ops is None:
+            _v100_ops = _get_v100_ops()
+        sm70 = _v100_ops._sm70_cache.get(i)
+        if sm70 is None:
+            sm70 = _v100_ops.is_sm70(x.device)
+        if sm70 and (_v100_ops._loaded if _v100_ops._loaded is not None else _v100_ops.available()):
+            # Ensure split-K workspace is reserved eagerly (e.g. during profile_run when M > 128)
+            # before any CUDA graph capture begins so M=1..128 decode graphs never fall back to F.linear.
+            if i not in _v100_ops._gemm_ws_f32 and not torch.cuda.is_current_stream_capturing():
+                _v100_ops.reserve_gemm_workspace(x.device)
+            if M <= 128:
+                if (
+                    M >= 1 and N > 0 and K > 0 and (K & 7) == 0
+                    and (M < 5 or (N >= 64 and K >= 256 and N * K >= 131_072))
+                    and (x.data_ptr() & 15) == 0 and (weight.data_ptr() & 15) == 0
+                ):
+                    return _v100_ops.skinny_gemm(x, weight, bias)
+            elif (_v100_ops.prefill_gemm_eligible(M, N, K)
+                  and (x.data_ptr() & 15) == 0 and (weight.data_ptr() & 15) == 0):
+                out = _v100_ops.prefill_gemm(x, weight, bias)
+                if out is not None:
+                    return out
     return F.linear(x, weight, bias)
 
 
@@ -496,10 +527,15 @@ def register(direct_register_custom_op, target_lib=None, op_name="attpatt_v100_g
 def linear(layer, x, weight, bias=None):
     """drop-in for vllm default_unquantized_gemm; Layer 2 offline table + Layer 1 zero-table CUDA skinny-GEMM."""
     if x.dtype == torch.float16 and weight.dtype == torch.float16:
-        from vllm.attpatt_v100 import ops as _v100_ops
-        if ((weight.shape[1], weight.shape[0], bias is not None) in ON_SHAPES
-                or (_v100_ops.skinny_gemm_enabled() and (weight.shape[1] % 8 == 0))):
-            return (_op or gemm)(x, weight, bias)
+        N, K = weight.shape
+        if not torch.compiler.is_compiling():
+            if (K & 7) == 0 or (K, N, bias is not None) in ON_SHAPES:
+                return gemm(x, weight, bias)
+        else:
+            _v100_ops = _get_v100_ops()
+            if ((K, N, bias is not None) in ON_SHAPES
+                    or ((K & 7) == 0 and _v100_ops.skinny_gemm_enabled())):
+                return (_op or gemm)(x, weight, bias)
     return F.linear(x, weight, bias)
 
 

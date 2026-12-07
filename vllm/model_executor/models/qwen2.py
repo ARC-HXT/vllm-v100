@@ -107,8 +107,24 @@ class Qwen2MLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        self._use_sm70_fused_mlp = False
+        if quant_config is None and self.gate_up_proj.bias is None:
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            self._use_sm70_fused_mlp = _v100_ops.fused_mlp_enabled()
 
     def forward(self, x):
+        if (
+            self._use_sm70_fused_mlp
+            and type(self.gate_up_proj) is MergedColumnParallelLinear
+            and x.dtype == torch.float16
+            and x.ndim >= 2
+        ):
+            x = torch.ops._attpatt_v100_ops.fused_gate_up_act_mul_fp16(
+                x, self.gate_up_proj.weight, 0
+            )
+            x, _ = self.down_proj(x)
+            return x
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)

@@ -39,6 +39,18 @@ def _fused_sigmoid_gate_mul_kernel(
     )
 
 
+_SM70_SGM_CACHE: bool | None = None
+
+
+def _sm70_sgm_available(device: torch.device) -> bool:
+    global _SM70_SGM_CACHE
+    if _SM70_SGM_CACHE is None:
+        from vllm.attpatt_v100 import ops as _v100_ops
+
+        _SM70_SGM_CACHE = _v100_ops.fused_sigmoid_gate_mul_enabled(device)
+    return _SM70_SGM_CACHE
+
+
 def fused_sigmoid_gate_mul(
     x: torch.Tensor, gate: torch.Tensor, scale: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -58,6 +70,21 @@ def fused_sigmoid_gate_mul(
         A fresh (num_tokens, hidden) tensor with x's dtype (or FP8) and device.
 
     """
+    if (
+        scale is None
+        and x.is_cuda
+        and x.dtype == torch.float16
+        and gate.dtype == torch.float16
+        and x.ndim == 2
+        and x.shape == gate.shape
+        and x.stride(1) == 1
+        and gate.stride(1) == 1
+        and (x.shape[1] & 7) == 0
+        and (x.stride(0) & 7) == 0
+        and (gate.stride(0) & 7) == 0
+        and _sm70_sgm_available(x.device)
+    ):
+        return torch.ops._attpatt_v100_ops.fused_sigmoid_gate_mul_fp16(x, gate)
     if (
         x.ndim != 2
         or x.shape != gate.shape

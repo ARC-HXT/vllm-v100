@@ -44,12 +44,12 @@ def test_streamk_workspace_sizing_bounded_independent_of_vocab():
     # Wave-balanced M=1 RPT=4 for N=6144 -> 384 CTAs -> sk=1 -> 0 workspace floats
     assert ops.skinny_gemm_split_k(1, 6144, 4096) == 1
     assert ops.skinny_gemm_workspace_floats(1, 6144, 4096) == 0
-    # Stream-K regime (M=5..128) is bounded <= 2.62M floats + 256-word lock header (~10 MiB) even for 262k vocab!
-    assert ops.skinny_gemm_workspace_floats(16, 262144, 4096) == 256 + 160 * 2 * 16 * 128
-    assert ops.skinny_gemm_workspace_floats(32, 262144, 4096) == 256 + 160 * 2 * 32 * 128
-    assert ops.skinny_gemm_workspace_floats(48, 262144, 4096) == 256 + 160 * 2 * 64 * 128
-    assert ops.skinny_gemm_workspace_floats(64, 262144, 4096) == 256 + 160 * 2 * 64 * 128
-    assert ops.skinny_gemm_workspace_floats(128, 262144, 4096) == 256 + 160 * 2 * 64 * 128
+    # Stream-K regime (M=5..128) is bounded <= 2.62M floats + 512-word lock header (~10 MiB) even for 262k vocab!
+    assert ops.skinny_gemm_workspace_floats(16, 262144, 4096) == 512 + 160 * 2 * 16 * 128
+    assert ops.skinny_gemm_workspace_floats(32, 262144, 4096) == 512 + 160 * 2 * 32 * 128
+    assert ops.skinny_gemm_workspace_floats(48, 262144, 4096) == 512 + 160 * 2 * 64 * 128
+    assert ops.skinny_gemm_workspace_floats(64, 262144, 4096) == 512 + 160 * 2 * 64 * 128
+    assert ops.skinny_gemm_workspace_floats(128, 262144, 4096) == 512 + 160 * 2 * 64 * 128
 
 
 @pytest.mark.cpu
@@ -261,8 +261,8 @@ def test_sm70_prefill_gemm_and_sw_prefill_parity_gpu():
     import torch.nn.functional as F
 
     torch.manual_seed(0)
-    # 1. cuBLASLt prefill & mid-M GEMM (M >= 512 and 129 <= M <= 192 with N >= 12288, bias on/off)
-    for M, N, K, bias_on in ((160, 18432, 2560, False), (512, 4096, 4096, False), (1024, 6144, 4096, True)):
+    # 1. cuBLASLt prefill & mid-M GEMM (V6 strictly-winning shapes, bias on/off)
+    for M, N, K, bias_on in ((160, 18432, 2560, False), (512, 6144, 4096, False), (1024, 4096, 4096, True)):
         x = torch.randn(M, K, dtype=torch.float16, device="cuda") * 0.1
         w = torch.randn(N, K, dtype=torch.float16, device="cuda") * 0.1
         b = torch.randn(N, dtype=torch.float16, device="cuda") * 0.1 if bias_on else None
@@ -274,9 +274,14 @@ def test_sm70_prefill_gemm_and_sw_prefill_parity_gpu():
             (cb.float() - ref).abs().max().item() * 2.0, 1e-2
         )
 
-    # 2. SW prefill (D=128/256/512, sliding window + softcap)
-    for D, Hq, Hkv, win, cap in ((128, 8, 2, 128, 50.0), (256, 8, 4, 256, 30.0), (512, 8, 2, 0, 0.0)):
-        L, page = 256, 16
+    # 2. SW prefill (D=128 1M & 2M / D=256 / D=512, sliding window + softcap)
+    for D, Hq, Hkv, L, win, cap in (
+        (128, 8, 2, 256, 128, 50.0),
+        (128, 32, 8, 1600, 0, 0.0),
+        (256, 8, 4, 256, 256, 30.0),
+        (512, 8, 2, 256, 0, 0.0),
+    ):
+        page = 16
         q = torch.randn(L, Hq, D, dtype=torch.float16, device="cuda") * 0.2
         kc = torch.randn(L // page, page, Hkv, D, dtype=torch.float16, device="cuda") * 0.2
         vc = torch.randn(L // page, page, Hkv, D, dtype=torch.float16, device="cuda") * 0.2
@@ -585,5 +590,749 @@ def test_sm70_wave25_gdn_decode_prefill_mla_and_d512_gpu():
         qg.unsqueeze(2).float(), k_ref, v_ref, scale=D**-0.5
     ).squeeze(2).half()
     assert (og.float() - o_ref.float()).abs().max().item() < 2e-3
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and ops.is_sm70() and ops.available()),
+    reason="Requires V100 SM70 with compiled attpatt_v100_ops",
+)
+def test_sm70_wave26_gdn_fp16_act_rmsnorm_v14_gpu():
+    import torch.nn.functional as F
+    from vllm.model_executor.layers.activation import GeluAndMul, SiluAndMul
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
+    from vllm.third_party.flash_linear_attention.ops.fused_recurrent import (
+        fused_recurrent_gated_delta_rule_packed_decode,
+    )
+    from vllm.third_party.flash_linear_attention.ops.layernorm_guard import layer_norm_fwd
+
+    dev = torch.device("cuda")
+    torch.manual_seed(11)
+
+    # 1. Pillar 1 V5: GDN Decode with FP16 ssm_state (vLLM default mamba_cache_dtype="auto")
+    for H, HV, B in ((16, 32, 1), (16, 32, 8), (16, 32, 32)):
+        D = 128
+        qkv_dim = (2 * H + HV) * D
+        qkvz = torch.randn(B, qkv_dim + HV * D, device=dev, dtype=torch.float16) * 0.25
+        mqkv = qkvz[:, :qkv_dim]
+        z = qkvz[:, qkv_dim:].reshape(B, HV, D)
+        ba = torch.randn(B, 2 * HV, device=dev, dtype=torch.float16) * 0.25
+        bt, at = ba.chunk(2, dim=-1)
+        cw = torch.randn(qkv_dim, 4, device=dev, dtype=torch.float16) * 0.25
+        cs_ref = torch.randn(B + 3, qkv_dim, 3, device=dev, dtype=torch.float16) * 0.25
+        cs_new = cs_ref.clone()
+        ss_ref = torch.randn(B + 3, HV, D, D, device=dev, dtype=torch.float16) * 0.1
+        ss_new = ss_ref.clone()
+        A_log = torch.randn(HV, device=dev, dtype=torch.float32) * 0.25
+        dt_bias = torch.randn(HV, device=dev, dtype=torch.float16) * 0.25
+        nw = torch.randn(D, device=dev, dtype=torch.float16) * 0.5 + 1.0
+        idx = torch.arange(1, B + 1, device=dev, dtype=torch.int32)
+        if B >= 8:
+            idx[-1] = 0
+
+        c_ref = causal_conv1d_update(
+            mqkv.clone(), cs_ref, cw, None, "silu", conv_state_indices=idx, validate_data=False
+        )
+        o_ref = torch.empty(B, HV, D, device=dev, dtype=torch.float16)
+        fused_recurrent_gated_delta_rule_packed_decode(
+            mixed_qkv=c_ref, a=at, b=bt, A_log=A_log, dt_bias=dt_bias.float(),
+            scale=D**-0.5, initial_state=ss_ref, out=o_ref.unsqueeze(1),
+            ssm_state_indices=idx, use_qk_l2norm_in_kernel=True,
+        )
+        y_ref = torch.empty_like(o_ref)
+        layer_norm_fwd(
+            o_ref.reshape(-1, D), nw, None, 1e-6, z=z.reshape(-1, D),
+            out=y_ref.reshape(-1, D), group_size=D, norm_before_gate=True,
+            is_rms_norm=True, activation="silu",
+        )
+        if B >= 8:
+            y_ref[-1].zero_()
+
+        y_new = torch.empty_like(y_ref)
+        ops.gdn_decode_fused(
+            mqkv, z, bt, at, cw, None, cs_new, ss_new, A_log, dt_bias, nw, idx, y_new,
+            num_k_heads=H, scale=D**-0.5, norm_eps=1e-6, is_silu=True,
+        )
+        assert (y_new.float() - y_ref.float()).abs().max().item() < 5e-3
+        assert torch.equal(cs_new, cs_ref)
+        assert (ss_new.float() - ss_ref.float()).abs().max().item() < 1e-3
+
+    # 2. Pillar 2 V14: Skinny-GEMM M=1 (1-row), M=8 (BK=256 BN=32), M=32 (BK=256 BN=32/64/128)
+    for M in (1, 8, 16, 32):
+        for N, K in ((4096, 4096), (6144, 4096), (4096, 12288), (18432, 2560), (24576, 4096)):
+            x = torch.randn(M, K, dtype=torch.float16, device=dev) * 0.15
+            w = torch.randn(N, K, dtype=torch.float16, device=dev) * 0.15
+            y1 = ops.skinny_gemm(x, w, None)
+            y2 = ops.skinny_gemm(x, w, None)
+            assert torch.equal(y1, y2)
+            ref = F.linear(x.float(), w.float())
+            cb = F.linear(x, w)
+            assert (y1.float() - ref).abs().max().item() <= max(
+                (cb.float() - ref).abs().max().item() * 1.5, 5e-3
+            )
+
+    # 3. Pillar 4: fused_act_and_mul_fp16 + SiluAndMul / GeluAndMul + RMSNorm / GemmaRMSNorm
+    for act_type, ref_fn in (
+        (0, lambda g, u: (F.silu(g.float()) * u.float()).half()),
+        (1, lambda g, u: (F.gelu(g.float(), approximate="tanh") * u.float()).half()),
+        (2, lambda g, u: (F.gelu(g.float(), approximate="none") * u.float()).half()),
+    ):
+        for shape in ((1, 24576), (8, 18432), (32, 20480), (2, 7, 4096)):
+            x = torch.randn(shape, dtype=torch.float16, device=dev) * 0.5
+            y1 = torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(x, act_type)
+            y2 = torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(x, act_type)
+            assert torch.equal(y1, y2)
+            d = shape[-1] // 2
+            ref = ref_fn(x[..., :d], x[..., d:])
+            assert (y1.float() - ref.float()).abs().max().item() <= 2e-3
+
+    # Layer dispatch + torch.compile(fullgraph=True) zero-graph-break check
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    with set_current_vllm_config(VllmConfig()):
+        rms = RMSNorm(4096, eps=1e-6, dtype=torch.float16).to(dev)
+        grms = GemmaRMSNorm(2560, eps=1e-6).to(device=dev, dtype=torch.float16)
+        silu = SiluAndMul(compile_native=False)
+        gelu = GeluAndMul(approximate="tanh")
+    assert rms._use_sm70_cuda and grms._use_sm70_cuda
+    assert silu._use_sm70_cuda and gelu._use_sm70_cuda
+
+    def _compiled_block(x, r, gx, gr, gu1, gu2):
+        y, r_out = rms(x, r)
+        gy, gr_out = grms(gx, gr)
+        return y, r_out, gy, gr_out, silu(gu1), gelu(gu2)
+
+    fn = torch.compile(_compiled_block, fullgraph=True)
+    x = torch.randn(16, 4096, dtype=torch.float16, device=dev)
+    r = torch.randn(16, 4096, dtype=torch.float16, device=dev)
+    gx = torch.randn(16, 2560, dtype=torch.float16, device=dev)
+    gr = torch.randn(16, 2560, dtype=torch.float16, device=dev)
+    gu1 = torch.randn(16, 24576, dtype=torch.float16, device=dev)
+    gu2 = torch.randn(16, 20480, dtype=torch.float16, device=dev)
+    xc, rc, gxc, grc = x.clone(), r.clone(), gx.clone(), gr.clone()
+    for t in (xc, rc, gxc, grc, gu1, gu2):
+        torch._dynamo.mark_dynamic(t, 0)
+    y, r_out, gy, gr_out, a1, a2 = fn(xc, rc, gxc, grc, gu1, gu2)
+    # Verify RMSNorm & GemmaRMSNorm math parity
+    s_ref = x.float() + r.float()
+    y_ref = (s_ref * torch.rsqrt(s_ref.pow(2).mean(-1, keepdim=True) + 1e-6) * rms.weight.float()).half()
+    assert (y.float() - y_ref.float()).abs().max().item() < 5e-3
+    assert (r_out.float() - s_ref.half().float()).abs().max().item() < 2e-3
+    gs_ref = gx.float() + gr.float()
+    gy_ref = (gs_ref * torch.rsqrt(gs_ref.pow(2).mean(-1, keepdim=True) + 1e-6) * (1.0 + grms.weight.float())).half()
+    assert (gy.float() - gy_ref.float()).abs().max().item() < 5e-3
+    assert (a1.float() - (F.silu(gu1[:, :12288].float()) * gu1[:, 12288:].float()).half().float()).abs().max().item() <= 2e-3
+    assert (a2.float() - (F.gelu(gu2[:, :10240].float(), approximate="tanh") * gu2[:, 10240:].float()).half().float()).abs().max().item() <= 2e-3
+
+
+@pytest.mark.gpu
+def test_sm70_wave26_round2_sg_v15_attn_v16_gdn_full_gpu():
+    """Verify Skinny-GEMM V15 (small_n16, db128_flat, db128_sk + bias/tails), Decode Attn V16
+    (1-kernel fused combine + fast-exit inline plan + ALL_G_EPI), Prefill GEMM V7 eligibility sync,
+    and single-call zero-Triton gdn_prefill_full_fp16 (in-register cumsum + in-place ssm_state)."""
+    if not (ops.is_sm70() and ops.available()):
+        pytest.skip("SM70 V100 ops required")
+    import torch.nn.functional as F
+    from vllm.third_party.flash_linear_attention.ops.cumsum import chunk_local_cumsum
+    from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
+
+    torch.manual_seed(42)
+    dev = torch.device("cuda")
+    ops.reserve_gemm_workspace(dev)
+
+    # 1. Skinny-GEMM V15 shapes (covering small_n16, db128_flat, db128_sk, with & without bias, odd-N tails)
+    for M in (7, 8, 16, 19, 32):
+        for N, K, use_bias in (
+            (64, 2560, False),
+            (256, 2560, True),
+            (2560, 256, True),
+            (2560, 2048, False),
+            (2560, 4096, True),
+            (3072, 2560, False),
+            (4096, 4096, True),
+            (4096, 12288, False),
+            (2560, 9216, False),
+            (18432, 2560, False),
+            (257, 1024, True),
+            (1027, 1024, True),
+        ):
+            x = torch.randn(M, K, dtype=torch.float16, device=dev) * 0.1
+            w = torch.randn(N, K, dtype=torch.float16, device=dev) * 0.1
+            b = torch.randn(N, dtype=torch.float16, device=dev) * 0.1 if use_bias else None
+            y1 = ops.skinny_gemm(x, w, b)
+            y2 = ops.skinny_gemm(x, w, b)
+            assert torch.equal(y1, y2), f"SG V15 non-deterministic at {(M, N, K, use_bias)}"
+            ref = x.float() @ w.float().T + (b.float() if b is not None else 0.0)
+            cb = F.linear(x, w, b)
+            tol = max((cb.float() - ref).abs().max().item() * 1.5, 5e-3)
+            err = (y1.float() - ref).abs().max().item()
+            assert err <= tol, f"SG V15 err={err} > tol={tol} at {(M, N, K, use_bias)}"
+
+    # 2. Decode Attention V16 (1-kernel fused combine + fast-exit inline plan + softcap + varlen)
+    for D, hkv, gq, B, lens_list, win, sc_val in (
+        (128, 8, 4, 1, [64], -1, 0.0),
+        (128, 8, 4, 8, [64, 128, 33, 96, 127, 16, 100, 128], -1, 0.0),
+        (128, 8, 4, 8, [512, 128, 1024, 256, 700, 64, 300, 900], -1, 0.0),
+        (128, 8, 4, 32, [128] * 32, -1, 0.0),
+        (256, 2, 4, 1, [192], 512, 50.0),
+        (256, 2, 4, 8, [64, 128, 256, 512, 600, 48, 300, 512], 512, 0.0),
+        (256, 2, 4, 32, [96] * 32, 512, 0.0),
+        (256, 4, 2, 4, [200, 50, 400, 128], -1, 0.0),
+        (512, 2, 4, 4, [64, 256, 512, 100], -1, 30.0),
+        (512, 2, 1, 2, [300, 150], -1, 0.0),
+    ):
+        page = 16
+        max_l = max(lens_list)
+        max_p = (max_l + page - 1) // page
+        nblks = B * max_p + 4
+        kc = torch.randn(nblks, page, hkv, D, dtype=torch.float16, device=dev) * 0.2
+        vc = torch.randn(nblks, page, hkv, D, dtype=torch.float16, device=dev) * 0.2
+        q = torch.randn(B, hkv * gq, D, dtype=torch.float16, device=dev) * 0.2
+        bt = torch.arange(B * max_p, dtype=torch.int32, device=dev).view(B, max_p)
+        lens = torch.tensor(lens_list, dtype=torch.int32, device=dev)
+        scratch = torch.empty(ops.decode_attn_scratch_floats(B, hkv * gq, D, hkv), dtype=torch.float32, device=dev)
+        scale = D ** -0.5
+        o1 = torch.empty_like(q)
+        o2 = torch.empty_like(q)
+        torch.ops._attpatt_v100_ops.decode_attn_fp16(q, kc, vc, o1, bt, lens, scratch, scale, win, sc_val)
+        torch.ops._attpatt_v100_ops.decode_attn_fp16(q, kc, vc, o2, bt, lens, scratch, scale, win, sc_val)
+        assert torch.equal(o1, o2), f"Attn V16 non-deterministic at {(D, hkv, gq, B, win, sc_val)}"
+        # FP32 reference
+        ref = torch.empty_like(q, dtype=torch.float32)
+        for b_i, lv in enumerate(lens_list):
+            ws = max(0, lv - win) if win > 0 else 0
+            toks_k, toks_v = [], []
+            for t in range(ws, lv):
+                blk = bt[b_i, t // page].item()
+                off = t % page
+                toks_k.append(kc[blk, off])
+                toks_v.append(vc[blk, off])
+            k_seq = torch.stack(toks_k, dim=0).float()  # [S, hkv, D]
+            v_seq = torch.stack(toks_v, dim=0).float()
+            for hi in range(hkv):
+                for gi in range(gq):
+                    qh = hi * gq + gi
+                    scores = (q[b_i, qh].float() @ k_seq[:, hi].T) * scale
+                    if sc_val > 0.0:
+                        scores = sc_val * torch.tanh(scores / sc_val)
+                    probs = torch.softmax(scores, dim=-1)
+                    ref[b_i, qh] = probs @ v_seq[:, hi]
+        err = (o1.float() - ref).abs().max().item()
+        assert err < 2e-3, f"Attn V16 err={err} at {(D, hkv, gq, B, win, sc_val)}"
+
+    # 3. Single-call zero-Triton gdn_prefill_full vs fused_conv + chunk_local_cumsum + gdn_chunk_prefill
+    H, HV = 4, 8
+    lens_g = [70, 135]
+    L = sum(lens_g)
+    qsl = torch.tensor([0, 70, L], dtype=torch.int32, device=dev)
+    ci = prepare_chunk_indices(qsl, 64).to(torch.int32).contiguous()
+    mixed_qkv = torch.randn(L, (2 * H + HV) * 128, dtype=torch.float16, device=dev) * 0.2
+    conv_w = torch.randn((2 * H + HV) * 128, 4, dtype=torch.float16, device=dev) * 0.2
+    a = torch.randn(L, HV, dtype=torch.float16, device=dev) * 0.2
+    b = torch.randn(L, HV, dtype=torch.float16, device=dev) * 0.2
+    A_log = torch.randn(HV, dtype=torch.float32, device=dev) * 0.1
+    dt_bias = torch.randn(HV, dtype=torch.float16, device=dev) * 0.1
+    cs_ref = torch.randn(6, (2 * H + HV) * 128, 3, dtype=torch.float16, device=dev) * 0.1
+    cs_new = cs_ref.clone()
+    ss_ref = torch.randn(6, HV, 128, 128, dtype=torch.float32, device=dev) * 0.1
+    ss_new = ss_ref.clone()
+    slots = torch.tensor([2, 5], dtype=torch.int32, device=dev)
+    has_init = torch.tensor([False, True], dtype=torch.bool, device=dev)
+    scale_g = 128.0 ** -0.5
+
+    q_r, k_r, v_r, g_r, b_r = ops.fused_conv1d_post_conv_prefill(
+        mixed_qkv, conv_w, None, cs_ref, has_init, slots, qsl, ci, a, b, A_log, dt_bias, H
+    )
+    g_cs = chunk_local_cumsum(g_r.unsqueeze(0), chunk_size=64, cu_seqlens=qsl, chunk_indices=ci)
+    h0 = torch.stack([torch.zeros_like(ss_ref[0]), ss_ref[5]], dim=0).contiguous()
+    o_ref, ht_ref = ops.gdn_chunk_prefill(
+        q_r.unsqueeze(0), k_r.unsqueeze(0), v_r.unsqueeze(0), g_cs, b_r.unsqueeze(0),
+        scale=scale_g, initial_state=h0, output_final_state=True, cu_seqlens=qsl, chunk_indices=ci,
+    )
+    ss_ref[2] = ht_ref[0]
+    ss_ref[5] = ht_ref[1]
+
+    o_new = torch.empty((L, HV, 128), dtype=torch.float16, device=dev)
+    ops.gdn_prefill_full(
+        mixed_qkv, conv_w, None, cs_new, ss_new, has_init, slots, slots, has_init,
+        qsl, ci, a, b, A_log, dt_bias, o_new, H, scale_g,
+    )
+    assert torch.equal(cs_new, cs_ref)
+    assert (o_new.float() - o_ref.squeeze(0).float()).abs().max().item() <= 1e-3
+    assert (ss_new - ss_ref).abs().max().item() <= 1e-4
+
+    # 4. Prefill GEMM V8.2 (strict sk=1, FP32 accum) eligibility sync & parity on winning shapes
+    assert not ops.prefill_gemm_eligible(512, 24576, 4096)
+    assert ops.prefill_gemm_eligible(512, 4096, 12288)
+    assert ops.prefill_gemm_eligible(512, 6144, 4096)
+    assert ops.prefill_gemm_eligible(2048, 24576, 4096)
+    assert ops.prefill_gemm_eligible(2048, 12352, 2560)
+    assert ops.prefill_gemm_eligible(2048, 18432, 2560)
+    assert ops.prefill_gemm_eligible(2048, 20480, 2560)
+    assert ops.prefill_gemm_eligible(2048, 2560, 10240)
+    assert ops.prefill_gemm_eligible(4096, 24576, 4096)
+    assert not ops.prefill_gemm_eligible(2048, 4096, 12288)
+    for M, N, K in ((512, 6144, 4096), (512, 4096, 12288), (2048, 12352, 2560), (2048, 18432, 2560), (2048, 20480, 2560), (2048, 2560, 10240)):
+        x = torch.randn(M, K, dtype=torch.float16, device=dev) * 0.05
+        w = torch.randn(N, K, dtype=torch.float16, device=dev) * 0.05
+        y1 = ops.prefill_gemm(x, w, None)
+        y2 = ops.prefill_gemm(x, w, None)
+        assert y1 is not None and torch.equal(y1, y2)
+        cb = F.linear(x, w, None)
+        assert (y1.float() - cb.float()).abs().max().item() <= 2e-2
+
+
+@pytest.mark.gpu
+def test_v16_fused_mlp_ple_kv_and_gemm():
+    """Verify V16/V17 breakthroughs: BM=8/32 DB256 + fused GateUp+ActMul + fused PLE + CUDA reshape_and_cache."""
+    if not (ops.is_sm70() and ops.available()):
+        pytest.skip("SM70 V100 ops required")
+    import torch.nn.functional as F
+
+    dev = torch.device("cuda")
+    ops.reserve_gemm_workspace(dev)
+    torch.manual_seed(2026)
+
+    # 1. Skinny-GEMM V16 (BM=8 DB256, BM=32 32x32/32x64 DB256 512t, .bss fused Split-K, bias & odd-N!)
+    for M, N, K, has_bias in [
+        (5, 2560, 9216, False),
+        (8, 24576, 4096, False),
+        (8, 6144, 4096, True),
+        (8, 2560, 10240, False),
+        (8, 3075, 2560, True),
+        (8, 256, 2560, True),
+        (16, 4096, 4096, True),
+        (20, 2560, 9216, False),
+        (32, 12288, 2560, False),
+        (32, 2560, 10240, True),
+        (32, 2560, 4096, False),
+        (32, 3072, 2560, True),
+        (32, 3075, 2560, True),
+        (32, 24576, 4096, False),
+    ]:
+        x = torch.randn(M, K, dtype=torch.float16, device=dev) * 0.05
+        w = torch.randn(N, K, dtype=torch.float16, device=dev) * 0.05
+        b = (torch.randn(N, dtype=torch.float16, device=dev) * 0.1) if has_bias else None
+        y1 = ops.skinny_gemm(x, w, b)
+        y2 = ops.skinny_gemm(x, w, b)
+        assert torch.equal(y1, y2), f"V16 skinny_gemm non-deterministic at {(M, N, K, has_bias)}"
+        ref = x.float() @ w.float().t() + (b.float() if b is not None else 0.0)
+        err = (y1.float() - ref).abs().max().item()
+        assert err < 2e-2, f"V16 skinny_gemm err={err} at {(M, N, K, has_bias)}"
+
+    # 2. Fused GateUp + SiLU/GELU-tanh + Mul across ALL M regimes (M=1, 3, 8, 12, 16, 24, 32, 64, 512) & odd-D
+    for M, D, K, act_type in [
+        (1, 1024, 2560, 0),
+        (1, 1024, 2560, 1),
+        (3, 1024, 2560, 0),
+        (8, 2048, 4096, 0),
+        (8, 2048, 2560, 1),
+        (8, 131, 512, 0),
+        (12, 1024, 2560, 1),
+        (16, 2048, 2560, 0),
+        (24, 1024, 2560, 1),
+        (32, 2048, 4096, 0),
+        (32, 2048, 2560, 1),
+        (32, 131, 512, 1),
+        (64, 1024, 2560, 0),
+        (512, 1024, 2560, 1),
+    ]:
+        x = torch.randn(M, K, dtype=torch.float16, device=dev) * 0.05
+        w = torch.randn(2 * D, K, dtype=torch.float16, device=dev) * 0.05
+        y1 = torch.ops._attpatt_v100_ops.fused_gate_up_act_mul_fp16(x, w, act_type)
+        y2 = torch.ops._attpatt_v100_ops.fused_gate_up_act_mul_fp16(x, w, act_type)
+        assert torch.equal(y1, y2), f"fused_gu_act non-deterministic at {(M, D, K, act_type)}"
+        gu = x.float() @ w.float().t()
+        g, u = gu.split(D, dim=-1)
+        a = F.silu(g) if act_type == 0 else F.gelu(g, approximate="tanh")
+        ref = (a * u).to(torch.float16).float()
+        err = (y1.float() - ref).abs().max().item()
+        assert err < 2e-2, f"fused_gu_act err={err} at {(M, D, K, act_type)}"
+
+    # 3. Fused Gemma-4 PLE gate + gelu_tanh * ple_in across ALL M regimes (M=1, 4, 8, 16, 32, 512) + strided ple
+    for M, N, K in [(1, 256, 2560), (4, 256, 2560), (8, 256, 2560), (16, 259, 2560), (32, 256, 2560), (512, 256, 2560)]:
+        x = torch.randn(M, K, dtype=torch.float16, device=dev) * 0.05
+        w = torch.randn(N, K, dtype=torch.float16, device=dev) * 0.05
+        ple_full = torch.randn(M, N + 16, dtype=torch.float16, device=dev) * 0.2
+        ple = ple_full[:, :N]  # non-contiguous stride(0) = N + 16
+        y1 = torch.ops._attpatt_v100_ops.fused_ple_gate_gelu_mul_fp16(x, w, ple)
+        y2 = torch.ops._attpatt_v100_ops.fused_ple_gate_gelu_mul_fp16(x, w, ple)
+        assert torch.equal(y1, y2), f"fused_ple non-deterministic at {(M, N, K)}"
+        g = x.float() @ w.float().t()
+        ref = (F.gelu(g, approximate="tanh") * ple.float()).to(torch.float16).float()
+        err = (y1.float() - ref).abs().max().item()
+        assert err < 2e-2, f"fused_ple err={err} at {(M, N, K)}"
+
+    # 4. Native SM70 CUDA reshape_and_cache_fp16 (split QKV non-contiguous views, HND & NHD, int64/int32, pad=-1)
+    for D, hkv, page, slot_dtype, nhd in [
+        (128, 8, 16, torch.int64, False),
+        (256, 2, 16, torch.int64, False),
+        (512, 2, 16, torch.int32, False),
+        (128, 4, 16, torch.int64, True),
+    ]:
+        T = 37
+        qkv = torch.randn(T, (4 * hkv + 2 * hkv) * D, dtype=torch.float16, device=dev)
+        _, k_flat, v_flat = qkv.split([4 * hkv * D, hkv * D, hkv * D], dim=-1)
+        k = k_flat.view(T, hkv, D)
+        v = v_flat.view(T, hkv, D)
+        nblk = 12
+        if nhd:
+            raw = torch.zeros(nblk, page, hkv, 2 * D, dtype=torch.float16, device=dev)
+            kv_cache = raw.transpose(1, 2)  # logical [nblk, hkv, page, 2*D] with NHD strides
+        else:
+            kv_cache = torch.zeros(nblk, hkv, page, 2 * D, dtype=torch.float16, device=dev)
+        slots = torch.arange(T, dtype=slot_dtype, device=dev) * 3 + 5
+        slots[0] = -1  # padding token must be ignored!
+        slots[-1] = -1
+        kv_ref = kv_cache.clone()
+        torch.ops._attpatt_v100_ops.reshape_and_cache_fp16(k, v, kv_cache, slots)
+        for ti in range(T):
+            s = int(slots[ti].item())
+            if s < 0:
+                continue
+            blk, off = s // page, s % page
+            kv_ref[blk, :, off, :D] = k[ti]
+            kv_ref[blk, :, off, D:] = v[ti]
+        assert torch.equal(kv_cache, kv_ref), f"reshape_and_cache mismatch at {(D, hkv, page, slot_dtype, nhd)}"
+
+
+@pytest.mark.gpu
+def test_v17_decode_attn_b33_64_bimodal_and_r4_ops():
+    """Regression for v100.5 B=33..64 bimodal decode_attn WAR race + Round-4 V17/V10/V5 kernels."""
+    if not (ops.is_sm70() and ops.available()):
+        pytest.skip("SM70 V100 ops required")
+    import torch.nn.functional as F
+
+    dev = torch.device("cuda")
+    ops.reserve_gemm_workspace(dev)
+    torch.manual_seed(2027)
+
+    # 1. Decode Attention B=33..64 bimodal regression (reproduces exact v100.5 B=56 Qwen3.5-4B crash pattern)
+    # Mix of long sequences + short sequences + 0/-1 padding sentinels across B in {33, 48, 49, 52, 55, 56, 60, 64}
+    for B, hkv, gq, D, page in [
+        (56, 4, 4, 256, 128),
+        (55, 4, 4, 256, 64),
+        (52, 4, 4, 256, 128),
+        (49, 4, 4, 256, 64),
+        (33, 4, 4, 256, 64),
+        (60, 2, 4, 512, 64),
+        (56, 2, 4, 256, 128),
+    ]:
+        n_long = B // 2
+        lens_list = [2048 + (i * 137) % 1024 for i in range(n_long)]
+        lens_list += [64 + (i * 23) % 192 for i in range(B - n_long - 2)]
+        lens_list += [0, -1]  # zero and negative padding sentinels
+        max_l = max(max(lens_list), 1)
+        max_p = (max_l + page - 1) // page
+        nblks = 64
+        kc = torch.randn(nblks, page, hkv, D, dtype=torch.float16, device=dev) * 0.15
+        vc = torch.randn(nblks, page, hkv, D, dtype=torch.float16, device=dev) * 0.15
+        q = torch.randn(B, hkv * gq, D, dtype=torch.float16, device=dev) * 0.15
+        bt = torch.randint(0, nblks, (B, max_p), dtype=torch.int32, device=dev)
+        lens = torch.tensor(lens_list, dtype=torch.int32, device=dev)
+        scratch = torch.empty(ops.decode_attn_scratch_floats(B, hkv * gq, D, hkv), dtype=torch.float32, device=dev)
+        scale = D ** -0.5
+        o1 = torch.zeros_like(q)
+        o2 = torch.zeros_like(q)
+        torch.ops._attpatt_v100_ops.decode_attn_fp16(q, kc, vc, o1, bt, lens, scratch, scale, 0, 0.0)
+        torch.ops._attpatt_v100_ops.decode_attn_fp16(q, kc, vc, o2, bt, lens, scratch, scale, 0, 0.0)
+        assert torch.equal(o1, o2), f"Attn V17.2 non-deterministic at {(B, hkv, gq, D, page)}"
+        # Spot-check FP32 reference on longest, mid, and shortest active rows
+        for b_i in (0, n_long - 1, n_long, B - 3):
+            lv = lens_list[b_i]
+            blks = bt[b_i, : (lv + page - 1) // page].long()
+            k_seq = kc[blks].reshape(-1, hkv, D)[:lv].float()
+            v_seq = vc[blks].reshape(-1, hkv, D)[:lv].float()
+            for hi in range(hkv):
+                for gi in range(gq):
+                    qh = hi * gq + gi
+                    scores = (q[b_i, qh].float() @ k_seq[:, hi].T) * scale
+                    ref_v = torch.softmax(scores, dim=-1) @ v_seq[:, hi]
+                    err = (o1[b_i, qh].float() - ref_v).abs().max().item()
+                    assert err < 2e-3, f"Attn V17.2 err={err} at {(B, hkv, gq, D, page)} row={b_i}"
+
+    # 2. V17 Skinny-GEMM (K=256 direct PLE_up, BM=8 SK, BM=32 32x32 DB256 SK, fused_gu_act BM=32 SK)
+    for M, N, K, has_bias in [
+        (8, 2560, 256, False),
+        (16, 2560, 256, True),
+        (32, 2560, 256, False),
+        (8, 4096, 12288, False),
+        (8, 6144, 4096, True),
+        (8, 2560, 9216, False),
+        (32, 4096, 12288, False),
+        (32, 6144, 4096, True),
+        (32, 8192, 2560, False),
+    ]:
+        x = torch.randn(M, K, dtype=torch.float16, device=dev) * 0.05
+        w = torch.randn(N, K, dtype=torch.float16, device=dev) * 0.05
+        b = (torch.randn(N, dtype=torch.float16, device=dev) * 0.1) if has_bias else None
+        y1 = ops.skinny_gemm(x, w, b)
+        y2 = ops.skinny_gemm(x, w, b)
+        assert torch.equal(y1, y2)
+        ref = x.float() @ w.float().t() + (b.float() if b is not None else 0.0)
+        assert (y1.float() - ref).abs().max().item() < 2e-2
+
+    for M, D_mlp, K, act_type in [
+        (32, 9216, 2560, 0),
+        (32, 12288, 4096, 0),
+        (32, 10240, 2560, 1),
+    ]:
+        x = torch.randn(M, K, dtype=torch.float16, device=dev) * 0.05
+        w = torch.randn(2 * D_mlp, K, dtype=torch.float16, device=dev) * 0.05
+        y1 = torch.ops._attpatt_v100_ops.fused_gate_up_act_mul_fp16(x, w, act_type)
+        y2 = torch.ops._attpatt_v100_ops.fused_gate_up_act_mul_fp16(x, w, act_type)
+        assert torch.equal(y1, y2)
+        g, u = (x.float() @ w.float().t()).split(D_mlp, dim=-1)
+        a = F.silu(g) if act_type == 0 else F.gelu(g, approximate="tanh")
+        assert (y1.float() - (a * u).to(torch.float16).float()).abs().max().item() < 2e-2
+
+    # 3. V10 sw_prefill page=64/128 fast-path (D=128/256/512) vs FP32 reference
+    for D, nq, hkv, page, win, sc_val in [
+        (128, 32, 8, 64, 0, 0.0),
+        (256, 16, 4, 128, 0, 0.0),
+        (256, 8, 2, 128, 512, 0.0),
+        (512, 8, 2, 64, 0, 0.0),
+    ]:
+        T = 256
+        nblks = 8
+        kc = torch.randn(nblks, page, hkv, D, dtype=torch.float16, device=dev) * 0.15
+        vc = torch.randn(nblks, page, hkv, D, dtype=torch.float16, device=dev) * 0.15
+        q = torch.randn(T, nq, D, dtype=torch.float16, device=dev) * 0.15
+        bt = torch.arange(nblks, dtype=torch.int32, device=dev).unsqueeze(0)
+        cu = torch.tensor([0, T], dtype=torch.int32, device=dev)
+        sk = torch.tensor([T], dtype=torch.int32, device=dev)
+        o1 = torch.empty_like(q)
+        o2 = torch.empty_like(q)
+        ops.sw_prefill(q, kc, vc, o1, bt, cu, sk, T, D ** -0.5, window=win, softcap=sc_val)
+        ops.sw_prefill(q, kc, vc, o2, bt, cu, sk, T, D ** -0.5, window=win, softcap=sc_val)
+        assert torch.equal(o1, o2)
+        k_full = kc[: (T + page - 1) // page].reshape(-1, hkv, D)[:T].float()
+        v_full = vc[: (T + page - 1) // page].reshape(-1, hkv, D)[:T].float()
+        gq = nq // hkv
+        for qi in (0, 63, 127, 255):
+            k_lo = max(0, qi + 1 - win) if win > 0 else 0
+            for hi in range(hkv):
+                scores = (q[qi, hi * gq : (hi + 1) * gq].float() @ k_full[k_lo : qi + 1, hi].T) * (D ** -0.5)
+                ref = torch.softmax(scores, dim=-1) @ v_full[k_lo : qi + 1, hi]
+                err = (o1[qi, hi * gq : (hi + 1) * gq].float() - ref).abs().max().item()
+                assert err < 2e-3, f"sw_prefill V10 err={err} at {(D, page, win)} qi={qi}"
+
+    # 4. V5 GDN decode BV=16 noatomic (B=8, 32, 56, bh >= 256) vs BV=8 atomic parity & determinism
+    for B in (8, 32, 56):
+        H, HV = 16, 32
+        D_qkv = (2 * H + HV) * 128
+        qkv = torch.randn(B, D_qkv, dtype=torch.float16, device=dev) * 0.1
+        z = torch.randn(B, HV, 128, dtype=torch.float16, device=dev) * 0.1
+        b = torch.randn(B, HV, dtype=torch.float16, device=dev) * 0.1
+        a = torch.randn(B, HV, dtype=torch.float16, device=dev) * 0.1
+        cw = torch.randn(D_qkv, 4, dtype=torch.float16, device=dev) * 0.1
+        cs1 = torch.randn(B + 4, D_qkv, 3, dtype=torch.float16, device=dev) * 0.1
+        cs2 = cs1.clone()
+        ss1 = torch.randn(B + 4, HV, 128, 128, dtype=torch.float32, device=dev) * 0.1
+        ss2 = ss1.clone()
+        A_log = torch.randn(HV, dtype=torch.float32, device=dev) * 0.1
+        dt_b = torch.randn(HV, dtype=torch.float16, device=dev) * 0.1
+        nw = torch.ones(128, dtype=torch.float32, device=dev)
+        idx = torch.arange(1, B + 1, dtype=torch.int32, device=dev)
+        idx[-1] = -1
+        o1 = torch.empty(B, HV, 128, dtype=torch.float16, device=dev)
+        o2 = torch.empty(B, HV, 128, dtype=torch.float16, device=dev)
+        ops.gdn_decode_fused(qkv, z, b, a, cw, None, cs1, ss1, A_log, dt_b, nw, idx, o1, H, 128**-0.5, 1e-6, True)
+        ops.gdn_decode_fused(qkv, z, b, a, cw, None, cs2, ss2, A_log, dt_b, nw, idx, o2, H, 128**-0.5, 1e-6, True)
+        assert torch.equal(o1, o2) and torch.equal(ss1, ss2) and torch.equal(cs1, cs2)
+        assert (o1[-1] == 0).all()
+
+
+@pytest.mark.cpu
+def test_v100_v18_switches_respect_off_and_non_sm70(monkeypatch):
+    monkeypatch.setenv("ATTPATT_V100_GDN_PREFILL", "0")
+    monkeypatch.setenv("ATTPATT_V100_FUSED_NORM_ROPE", "0")
+    monkeypatch.setenv("ATTPATT_V100_FUSED_ACT_MUL", "0")
+    assert ops.gdn_prefill_full_norm_enabled() is False
+    assert ops.fused_qk_rmsnorm_rope_gate_enabled() is False
+    assert ops.fused_sigmoid_gate_mul_enabled() is False
+
+    monkeypatch.setenv("ATTPATT_V100_GDN_PREFILL", "1")
+    monkeypatch.setenv("ATTPATT_V100_FUSED_NORM_ROPE", "1")
+    monkeypatch.setenv("ATTPATT_V100_FUSED_ACT_MUL", "1")
+    with patch.object(ops, "is_sm70", return_value=False), patch.object(
+        ops, "available", return_value=True
+    ):
+        assert ops.gdn_prefill_full_norm_enabled() is False
+        assert ops.fused_qk_rmsnorm_rope_gate_enabled() is False
+        assert ops.fused_sigmoid_gate_mul_enabled() is False
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and ops.is_sm70() and ops.available()),
+    reason="Requires V100 SM70 with compiled attpatt_v100_ops",
+)
+def test_sm70_v18_kernels_parity_and_determinism_gpu():
+    import torch.nn.functional as F
+    from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
+    from vllm.model_executor.layers.fused_qk_norm_rope import fused_qk_rmsnorm_rope_gate
+
+    dev = torch.device("cuda")
+    torch.manual_seed(18)
+
+    # 1. Zero-SMEM Register-Shuffle QK-Norm+RoPE (D=128/256/512, full & partial rotary)
+    for D, nq, nkv, rot, zc in [
+        (128, 32, 8, 128, False),
+        (256, 8, 2, 256, True),
+        (512, 8, 2, 512, True),
+        (256, 8, 2, 128, False),
+    ]:
+        T = 256
+        qkv = torch.randn(T, (nq + 2 * nkv) * D, dtype=torch.float16, device=dev) * 0.2
+        qw = torch.randn(D, dtype=torch.float16, device=dev) * 0.2
+        kw = torch.randn(D, dtype=torch.float16, device=dev) * 0.2
+        pos = torch.arange(T, dtype=torch.int64, device=dev)
+        cs = torch.randn(T + 16, rot, dtype=torch.float16, device=dev) * 0.5
+        qkv1, qkv2 = qkv.clone(), qkv.clone()
+        torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
+            qkv1, qw, kw, pos, cs, nq * D, nkv * D, D, rot, 1e-6, zc, True, False
+        )
+        torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
+            qkv2, qw, kw, pos, cs, nq * D, nkv * D, D, rot, 1e-6, zc, True, False
+        )
+        assert torch.equal(qkv1, qkv2)
+        hr = rot // 2
+        c = cs[pos, :hr].float().unsqueeze(1)
+        s = cs[pos, hr:rot].float().unsqueeze(1)
+        for sl, w, nh in [
+            (slice(0, nq * D), qw, nq),
+            (slice(nq * D, (nq + nkv) * D), kw, nkv),
+        ]:
+            x0 = qkv[:, sl].view(T, nh, D).float()
+            wf = w.float() + (1.0 if zc else 0.0)
+            y = x0 * torch.rsqrt(x0.pow(2).mean(-1, keepdim=True) + 1e-6) * wf
+            yr = y.clone()
+            yr[..., :hr] = y[..., :hr] * c - y[..., hr:rot] * s
+            yr[..., hr:rot] = y[..., hr:rot] * c + y[..., :hr] * s
+            assert (qkv1[:, sl].view(T, nh, D).float() - yr).abs().max().item() < 5e-3
+
+    # 2. Native SM70 fused_qk_rmsnorm_rope_gate (1D + 2D MRoPE, int32/int64) & fused_sigmoid_gate_mul
+    for D, nq, nkv, rot, mrope, beta, pdtype in [
+        (256, 16, 4, 64, None, 1.0, torch.int64),
+        (256, 16, 4, 64, [11, 11, 10], 1.0, torch.int32),
+        (128, 16, 4, 128, None, 0.0, torch.int64),
+    ]:
+        T = 128
+        qg = torch.randn(T, nq * 2 * D, dtype=torch.float16, device=dev) * 0.2
+        k = torch.randn(T, nkv * D, dtype=torch.float16, device=dev) * 0.2
+        qw = torch.randn(D, dtype=torch.float16, device=dev) * 0.2
+        kw = torch.randn(D, dtype=torch.float16, device=dev) * 0.2
+        cs = torch.randn(256, rot, dtype=torch.float16, device=dev) * 0.5
+        pos = torch.randint(0, 128, (3, T) if mrope else (T,), dtype=pdtype, device=dev)
+        q1, k1, g1 = fused_qk_rmsnorm_rope_gate(
+            qg, k, qw, kw, cs, pos, 1e-6, nq, nkv, D, rot, mrope, beta
+        )
+        q2, k2, g2 = fused_qk_rmsnorm_rope_gate(
+            qg, k, qw, kw, cs, pos, 1e-6, nq, nkv, D, rot, mrope, beta
+        )
+        assert torch.equal(q1, q2) and torch.equal(k1, k2) and torch.equal(g1, g2)
+        assert torch.equal(g1, qg.view(T, nq, 2, D)[:, :, 1, :].reshape(T, nq * D))
+        sgm1 = fused_sigmoid_gate_mul(q1, g1)
+        sgm2 = fused_sigmoid_gate_mul(q1, g1)
+        assert torch.equal(sgm1, sgm2)
+        assert (sgm1.float() - (q1.float() * torch.sigmoid(g1.float()))).abs().max().item() < 2e-3
+
+    # 3. Conv1d V10 warp-parallel + gdn_prefill_full_norm (varlen multi-seq, bitwise vs unfused)
+    H, HV = 16, 32
+    Dqkv = (2 * H + HV) * 128
+    seqlens = [17, 129, 366]
+    L, N = sum(seqlens), len(seqlens)
+    qkv = torch.randn(L, Dqkv, dtype=torch.float16, device=dev) * 0.1
+    cw = torch.randn(Dqkv, 4, dtype=torch.float16, device=dev) * 0.1
+    cb = torch.randn(Dqkv, dtype=torch.float16, device=dev) * 0.1
+    cs_init = torch.randn(N + 2, Dqkv, 3, dtype=torch.float16, device=dev) * 0.1
+    ssm_init = torch.randn(N + 2, HV, 128, 128, dtype=torch.float32, device=dev) * 0.05
+    cidx = torch.arange(1, N + 1, dtype=torch.int32, device=dev)
+    hinit = torch.tensor([True, False, True], dtype=torch.bool, device=dev)
+    qsl = torch.tensor([0, 17, 146, 512], dtype=torch.int32, device=dev)
+    a = torch.randn(L, HV, dtype=torch.float16, device=dev) * 0.1
+    b = torch.randn(L, HV, dtype=torch.float16, device=dev) * 0.1
+    A_log = torch.randn(HV, dtype=torch.float32, device=dev) * 0.1
+    dt_b = torch.randn(HV, dtype=torch.float16, device=dev) * 0.1
+    z = torch.randn(L, HV * 128, dtype=torch.float16, device=dev) * 0.2
+    nw = torch.ones(128, dtype=torch.float16, device=dev)
+    cs_a, cs_b = cs_init.clone(), cs_init.clone()
+    ssm_a, ssm_b = ssm_init.clone(), ssm_init.clone()
+    out_a = torch.empty(L, HV, 128, dtype=torch.float16, device=dev)
+    out_b = torch.empty(L, HV, 128, dtype=torch.float16, device=dev)
+    ops.gdn_prefill_full_norm(
+        qkv, cw, cb, cs_a, ssm_a, hinit, cidx, cidx, hinit, qsl, None,
+        a, b, A_log, dt_b, z, nw, out_a, H, 128**-0.5, 1e-6, True, True,
+    )
+    from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
+
+    ci = prepare_chunk_indices(qsl, 64).to(torch.int32).contiguous()
+    ws16 = torch.empty(L * (2 * H + 2 * HV) * 128, dtype=torch.float16, device=dev)
+    ws32 = torch.empty(2 * ((L * HV + 63) & ~63), dtype=torch.float32, device=dev)
+    torch.ops._attpatt_v100_ops.gdn_prefill_full_fp16(
+        qkv, cw, cb, cs_b, ssm_b, hinit, cidx, cidx, hinit, qsl, ci,
+        a, b, A_log, dt_b, out_b, ws16, ws32, H, 128**-0.5,
+    )
+    ops.gdn_gated_rmsnorm(out_b.view(L, HV * 128), z, nw, out_b.view(L, HV * 128), 1e-6, HV, 128, True, True)
+    assert torch.equal(out_a, out_b) and torch.equal(cs_a, cs_b) and torch.equal(ssm_a, ssm_b)
+
+    # 4. SW Prefill GQA-4 Packed fast paths (D=128 L<=768, D=256/512 L>=2560)
+    for D, nq, hkv, seqlens_sw, win in [
+        (128, 32, 8, [193, 319], 128),
+        (256, 16, 4, [2600], 0),
+        (512, 8, 2, [2600], 0),
+    ]:
+        page = 16
+        L_sw = sum(seqlens_sw)
+        maxL = max(seqlens_sw)
+        max_blk = (maxL + page - 1) // page
+        n_phys = sum((s + page - 1) // page for s in seqlens_sw) + 2
+        kc = torch.randn(n_phys, page, hkv, D, dtype=torch.float16, device=dev) * 0.15
+        vc = torch.randn(n_phys, page, hkv, D, dtype=torch.float16, device=dev) * 0.15
+        q_sw = torch.randn(L_sw, nq, D, dtype=torch.float16, device=dev) * 0.15
+        bt = torch.zeros((len(seqlens_sw), max_blk), dtype=torch.int32, device=dev)
+        cur = 0
+        for i, s in enumerate(seqlens_sw):
+            nb = (s + page - 1) // page
+            bt[i, :nb] = torch.arange(cur, cur + nb, dtype=torch.int32, device=dev)
+            cur += nb
+        cu = torch.tensor([0] + [sum(seqlens_sw[: i + 1]) for i in range(len(seqlens_sw))], dtype=torch.int32, device=dev)
+        sk = torch.tensor(seqlens_sw, dtype=torch.int32, device=dev)
+        o1, o2 = torch.empty_like(q_sw), torch.empty_like(q_sw)
+        ops.sw_prefill(q_sw, kc, vc, o1, bt, cu, sk, maxL, D**-0.5, window=win, softcap=0.0)
+        ops.sw_prefill(q_sw, kc, vc, o2, bt, cu, sk, maxL, D**-0.5, window=win, softcap=0.0)
+        assert torch.equal(o1, o2)
+        gq = nq // hkv
+        for si, s in enumerate(seqlens_sw):
+            s0 = cu[si].item()
+            idx = torch.arange(s, device=dev)
+            kf = kc[bt[si, idx // page], idx % page].float()
+            vf = vc[bt[si, idx // page], idx % page].float()
+            for qi in (0, 63, s - 1):
+                k_lo = max(0, qi + 1 - win) if win > 0 else 0
+                for hi in range(hkv):
+                    sc = (q_sw[s0 + qi, hi * gq : (hi + 1) * gq].float() @ kf[k_lo : qi + 1, hi].T) * (D**-0.5)
+                    ref = torch.softmax(sc, dim=-1) @ vf[k_lo : qi + 1, hi]
+                    assert (o1[s0 + qi, hi * gq : (hi + 1) * gq].float() - ref).abs().max().item() < 3e-3
+
+    # 5. Fast Gemma-4 PLE gate (M=1/8/32) & K<=256 up-proj (M=1/8/32)
+    for M in (1, 8, 32):
+        x = torch.randn(M, 2560, dtype=torch.float16, device=dev) * 0.1
+        wg = torch.randn(256, 2560, dtype=torch.float16, device=dev) * 0.1
+        ple = torch.randn(M, 256, dtype=torch.float16, device=dev) * 0.1
+        w_up = torch.randn(2560, 256, dtype=torch.float16, device=dev) * 0.1
+        p1 = torch.ops._attpatt_v100_ops.fused_ple_gate_gelu_mul_fp16(x, wg, ple)
+        p2 = torch.ops._attpatt_v100_ops.fused_ple_gate_gelu_mul_fp16(x, wg, ple)
+        assert torch.equal(p1, p2)
+        assert (p1.float() - F.gelu(x.float() @ wg.float().T, approximate="tanh") * ple.float()).abs().max().item() < 5e-3
+        u1 = ops.skinny_gemm(ple, w_up, None)
+        u2 = ops.skinny_gemm(ple, w_up, None)
+        assert torch.equal(u1, u2)
+        assert (u1.float() - ple.float() @ w_up.float().T).abs().max().item() < 5e-3
+
+
+
+
+
 
 

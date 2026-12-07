@@ -136,6 +136,27 @@ class SiluAndMul(CustomOp):
             )
         ):
             self.op = torch.ops._C.silu_and_mul
+        self._use_sm70_cuda = False
+        if current_platform.is_cuda() and current_platform.is_device_capability(70):
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            self._use_sm70_cuda = _v100_ops.fused_act_and_mul_enabled()
+        if self._use_sm70_cuda:
+            self._sm70_fallback_forward = self._forward_method
+            self._forward_method = self._forward_sm70_cuda
+
+    def _forward_sm70_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.dtype == torch.float16
+            and x.is_cuda
+            and (x.shape[-1] % 16 == 0)
+            and (
+                (x.ndim == 2 and x.stride(-1) == 1 and (x.stride(0) % 8 == 0))
+                or x.is_contiguous()
+            )
+        ):
+            return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(x, 0)
+        return self._sm70_fallback_forward(x)
 
     @staticmethod
     def forward_native(x: torch.Tensor) -> torch.Tensor:
@@ -144,6 +165,17 @@ class SiluAndMul(CustomOp):
         return F.silu(x[..., :d]) * x[..., d:]
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self._use_sm70_cuda
+            and x.dtype == torch.float16
+            and x.is_cuda
+            and (x.shape[-1] % 16 == 0)
+            and (
+                (x.ndim == 2 and x.stride(-1) == 1 and (x.stride(0) % 8 == 0))
+                or x.is_contiguous()
+            )
+        ):
+            return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(x, 0)
         d = x.shape[-1] // 2
         output_shape = x.shape[:-1] + (d,)
         out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
@@ -443,6 +475,30 @@ class GeluAndMul(CustomOp):
                 "with torch.compile. For native implementation, fallback to 'none' "
                 "approximation. The custom kernel implementation is unaffected."
             )
+        self._use_sm70_cuda = False
+        self._sm70_act_type = 1 if approximate == "tanh" else 2
+        if current_platform.is_cuda() and current_platform.is_device_capability(70):
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            self._use_sm70_cuda = _v100_ops.fused_act_and_mul_enabled()
+        if self._use_sm70_cuda:
+            self._sm70_fallback_forward = self._forward_method
+            self._forward_method = self._forward_sm70_cuda
+
+    def _forward_sm70_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.dtype == torch.float16
+            and x.is_cuda
+            and (x.shape[-1] % 16 == 0)
+            and (
+                (x.ndim == 2 and x.stride(-1) == 1 and (x.stride(0) % 8 == 0))
+                or x.is_contiguous()
+            )
+        ):
+            return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(
+                x, self._sm70_act_type
+            )
+        return self._sm70_fallback_forward(x)
 
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
         """PyTorch-native implementation equivalent to forward()."""
@@ -454,6 +510,19 @@ class GeluAndMul(CustomOp):
         return F.gelu(x[..., :d], approximate=approximate) * x[..., d:]
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self._use_sm70_cuda
+            and x.dtype == torch.float16
+            and x.is_cuda
+            and (x.shape[-1] % 16 == 0)
+            and (
+                (x.ndim == 2 and x.stride(-1) == 1 and (x.stride(0) % 8 == 0))
+                or x.is_contiguous()
+            )
+        ):
+            return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(
+                x, self._sm70_act_type
+            )
         d = x.shape[-1] // 2
         output_shape = x.shape[:-1] + (d,)
         out = torch.empty(output_shape, dtype=x.dtype, device=x.device)

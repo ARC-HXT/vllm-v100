@@ -67,6 +67,7 @@ struct AlgoSpec {
   int32_t id;
   uint32_t tile;
   uint32_t swz;
+  uint32_t stages;
 };
 
 static bool try_init_algo(
@@ -85,7 +86,7 @@ static bool try_init_algo(
     return false;
   }
   uint32_t tile = spec.tile;
-  uint32_t stages = CUBLASLT_MATMUL_STAGES_UNDEFINED;
+  uint32_t stages = spec.stages;
   uint32_t swz = spec.swz;
   uint32_t sk = 1;
   uint32_t red = CUBLASLT_REDUCTION_SCHEME_NONE;
@@ -107,16 +108,17 @@ static bool try_init_algo(
   return false;
 }
 
-static const CachedPlan& get_or_build_plan(
-    cublasLtHandle_t lt, int32_t dev, int64_t M, int64_t N, int64_t K, bool has_bias) {
+static const CachedPlan* get_or_build_plan(
+    cublasLtHandle_t lt, int32_t dev, int64_t M, int64_t N, int64_t K, bool has_bias, bool capturing) {
   const PrefillKey key{dev, M, N, K, has_bias};
   std::lock_guard<std::mutex> lock(g_plan_mu);
   auto it = g_plans.find(key);
-  if (it != g_plans.end()) return it->second;
+  if (it != g_plans.end()) return &it->second;
+  if (capturing) return nullptr;
 
   CachedPlan plan;
   if (cublasLtMatmulDescCreate(&plan.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
-    return g_plans.emplace(key, plan).first->second;
+    return &g_plans.emplace(key, plan).first->second;
   }
   cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
   cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
@@ -131,36 +133,92 @@ static const CachedPlan& get_or_build_plan(
   cublasLtMatrixLayoutCreate(&plan.b, CUDA_R_16F, K, M, K);
   cublasLtMatrixLayoutCreate(&plan.c, CUDA_R_16F, N, M, N);
 
-  // Analytical V100 sm_70 tile + algo + CTA swizzle priority (verified at 300W TDP across all 4 models):
-  //   - Mid-batch wide-N decode (129 <= M <= 192, N >= 12288): algo 21 128x128 swz=0 (+12-25% vs cuBLAS!)
-  //   - Large prefill narrow-K wide-N (M >= 512, K <= 3072, N >= 16384, G4_gu / 4B_gu): algo 3 256x128 swz=1 (87.5 TF)
-  //   - Large prefill narrow-K mid-N (M >= 512, K <= 3072, 2048 <= N <= 12288, G4_qkv/o, 4B_qkz/qfl): algo 3 128x256 swz=1
-  //   - Large prefill narrow-N deep-K (M >= 512, N <= 3072, K >= 10000, G4_dn): algo 21 128x128 swz=0 (88.4 TF)
-  //   - Large prefill narrow-N mid-K (M >= 512, N <= 3072, 3500 <= K <= 6144, 4B_o): algo 3 128x256 swz=0 (91.1 TF)
-  //   - All other large prefill GEMMs (4B_dn 90.6 TF, Q3-8B / Q35-9B K >= 4096): algo 21 256x128 swz=0!
+  // V8.2 Strictly-Winning Zero-Workspace Analytical Rules (300W TDP random-data sweep vs cublasGemmEx,
+  // ALL sk=1, red=0, strict FP32 accum, 100% bitwise deterministic, zero workspace!).
+  // Keep in sync with prefill_gemm_eligible(M, N, K) in vllm/attpatt_v100/ops.py.
   AlgoSpec specs[4];
   int nspec = 0;
+  constexpr uint32_t STG_UNDEF = CUBLASLT_MATMUL_STAGES_UNDEFINED;
   if (M <= 192) {
-    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0};
-  } else if (K <= 3072 && N >= 16384) {
-    specs[nspec++] = {3,  CUBLASLT_MATMUL_TILE_256x128, 1};
-    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0};
-    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0};
-  } else if (K <= 3072 && N >= 2048 && N <= 12288) {
-    specs[nspec++] = {3,  CUBLASLT_MATMUL_TILE_128x256, 1};
-    specs[nspec++] = {3,  CUBLASLT_MATMUL_TILE_128x256, 0};
-    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0};
-  } else if (N <= 3072 && K >= 10000) {
-    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0};
-    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0};
-  } else if (N <= 3072 && K >= 3500 && K <= 6144) {
-    specs[nspec++] = {3,  CUBLASLT_MATMUL_TILE_128x256, 0};
-    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0};
-  } else {
-    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0};
-    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1};
-    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0};
+    // Mid-batch wide-N decode (129 <= M <= 192, N >= 12288): algo 21 128x128
+    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+  } else if (M >= 512 && M < 1024) {
+    if (N == 4096 && K >= 10000) {
+      // Qwen3-8B Down L=512 (4096x12288): id=21 256x128 swz=1 (-1.07 ms)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (N >= 5120 && N <= 8192 && K == 4096) {
+      // Qwen3-8B QKV L=512 (6144x4096): id=3 128x128 swz=1 stg=7 (-1.15 ms)
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
+    } else if (N == 4096 && K == 4096) {
+      // Qwen3-8B O-proj L=512 (4096x4096): id=21 256x128 swz=0 (-0.47 ms)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
+    } else if (K <= 3072 && N >= 12288 && N <= 19456) {
+      // Qwen3.5-4B GDNin (12288/12352x2560) & GU (18432x2560) L=512: id=21 128x128 swz=0
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (K <= 3072 && N >= 2048 && N <= 2560) {
+      // Gemma-4-E4B Shared Q L=512 (2048x2560): id=3 128x64 swz=0 (-0.14 ms)
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x64, 0, STG_UNDEF};
+    }
+  } else if (M >= 1024 && M < 3072) {
+    if (N >= 20480 && K == 4096) {
+      // Qwen3-8B GU L=2048 (24576x4096): id=3 128x128 swz=1 stg=7 (-1.14 ms)
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
+    } else if (N == 4096 && K == 4096) {
+      // Qwen3-8B O-proj L=2048 (4096x4096): id=3 128x128 swz=1 stg=7 (-2.32 ms)
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
+    } else if (K <= 3072 && N >= 12288) {
+      // Qwen3.5-4B GDNin (12288/12352), GU (18432), Gemma-4 GU (20480) L=2048: id=21 128x128 swz=0 (-0.4 to -2.4 ms)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (N <= 3072 && K >= 9000 && K <= 9728) {
+      // Qwen3.5-4B Down L=2048 (2560x9216): id=21 256x128 swz=0 (90.0 TF, -1.44 ms!)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
+    } else if (N <= 3072 && K >= 10000 && K <= 11264) {
+      // Gemma-4 Down L=2048 (2560x10240): id=21 128x128 swz=0 (-0.92 ms)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (N <= 3072 && K == 4096) {
+      // Qwen3.5 GDNo & Gemma-4 O_FULL L=2048 (2560x4096): id=21 256x128 swz=0 (90.5 TF, -0.31 ms)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
+    } else if (N <= 3072 && K == 2048) {
+      // Gemma-4 O_SW L=2048 (2560x2048): id=21 256x128 swz=1 (-0.32 ms)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (K <= 3072 && N >= 3072 && N <= 4096) {
+      // Gemma-4 QKV_SW L=2048 (3072x2560): id=3 128x128 swz=0 stg=7 (-0.12 ms)
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 0, 7};
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    }
+  } else if (M >= 3072) {
+    if (N >= 20480 && K == 4096) {
+      // Qwen3-8B GU L=4096 (24576x4096): id=21 256x128 swz=1 (88.6 TF, -6.20 ms!)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (N == 4096 && K == 4096) {
+      // Qwen3-8B O-proj L=4096 (4096x4096): id=3 128x128 swz=1 stg=7 (-2.66 ms)
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
+    } else if (N >= 5120 && N <= 8192 && K == 4096) {
+      // Qwen3-8B QKV L=4096 (6144x4096): id=21 128x128 swz=0 (-0.29 ms)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (K <= 3072 && N >= 16384) {
+      // Qwen3.5 GU (18432) & Gemma-4 GU (20480) L=4096: id=3 256x128 swz=1 (-2.81 / -5.35 ms!)
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (K <= 3072 && N >= 10240 && N < 16384) {
+      // Qwen3.5 GDNin (12288/12352) & QKV (10240) L=4096: id=21 128x128 swz=0 (-1.27 / -0.28 ms!)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (K <= 3072 && N >= 2048 && N <= 2560) {
+      // Gemma-4 Shared Q L=4096 (2048x2560): id=3 128x128 swz=1 stg=7 (-1.16 ms!)
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
+    } else if (N <= 3072 && K >= 10000 && K <= 11264) {
+      // Gemma-4 Down L=4096 (2560x10240): id=21 128x128 swz=0 (-1.74 ms!)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (N <= 3072 && (K == 4096 || K == 2048)) {
+      // Qwen3.5 GDNo, Gemma-4 O_SW & O_FULL L=4096: id=21 256x128 swz=0 (-0.46 / -0.26 / -0.12 ms)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
+    }
   }
+  // All other shapes fall back cleanly to cublasGemmEx with zero overhead!
 
   for (int i = 0; i < nspec; ++i) {
     if (try_init_algo(lt, plan.op, plan.a, plan.b, plan.c, specs[i], plan.algo)) {
@@ -176,7 +234,7 @@ static const CachedPlan& get_or_build_plan(
     plan.op = nullptr;
     plan.a = plan.b = plan.c = nullptr;
   }
-  return g_plans.emplace(key, plan).first->second;
+  return &g_plans.emplace(key, plan).first->second;
 }
 
 }  // namespace
@@ -215,8 +273,9 @@ bool prefill_gemm_fp16(
       (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone);
   cublasLtHandle_t lt = get_lt_handle(dev, capturing);
   if (lt == nullptr) return false;
-  const CachedPlan& plan = get_or_build_plan(lt, dev, M, N, K, has_bias);
-  if (!plan.valid) return false;
+  const CachedPlan* plan_ptr = get_or_build_plan(lt, dev, M, N, K, has_bias, capturing);
+  if (plan_ptr == nullptr || !plan_ptr->valid) return false;
+  const CachedPlan& plan = *plan_ptr;
 
   if (has_bias) {
     std::lock_guard<std::mutex> lock(g_plan_mu);

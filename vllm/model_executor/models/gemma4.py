@@ -294,8 +294,32 @@ class Gemma4MLP(nn.Module):
             prefix=f"{prefix}.down_proj",
         )
         self.act_fn = get_act_and_mul_fn(hidden_activation)
+        self._sm70_fused_act_type = -1
+        if quant_config is None and self.gate_up_proj.bias is None:
+            if hidden_activation == "silu":
+                _at = 0
+            elif hidden_activation in ("gelu_pytorch_tanh", "gelu_tanh"):
+                _at = 1
+            else:
+                _at = -1
+            if _at >= 0:
+                from vllm.attpatt_v100 import ops as _v100_ops
+
+                if _v100_ops.fused_mlp_enabled():
+                    self._sm70_fused_act_type = _at
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self._sm70_fused_act_type >= 0
+            and type(self.gate_up_proj) is MergedColumnParallelLinear
+            and x.dtype == torch.float16
+            and x.ndim >= 2
+        ):
+            x = torch.ops._attpatt_v100_ops.fused_gate_up_act_mul_fp16(
+                x, self.gate_up_proj.weight, self._sm70_fused_act_type
+            )
+            x, _ = self.down_proj(x)
+            return x
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
@@ -791,10 +815,17 @@ class Gemma4DecoderLayer(nn.Module):
         # Layer scalar (loaded from checkpoint) — applies to ALL text layers
         self.register_buffer("layer_scalar", torch.ones(1))
         self._use_sm70_fused_norm = False
+        self._use_sm70_fused_ple = False
         if self.hidden_size % 8 == 0:
             from vllm.attpatt_v100 import ops as _v100_ops
 
             self._use_sm70_fused_norm = _v100_ops.fused_norm_rope_enabled()
+            if (
+                quant_config is None
+                and self.per_layer_input_gate is not None
+                and self.per_layer_input_gate.bias is None
+            ):
+                self._use_sm70_fused_ple = _v100_ops.fused_ple_enabled()
 
     def forward(
         self,
@@ -889,9 +920,25 @@ class Gemma4DecoderLayer(nn.Module):
         if per_layer_input is not None and self.per_layer_input_gate is not None:
             assert self.per_layer_projection is not None
             assert self.post_per_layer_input_norm is not None
-            gate = self.per_layer_input_gate(hidden_states)
-            gate = torch.nn.functional.gelu(gate, approximate="tanh")
-            gated_per_layer = gate * per_layer_input
+            if (
+                self._use_sm70_fused_ple
+                and type(self.per_layer_input_gate) is ReplicatedLinear
+                and hidden_states.dtype == torch.float16
+                and per_layer_input.dtype == torch.float16
+                and hidden_states.ndim == 2
+                and per_layer_input.ndim == 2
+            ):
+                gated_per_layer = (
+                    torch.ops._attpatt_v100_ops.fused_ple_gate_gelu_mul_fp16(
+                        hidden_states,
+                        self.per_layer_input_gate.weight,
+                        per_layer_input,
+                    )
+                )
+            else:
+                gate = self.per_layer_input_gate(hidden_states)
+                gate = torch.nn.functional.gelu(gate, approximate="tanh")
+                gated_per_layer = gate * per_layer_input
             per_layer_contribution = self.per_layer_projection(gated_per_layer)
             if (
                 use_sm70_norm
