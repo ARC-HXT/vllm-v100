@@ -419,10 +419,7 @@ class NCCLLibrary:
                                 func.name,
                                 so_file,
                             )
-                        if current_platform.is_rocm():
-                            # Having an exception here on ROCm platform is
-                            # not allowed during graph capturing
-                            continue
+                        continue
                     elif func.name == "ncclCommQueryProperties":
                         # Optional on NCCL versions older than 2.29.
                         continue
@@ -430,12 +427,11 @@ class NCCLLibrary:
                         # Only used to enrich error messages.
                         continue
                     elif func.name in ("ncclCommSuspend", "ncclCommResume"):
-                        # RCCL doesn't export these; NCCL >= 2.29.7 does, and
-                        # vLLM's CUDA path already requires that version.
+                        # Optional on RCCL and NCCL < 2.29.7 (e.g. CUDA 12.8
+                        # wheels shipping NCCL 2.27-2.29.3 for Volta sm_70).
                         # PyNcclCommunicator checks has_symbol() before
                         # calling either.
-                        if current_platform.is_rocm():
-                            continue
+                        continue
                     raise
             NCCLLibrary.path_to_dict_mapping[so_file] = _funcs
         self._funcs = NCCLLibrary.path_to_dict_mapping[so_file]

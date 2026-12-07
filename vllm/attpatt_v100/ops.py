@@ -234,7 +234,7 @@ def _get_moe_scratch(device, need_i32: int) -> torch.Tensor:
         if buf is not None:
             _retired.append(buf)
         # Pre-size generously (covers decode & mid-size EP batches without realloc, grows for large prefill)
-        cap = max(need_i32, 3 * MOE_MAX_E + 4 + 4096 * 8 + 3 * (4096 * 8 // 64 + MOE_MAX_E + 1))
+        cap = max(need_i32, 3 * MOE_MAX_E + 8 + 4096 * 8 + 3 * (4096 * 8 // 32 + 2 * MOE_MAX_E + 4))
         buf = torch.empty(cap, dtype=torch.int32, device=torch.device("cuda", i))
         _moe_scratch_i32[i] = buf
     return buf
@@ -306,8 +306,8 @@ def moe_decode(
         cache3 = cache3.view(-1)[: M * topk * K].view(M * topk, K)
 
     total_pairs = M * topk
-    max_tiles = total_pairs // 32 + E + 1
-    need_i32 = 3 * E + 4 + total_pairs + 3 * max_tiles
+    max_tiles = total_pairs // 32 + 2 * E + 4
+    need_i32 = 3 * E + 8 + total_pairs + 3 * max_tiles
     scratch = _get_moe_scratch(x.device, need_i32)
     return torch.ops._attpatt_v100_ops.moe_decode_fp16(
         x, w1, w2, topk_weights, topk_ids, expert_map, inter, cache3, scratch, out

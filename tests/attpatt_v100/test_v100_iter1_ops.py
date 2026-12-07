@@ -290,3 +290,141 @@ def test_sm70_prefill_gemm_and_sw_prefill_parity_gpu():
             s = s.masked_fill(~mask, float("-inf"))
             ref_h = torch.matmul(torch.softmax(s, dim=-1), v[:, h // G, :])
             assert (out[:, h].float() - ref_h).abs().max().item() < 3e-3
+
+
+@pytest.mark.cpu
+def test_pynccl_wrapper_optional_symbols_do_not_disable_cuda_nccl():
+    """NCCL < 2.29.7 (e.g. PyTorch cu128's NCCL 2.29.3 for Volta sm_70) omits
+    ncclCommSuspend / ncclCommResume. NCCLLibrary must skip them cleanly rather
+    than raising AttributeError and silently disabling PyNcclCommunicator."""
+    from vllm.distributed.device_communicators import pynccl_wrapper
+
+    optional = {
+        "ncclCommSuspend",
+        "ncclCommResume",
+        "ncclCommWindowRegister",
+        "ncclCommWindowDeregister",
+        "ncclCommQueryProperties",
+        "ncclGetLastError",
+    }
+
+    class _FakeFunc:
+        restype = None
+        argtypes = None
+
+    class _FakeLib:
+        def __getattr__(self, name):
+            if name in optional:
+                raise AttributeError(f"undefined symbol: {name}")
+            return _FakeFunc()
+
+    fake_so = "__attpatt_test_fake_nccl_2293.so"
+    pynccl_wrapper.NCCLLibrary.path_to_dict_mapping.pop(fake_so, None)
+    pynccl_wrapper.NCCLLibrary.path_to_library_cache.pop(fake_so, None)
+    try:
+        with patch("ctypes.CDLL", return_value=_FakeLib()):
+            lib = pynccl_wrapper.NCCLLibrary(fake_so)
+        assert not lib.has_symbol("ncclCommSuspend")
+        assert not lib.has_symbol("ncclCommResume")
+        assert lib.has_symbol("ncclAllGather")
+        assert lib.has_symbol("ncclReduceScatter")
+    finally:
+        pynccl_wrapper.NCCLLibrary.path_to_dict_mapping.pop(fake_so, None)
+        pynccl_wrapper.NCCLLibrary.path_to_library_cache.pop(fake_so, None)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and ops.is_sm70() and ops.available()),
+    reason="Requires V100 SM70 with compiled attpatt_v100_ops",
+)
+def test_sm70_moe_v6_hmma884_all_regimes_ep_skew_cudagraph_gpu():
+    import torch.nn.functional as F
+
+    def _ref_moe_fp32(x, w1, w2, topk_weights, topk_ids, expert_map=None):
+        M, K = x.shape
+        E_loc = w1.shape[0]
+        N = w2.shape[2]
+        topk = topk_ids.shape[1]
+        out = torch.zeros((M, K), dtype=torch.float32, device=x.device)
+        flat_ids = topk_ids.reshape(-1)
+        flat_le = expert_map[flat_ids] if expert_map is not None else flat_ids
+        flat_tw = topk_weights.reshape(-1)
+        tok_idx = torch.arange(M, device=x.device).repeat_interleave(topk)
+        for le in range(E_loc):
+            mask = flat_le == le
+            if not mask.any():
+                continue
+            t_sel = tok_idx[mask]
+            tw_sel = flat_tw[mask].unsqueeze(-1)
+            xm = x[t_sel].float()
+            w1e = w1[le].float()
+            h = F.silu(xm @ w1e[:N].T) * (xm @ w1e[N:].T)
+            out.index_add_(0, t_sel, (h @ w2[le].float().T) * tw_sel)
+        return out.half()
+
+    dev = torch.device("cuda")
+    torch.manual_seed(42)
+    cases = [
+        (1, 256, 2, 512, 2048, 8, 0.0),
+        (8, 128, 2, 512, 2048, 8, 0.0),
+        (32, 256, 1, 512, 2048, 8, 3.0),
+        (33, 64, 1, 72, 104, 4, 0.0),
+        (48, 64, 1, 192, 392, 6, 3.0),
+        (128, 256, 1, 512, 2048, 8, 3.0),
+        (512, 256, 2, 512, 2048, 8, 0.0),
+        (1024, 128, 1, 768, 2048, 8, 0.0),
+        (2048, 64, 1, 512, 1024, 8, 0.0),
+    ]
+    for M, Eg, EP, N, K, topk, skew in cases:
+        El = Eg // EP
+        emap = None
+        if EP > 1:
+            emap = torch.full((Eg,), -1, dtype=torch.int32, device=dev)
+            emap[El : 2 * El] = torch.arange(El, dtype=torch.int32, device=dev)
+        x = torch.randn(M, K, dtype=torch.float16, device=dev) * 0.1
+        w1 = torch.randn(El, 2 * N, K, dtype=torch.float16, device=dev) * 0.05
+        w2 = torch.randn(El, K, N, dtype=torch.float16, device=dev) * 0.05
+        logits = torch.randn(M, Eg, device=dev)
+        if skew > 0.0:
+            logits = logits + torch.linspace(skew, -skew, Eg, device=dev)
+        vals, ids = torch.topk(logits, topk, dim=-1)
+        tw = torch.softmax(vals, dim=-1).float().contiguous()
+        ids = ids.to(torch.int32).contiguous()
+
+        y1 = ops.moe_decode(x, w1, w2, tw, ids, expert_map=emap)
+        y2 = ops.moe_decode(x, w1, w2, tw, ids, expert_map=emap)
+        assert torch.equal(y1, y2)
+        ref = _ref_moe_fp32(x, w1, w2, tw, ids, emap)
+        diff = (y1.float() - ref.float()).abs()
+        rel_l2 = (diff.pow(2).sum().sqrt() / (ref.float().pow(2).sum().sqrt() + 1e-8)).item()
+        assert diff.max().item() < 0.02 and rel_l2 < 2e-3
+
+    # CUDA Graph capture & bitwise replay under EP
+    M, Eg, EP, N, K, topk = 512, 256, 2, 512, 2048, 8
+    El = Eg // EP
+    emap = torch.full((Eg,), -1, dtype=torch.int32, device=dev)
+    emap[:El] = torch.arange(El, dtype=torch.int32, device=dev)
+    x = torch.randn(M, K, dtype=torch.float16, device=dev) * 0.1
+    w1 = torch.randn(El, 2 * N, K, dtype=torch.float16, device=dev) * 0.05
+    w2 = torch.randn(El, K, N, dtype=torch.float16, device=dev) * 0.05
+    vals, ids = torch.topk(torch.randn(M, Eg, device=dev), topk, dim=-1)
+    tw = torch.softmax(vals, dim=-1).float().contiguous()
+    ids = ids.to(torch.int32).contiguous()
+    out_e = torch.empty((M, K), dtype=torch.float16, device=dev)
+    out_g = torch.empty((M, K), dtype=torch.float16, device=dev)
+    inter = torch.empty((M * topk, N), dtype=torch.float16, device=dev)
+    cache3 = torch.empty((M * topk, K), dtype=torch.float16, device=dev)
+    ops.moe_decode(x, w1, w2, tw, ids, out=out_e, inter=inter, cache3=cache3, expert_map=emap)
+    g = torch.cuda.CUDAGraph()
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        ops.moe_decode(x, w1, w2, tw, ids, out=out_g, inter=inter, cache3=cache3, expert_map=emap)
+    torch.cuda.current_stream().wait_stream(s)
+    with torch.cuda.graph(g):
+        ops.moe_decode(x, w1, w2, tw, ids, out=out_g, inter=inter, cache3=cache3, expert_map=emap)
+    out_g.zero_()
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_e, out_g)
+
