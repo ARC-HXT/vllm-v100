@@ -18,10 +18,10 @@
 //   4. qkv_rope_inplace_fp16         : Zero-SMEM 2D-grid register-shuffle in-place NeoX RoPE on Q & K.
 //   5. hmma_bm64_gemm_fp16           : Upgraded V13 4-warp BM=64 BN=128 BK=64 Volta HMMA.884 GEMM
 //                                      (snake2x4 double-buffered + k6 STS -> BAR -> k7 LDS).
-//   6. hmma_bm64_gu_silu_fp16        : Wave-2 Fused GateUp + SiLU*Mul in FP32 registers:
+//   6. hmma_bm64_gu_act_fp16         : Wave-3 Fused GateUp + SiLU/GeLU-tanh*Mul in FP32 registers:
 //                                      - 193..384: 64x256x32 k5/k6 split STS (2 CTAs/SM)
 //                                      - >=448 (Dream D=18944 / odd-128 D): 128x128x32 k6 (2 CTAs/SM)
-//                                      - >=448 (LLaDA / Llama / Qwen3): 128x256x32 k5 (1 CTA/SM, 85.7 TF)
+//                                      - >=448 (LLaDA / Llama / Qwen / Gemma-4): 128x256x32 k5 (1 CTA/SM, m-group swz)
 
 #include <torch/all.h>
 #include <c10/core/DeviceGuard.h>
@@ -48,6 +48,20 @@ __device__ __forceinline__ float dlm_exp2f(float x) {
 
 __device__ __forceinline__ float dlm_silu_f32(float x) {
   return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float dlm_gelu_tanh_f32(float x) {
+  constexpr float kSqrt2OverPi = 0.7978845608028654f;
+  return 0.5f * x * (1.0f + tanhf(kSqrt2OverPi * fmaf(0.044715f * x * x, x, x)));
+}
+
+template <int ACT_TYPE>
+__device__ __forceinline__ float dlm_act_f32(float x) {
+  if constexpr (ACT_TYPE == 0) {
+    return dlm_silu_f32(x);
+  } else {
+    return dlm_gelu_tanh_f32(x);
+  }
 }
 
 __device__ __forceinline__ int dlm_swz_row(int r) {
@@ -1376,7 +1390,8 @@ __global__ void __launch_bounds__(128, 2) hmma_bm64_bn128_bk64_kernel(
 //    6b. 128x128x32 k6 STS        (128t, 2 CTAs/SM, 33280 B dyn SMEM, 0/0 spills) -> Dream D=18944 / odd-128 D
 //    6c. 128x256x32 k5 STS        (256t, 1 CTA/SM,  49664 B dyn SMEM, 0/0 spills) -> M >= 448 (85.7 TF!)
 // ---------------------------------------------------------------------------
-__global__ void __launch_bounds__(128, 2) gu_silu_64x256x32_k56_kernel(
+template <int ACT_TYPE>
+__global__ void __launch_bounds__(128, 2) gu_act_64x256x32_k56_kernel(
     const half* __restrict__ X,
     const half* __restrict__ W,
     half* __restrict__ Y,
@@ -1535,21 +1550,26 @@ __global__ void __launch_bounds__(128, 2) gu_silu_64x256x32_k56_kernel(
       const int gc = n_base + c_base + n * 16;
       if (ok0) {
         *reinterpret_cast<half2*>(y0 + gc) = __floats2half2_rn(
-            dlm_silu_f32(acc[m][n][0]) * acc[m][n + 2][0], dlm_silu_f32(acc[m][n][1]) * acc[m][n + 2][1]);
+            dlm_act_f32<ACT_TYPE>(acc[m][n][0]) * acc[m][n + 2][0],
+            dlm_act_f32<ACT_TYPE>(acc[m][n][1]) * acc[m][n + 2][1]);
         *reinterpret_cast<half2*>(y0 + gc + 4) = __floats2half2_rn(
-            dlm_silu_f32(acc[m][n][4]) * acc[m][n + 2][4], dlm_silu_f32(acc[m][n][5]) * acc[m][n + 2][5]);
+            dlm_act_f32<ACT_TYPE>(acc[m][n][4]) * acc[m][n + 2][4],
+            dlm_act_f32<ACT_TYPE>(acc[m][n][5]) * acc[m][n + 2][5]);
       }
       if (ok1) {
         *reinterpret_cast<half2*>(y1 + gc) = __floats2half2_rn(
-            dlm_silu_f32(acc[m][n][2]) * acc[m][n + 2][2], dlm_silu_f32(acc[m][n][3]) * acc[m][n + 2][3]);
+            dlm_act_f32<ACT_TYPE>(acc[m][n][2]) * acc[m][n + 2][2],
+            dlm_act_f32<ACT_TYPE>(acc[m][n][3]) * acc[m][n + 2][3]);
         *reinterpret_cast<half2*>(y1 + gc + 4) = __floats2half2_rn(
-            dlm_silu_f32(acc[m][n][6]) * acc[m][n + 2][6], dlm_silu_f32(acc[m][n][7]) * acc[m][n + 2][7]);
+            dlm_act_f32<ACT_TYPE>(acc[m][n][6]) * acc[m][n + 2][6],
+            dlm_act_f32<ACT_TYPE>(acc[m][n][7]) * acc[m][n + 2][7]);
       }
     }
   }
 }
 
-__global__ void __launch_bounds__(128, 2) gu_silu_128x128x32_k6_kernel(
+template <int ACT_TYPE>
+__global__ void __launch_bounds__(128, 2) gu_act_128x128x32_k6_kernel(
     const half* __restrict__ X,
     const half* __restrict__ W,
     half* __restrict__ Y,
@@ -1707,21 +1727,26 @@ __global__ void __launch_bounds__(128, 2) gu_silu_128x128x32_k6_kernel(
       const int gc = n_base + c_base + n * 16;
       if (ok0) {
         *reinterpret_cast<half2*>(y0 + gc) = __floats2half2_rn(
-            dlm_silu_f32(acc[m][n][0]) * acc[m][n + 2][0], dlm_silu_f32(acc[m][n][1]) * acc[m][n + 2][1]);
+            dlm_act_f32<ACT_TYPE>(acc[m][n][0]) * acc[m][n + 2][0],
+            dlm_act_f32<ACT_TYPE>(acc[m][n][1]) * acc[m][n + 2][1]);
         *reinterpret_cast<half2*>(y0 + gc + 4) = __floats2half2_rn(
-            dlm_silu_f32(acc[m][n][4]) * acc[m][n + 2][4], dlm_silu_f32(acc[m][n][5]) * acc[m][n + 2][5]);
+            dlm_act_f32<ACT_TYPE>(acc[m][n][4]) * acc[m][n + 2][4],
+            dlm_act_f32<ACT_TYPE>(acc[m][n][5]) * acc[m][n + 2][5]);
       }
       if (ok1) {
         *reinterpret_cast<half2*>(y1 + gc) = __floats2half2_rn(
-            dlm_silu_f32(acc[m][n][2]) * acc[m][n + 2][2], dlm_silu_f32(acc[m][n][3]) * acc[m][n + 2][3]);
+            dlm_act_f32<ACT_TYPE>(acc[m][n][2]) * acc[m][n + 2][2],
+            dlm_act_f32<ACT_TYPE>(acc[m][n][3]) * acc[m][n + 2][3]);
         *reinterpret_cast<half2*>(y1 + gc + 4) = __floats2half2_rn(
-            dlm_silu_f32(acc[m][n][6]) * acc[m][n + 2][6], dlm_silu_f32(acc[m][n][7]) * acc[m][n + 2][7]);
+            dlm_act_f32<ACT_TYPE>(acc[m][n][6]) * acc[m][n + 2][6],
+            dlm_act_f32<ACT_TYPE>(acc[m][n][7]) * acc[m][n + 2][7]);
       }
     }
   }
 }
 
-__global__ void __launch_bounds__(256, 1) gu_silu_128x256x32_k5_kernel(
+template <int ACT_TYPE>
+__global__ void __launch_bounds__(256, 1) gu_act_128x256x32_k5_kernel(
     const half* __restrict__ X,
     const half* __restrict__ W,
     half* __restrict__ Y,
@@ -1733,14 +1758,14 @@ __global__ void __launch_bounds__(256, 1) gu_silu_128x256x32_k5_kernel(
   constexpr int SB_U2 = 258, SB_U4 = 129, MATB_U2 = 8 * SB_U2, MATB_U4 = 8 * SB_U4;
 
   const int m_tiles = (M + BM - 1) >> 7, n_tiles = D >> 7;
-  // Adaptive swizzle: tm-fastest (SWZ=1) maximizes W L2 reuse for m_tiles < 20 (-3.2 ms on M=2272);
-  // SWZ=8 keeps wave-aligned X/W reuse at m_tiles >= 20 (M=2496+).
-  const int swz = (m_tiles < 20) ? 1 : 8;
-  const int grp = swz * m_tiles, g_id = static_cast<int>(blockIdx.x) / grp, rem = static_cast<int>(blockIdx.x) % grp;
-  const int n0 = g_id * swz;
-  if (n0 >= n_tiles) return;
-  const int cur_w = min(swz, n_tiles - n0);
-  const int tn = n0 + (rem % cur_w), tm = rem / cur_w;
+  // Wave-3 M-group swizzle (swz = min(16, m_tiles)): maximizes both W and X L2 reuse
+  // across M=512..4096 (82.1 TF Qwen3.5-4B, 81.2 TF Gemma-4 GeLU, 88.8 TF Qwen3-8B!).
+  const int swz = (m_tiles < 16) ? m_tiles : 16;
+  const int grp = swz * n_tiles, g_id = static_cast<int>(blockIdx.x) / grp, rem = static_cast<int>(blockIdx.x) % grp;
+  const int m0 = g_id * swz;
+  if (m0 >= m_tiles) return;
+  const int cur_h = min(swz, m_tiles - m0);
+  const int tm = m0 + (rem % cur_h), tn = rem / cur_h;
   if (tn >= n_tiles || tm >= m_tiles) return;
   const int m_base = tm << 7, n_base = tn << 7;
 
@@ -1878,15 +1903,19 @@ __global__ void __launch_bounds__(256, 1) gu_silu_128x256x32_k5_kernel(
       const int gc = n_base + c_base + n * 16;
       if (ok0) {
         *reinterpret_cast<half2*>(y0 + gc) = __floats2half2_rn(
-            dlm_silu_f32(acc[m][n][0]) * acc[m][n + 2][0], dlm_silu_f32(acc[m][n][1]) * acc[m][n + 2][1]);
+            dlm_act_f32<ACT_TYPE>(acc[m][n][0]) * acc[m][n + 2][0],
+            dlm_act_f32<ACT_TYPE>(acc[m][n][1]) * acc[m][n + 2][1]);
         *reinterpret_cast<half2*>(y0 + gc + 4) = __floats2half2_rn(
-            dlm_silu_f32(acc[m][n][4]) * acc[m][n + 2][4], dlm_silu_f32(acc[m][n][5]) * acc[m][n + 2][5]);
+            dlm_act_f32<ACT_TYPE>(acc[m][n][4]) * acc[m][n + 2][4],
+            dlm_act_f32<ACT_TYPE>(acc[m][n][5]) * acc[m][n + 2][5]);
       }
       if (ok1) {
         *reinterpret_cast<half2*>(y1 + gc) = __floats2half2_rn(
-            dlm_silu_f32(acc[m][n][2]) * acc[m][n + 2][2], dlm_silu_f32(acc[m][n][3]) * acc[m][n + 2][3]);
+            dlm_act_f32<ACT_TYPE>(acc[m][n][2]) * acc[m][n + 2][2],
+            dlm_act_f32<ACT_TYPE>(acc[m][n][3]) * acc[m][n + 2][3]);
         *reinterpret_cast<half2*>(y1 + gc + 4) = __floats2half2_rn(
-            dlm_silu_f32(acc[m][n][6]) * acc[m][n + 2][6], dlm_silu_f32(acc[m][n][7]) * acc[m][n + 2][7]);
+            dlm_act_f32<ACT_TYPE>(acc[m][n][6]) * acc[m][n + 2][6],
+            dlm_act_f32<ACT_TYPE>(acc[m][n][7]) * acc[m][n + 2][7]);
       }
     }
   }
@@ -2226,10 +2255,12 @@ bool hmma_bm64_gemm_fp16(
   return true;
 }
 
-bool hmma_bm64_gu_silu_fp16(
+bool hmma_bm64_gu_act_fp16(
     const at::Tensor& x,
     const at::Tensor& w,
-    at::Tensor& y) {
+    at::Tensor& y,
+    int64_t act_type) {
+  if (act_type != 0 && act_type != 1) return false;
   if (!x.is_cuda() || !w.is_cuda() || !y.is_cuda()) return false;
   if (x.device() != w.device() || x.device() != y.device()) return false;
   if (x.dtype() != torch::kFloat16 || w.dtype() != torch::kFloat16 || y.dtype() != torch::kFloat16) return false;
@@ -2254,12 +2285,16 @@ bool hmma_bm64_gu_silu_fp16(
   static std::atomic<uint32_t> cfg_mask{0};
   const uint32_t bit = (dev_idx >= 0 && dev_idx < 32) ? (1u << dev_idx) : 0u;
   if (bit && !(cfg_mask.load(std::memory_order_relaxed) & bit)) {
-    cudaFuncSetAttribute(gu_silu_64x256x32_k56_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 41472);
-    cudaFuncSetAttribute(gu_silu_64x256x32_k56_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    cudaFuncSetAttribute(gu_silu_128x128x32_k6_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 33280);
-    cudaFuncSetAttribute(gu_silu_128x128x32_k6_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    cudaFuncSetAttribute(gu_silu_128x256x32_k5_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 49664);
-    cudaFuncSetAttribute(gu_silu_128x256x32_k5_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    auto cfg = [](auto fn, int smem) {
+      cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+      cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    };
+    cfg(gu_act_64x256x32_k56_kernel<0>, 41472);
+    cfg(gu_act_64x256x32_k56_kernel<1>, 41472);
+    cfg(gu_act_128x128x32_k6_kernel<0>, 33280);
+    cfg(gu_act_128x128x32_k6_kernel<1>, 33280);
+    cfg(gu_act_128x256x32_k5_kernel<0>, 49664);
+    cfg(gu_act_128x256x32_k5_kernel<1>, 49664);
     cfg_mask.fetch_or(bit, std::memory_order_relaxed);
   }
 
@@ -2270,19 +2305,34 @@ bool hmma_bm64_gu_silu_fp16(
   if (M <= 384) {
     if ((D & 127) != 0) return false;
     const uint32_t grid = static_cast<uint32_t>(((M + 63) >> 6) * (D >> 7));
-    gu_silu_64x256x32_k56_kernel<<<grid, 128, 41472, stream>>>(
-        x_ptr, w_ptr, y_ptr, static_cast<int32_t>(M), static_cast<int32_t>(D), static_cast<int32_t>(K));
+    if (act_type == 0) {
+      gu_act_64x256x32_k56_kernel<0><<<grid, 128, 41472, stream>>>(
+          x_ptr, w_ptr, y_ptr, static_cast<int32_t>(M), static_cast<int32_t>(D), static_cast<int32_t>(K));
+    } else {
+      gu_act_64x256x32_k56_kernel<1><<<grid, 128, 41472, stream>>>(
+          x_ptr, w_ptr, y_ptr, static_cast<int32_t>(M), static_cast<int32_t>(D), static_cast<int32_t>(K));
+    }
     return true;
   }
   if ((D & 127) != 0 || (D >= 16384 && M < 1536)) {
     const uint32_t grid = static_cast<uint32_t>(((M + 127) >> 7) * (D >> 6));
-    gu_silu_128x128x32_k6_kernel<<<grid, 128, 33280, stream>>>(
-        x_ptr, w_ptr, y_ptr, static_cast<int32_t>(M), static_cast<int32_t>(D), static_cast<int32_t>(K));
+    if (act_type == 0) {
+      gu_act_128x128x32_k6_kernel<0><<<grid, 128, 33280, stream>>>(
+          x_ptr, w_ptr, y_ptr, static_cast<int32_t>(M), static_cast<int32_t>(D), static_cast<int32_t>(K));
+    } else {
+      gu_act_128x128x32_k6_kernel<1><<<grid, 128, 33280, stream>>>(
+          x_ptr, w_ptr, y_ptr, static_cast<int32_t>(M), static_cast<int32_t>(D), static_cast<int32_t>(K));
+    }
     return true;
   }
   const uint32_t grid = static_cast<uint32_t>(((M + 127) >> 7) * (D >> 7));
-  gu_silu_128x256x32_k5_kernel<<<grid, 256, 49664, stream>>>(
-      x_ptr, w_ptr, y_ptr, static_cast<int32_t>(M), static_cast<int32_t>(D), static_cast<int32_t>(K));
+  if (act_type == 0) {
+    gu_act_128x256x32_k5_kernel<0><<<grid, 256, 49664, stream>>>(
+        x_ptr, w_ptr, y_ptr, static_cast<int32_t>(M), static_cast<int32_t>(D), static_cast<int32_t>(K));
+  } else {
+    gu_act_128x256x32_k5_kernel<1><<<grid, 256, 49664, stream>>>(
+        x_ptr, w_ptr, y_ptr, static_cast<int32_t>(M), static_cast<int32_t>(D), static_cast<int32_t>(K));
+  }
   return true;
 }
 

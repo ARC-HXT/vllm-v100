@@ -91,7 +91,8 @@ bool prefill_gemm_fp16(
     const c10::optional<at::Tensor>& bias,
     at::Tensor& y);
 at::Tensor fused_act_and_mul_fp16(const at::Tensor& x, int64_t act_type);
-bool hmma_bm64_gu_silu_fp16(const at::Tensor& x, const at::Tensor& w, at::Tensor& y);
+bool hmma_bm64_gu_act_fp16(
+    const at::Tensor& x, const at::Tensor& w, at::Tensor& y, int64_t act_type);
 
 __device__ __forceinline__ float sg_silu_f32(float g) {
   return g / (1.0f + expf(-g));
@@ -5339,11 +5340,22 @@ at::Tensor skinny_gemm_fp16(
       launch_db128_flat<32, 64>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, has_bias, stream_locks, dev_idx, stream);
     } else if (N >= 16384) {
       launch_bm32_32x64_db256_512t(x_ptr, w_ptr, b_ptr, y_ptr, M, N, K, true, has_bias, dev_idx, stream);
+    } else if (K <= 4096 && N >= 3584 && N <= 8192) {
+      // Wave-3 high-occupancy 3-CTA/SM zero-lock DB128 routing for K<=4096, N in [3584..8192]:
+      // >= 112 tiles -> zero wave starvation, eliminates 1-CTA/SM SK lock overhead (+6-9% on Qwen3 O/QKV & Qwen3.5 O_GDN!)
+      launch_db128_flat<32, 32>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, has_bias, stream_locks, dev_idx, stream);
+    } else if (N >= 10240 && K <= 4096) {
+      // Wide-N (>=320 tiles) moderate-K (e.g. Qwen3.5 GDN_in 12288x2560): zero-lock pure DP DB256 beats SK (+5.0%!)
+      launch_bm32_32x32_db256_512t(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, true, has_bias, stream_locks, dev_idx, stream);
     } else if ((n_tiles % 80) == 0 || k_tiles < 2) {
-      // Exact 80-tile multiples (Q35/G4 Dn & O): pure DP 32x32 DB256 512t (ZERO locks!)
-      launch_bm32_32x32_db256_512t(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, K >= 4096, has_bias, stream_locks, dev_idx, stream);
+      // Exact 80-tile multiples (Q35/G4 Down): pure DP 32x32 DB256 512t with K-stagger (zero DRAM partition camping!)
+      launch_bm32_32x32_db256_512t(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, true, has_bias, stream_locks, dev_idx, stream);
+    } else if (N <= 4096 && K >= 10240 &&
+               ws_numel >= SG_LOCK_RESERVE + static_cast<int64_t>(160) * 2 * 32 * 64) {
+      // Tall-K Down proj (e.g. Qwen3-8B 4096x12288): 160-CTA 2-CTA/SM DB128 Stream-K (747 GB/s = 87.0% real!)
+      launch_db128_sk<32>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, M, N, K, has_bias, dev_idx, stream);
     } else {
-      // ALL other M=17..32 shapes (Q3 Dn/QKV/O, Q35 QKZ, G4 QKV/QKVf): Stream-K 80 CTAs 512B burst!
+      // Remaining M=17..32 shapes: Stream-K 80 CTAs 512B burst!
       launch_bm32_32x32_db256_512t_sk(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, has_bias, stream_locks, dev_idx, stream);
     }
   } else if (M <= 64) {
@@ -5518,13 +5530,16 @@ at::Tensor fused_gate_up_act_mul_fp16(
     return y;
   }
 
-  // M > 32 (or unaligned): try Wave-2 fused GateUp+SiLU*Mul (zero [M, 2*D] HBM temp!)
-  // for non-128-multiple M in [193, 384] (64x256x32) and large M >= 448 (128x256x32 / 128x128x32).
+  // M > 32 (or unaligned): Wave-3 fused GateUp + SiLU/GeLU-tanh*Mul (zero [M, 2*D] HBM temp!)
+  // Strictly gated to winning regimes: M in [193..384] (64x256x32), K >= 3584 & M >= 448
+  // (Qwen3/LLaDA/Dream), or K < 3584 & M >= 2560 (Qwen3.5/Gemma-4 L=4096: 81-82 TF!).
   at::Tensor x2 = x_c.view({M, K});
-  if (fast_aligned && act_type == 0 && ((M >= 193 && M <= 384) || M >= 448) &&
+  if (fast_aligned &&
+      (((M >= 193 && M <= 384) && (D & 127) == 0) ||
+       (M >= 448 && (K >= 3584 || M >= 2560))) &&
       D >= 8192 && (D & 63) == 0 && (K & 31) == 0) {
     at::Tensor act_out = at::empty({M, D}, x.options());
-    if (hmma_bm64_gu_silu_fp16(x2, w, act_out)) {
+    if (hmma_bm64_gu_act_fp16(x2, w, act_out, act_type)) {
       return act_out.view(out_sizes);
     }
   }

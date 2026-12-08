@@ -1480,3 +1480,144 @@ def test_audit_fixes_gpu():
     assert (lp_vals[:, 0] + math.log(8.0)).abs().max().item() < 1e-3
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not ops.is_sm70(),
+    reason="Requires SM70 (V100) GPU",
+)
+def test_wave3_v100_9_pillars_parity_and_determinism_gpu():
+    import math
+    import torch.nn.functional as F
+
+    if not ops.available():
+        pytest.skip("attpatt V100 native ops library not loaded")
+    op = torch.ops._attpatt_v100_ops
+    dev = torch.device("cuda")
+    torch.manual_seed(2026)
+
+    # Pillar 1: Fused GateUp SiLU & GeLU-tanh (M-group swizzle + K<3584 gate)
+    for act_type in (0, 1):
+        for M, D, K in ((312, 9216, 2560), (512, 9216, 2560), (2560, 10240, 2560)):
+            x = torch.randn(M, K, dtype=torch.float16, device=dev) * 0.1
+            w = torch.randn(2 * D, K, dtype=torch.float16, device=dev) * 0.1
+            y1 = op.fused_gate_up_act_mul_fp16(x, w, act_type)
+            y2 = op.fused_gate_up_act_mul_fp16(x, w, act_type)
+            assert torch.equal(y1, y2)
+            idx = torch.linspace(0, M - 1, min(M, 128), device=dev).long()
+            xs = x[idx].float()
+            g_ref, u_ref = xs @ w[:D].float().T, xs @ w[D:].float().T
+            a_ref = (
+                F.silu(g_ref)
+                if act_type == 0
+                else F.gelu(g_ref, approximate="tanh")
+            )
+            ref = (a_ref * u_ref).half().float()
+            assert (y1[idx].float() - ref).abs().max().item() < 2e-2
+
+    # Pillar 2: GQA-4/8 D=128 2-M-Tile + generalized D=256 SW varlen & prefix-cache
+    page = 16
+    for D, Hq, Hkv, win in ((128, 32, 8, 512), (128, 32, 4, 0), (256, 16, 4, 512)):
+        ms, ls = [37, 1024], [53, 1200]
+        tot_m = sum(ms)
+        max_blk = max((seq_l + page - 1) // page for seq_l in ls)
+        tot_blk = sum((seq_l + page - 1) // page for seq_l in ls)
+        q = torch.randn(tot_m, Hq, D, dtype=torch.float16, device=dev) * 0.2
+        kc = torch.randn(tot_blk, page, Hkv, D, dtype=torch.float16, device=dev) * 0.2
+        vc = torch.randn(tot_blk, page, Hkv, D, dtype=torch.float16, device=dev) * 0.2
+        bt = torch.zeros((len(ms), max_blk), dtype=torch.int32, device=dev)
+        off = 0
+        for i, seq_l in enumerate(ls):
+            nb = (seq_l + page - 1) // page
+            bt[i, :nb] = torch.arange(off, off + nb, dtype=torch.int32, device=dev)
+            off += nb
+        cu = torch.tensor([0, ms[0], tot_m], dtype=torch.int32, device=dev)
+        sk = torch.tensor(ls, dtype=torch.int32, device=dev)
+        o1, o2 = torch.empty_like(q), torch.empty_like(q)
+        scale = 1.0 / math.sqrt(D)
+        op.sw_prefill_fp16(q, kc, vc, o1, bt, cu, sk, max(ms), scale, win, 0.0)
+        op.sw_prefill_fp16(q, kc, vc, o2, bt, cu, sk, max(ms), scale, win, 0.0)
+        assert torch.equal(o1, o2)
+        gq = Hq // Hkv
+        for r in range(len(ms)):
+            q0, M, seq_l = int(cu[r].item()), ms[r], ls[r]
+            idx = torch.arange(seq_l, device=dev)
+            kf = kc[bt[r, idx // page], idx % page].float()
+            vf = vc[bt[r, idx // page], idx % page].float()
+            for qi in (0, min(31, M - 1), M - 1):
+                q_abs = (seq_l - M) + qi
+                k_lo = max(0, q_abs - win + 1) if win > 0 else 0
+                for hkv in range(Hkv):
+                    h0, h1 = hkv * gq, (hkv + 1) * gq
+                    qh = q[q0 + qi, h0:h1].float()
+                    sc = (qh @ kf[k_lo : q_abs + 1, hkv].T) * scale
+                    ref = torch.softmax(sc, dim=-1) @ vf[k_lo : q_abs + 1, hkv]
+                    err = (o1[q0 + qi, h0:h1].float() - ref).abs().max().item()
+                    assert err < 3e-3
+
+    # Pillar 3: GDN V10 parallel G_gva=2 inv + 4-sync BV64 & 5-sync BV32
+    for Hg, HV, L in ((16, 32, 65), (16, 32, 640), (16, 16, 128)):
+        D = 128
+        q = torch.randn(1, L, Hg, D, device=dev, dtype=torch.float16) * 0.15
+        k = torch.randn(1, L, Hg, D, device=dev, dtype=torch.float16) * 0.15
+        v = torch.randn(1, L, HV, D, device=dev, dtype=torch.float16) * 0.15
+        g = -torch.rand(1, L, HV, device=dev, dtype=torch.float32) * 0.15
+        beta = torch.rand(1, L, HV, device=dev, dtype=torch.float32) * 0.5
+        h0 = torch.randn(1, HV, D, D, device=dev, dtype=torch.float32) * 0.1
+        cu = torch.tensor([0, L], device=dev, dtype=torch.int32)
+        nch = (L + 63) // 64
+        ci = torch.stack(
+            [torch.zeros(nch, dtype=torch.int32), torch.arange(nch, dtype=torch.int32)],
+            dim=1,
+        ).to(dev)
+        g_cs = torch.empty_like(g)
+        for c0 in range(0, L, 64):
+            g_cs[:, c0 : min(c0 + 64, L)] = g[:, c0 : min(c0 + 64, L)].cumsum(dim=1)
+        o1, ht1 = torch.empty_like(v), torch.empty_like(h0)
+        o2, ht2 = torch.empty_like(v), torch.empty_like(h0)
+        sc_gdn = D**-0.5
+        op.gdn_chunk_prefill_fp16(
+            q, k, v, g_cs, beta, h0, cu, ci, None, o1, ht1, None, sc_gdn
+        )
+        op.gdn_chunk_prefill_fp16(
+            q, k, v, g_cs, beta, h0, cu, ci, None, o2, ht2, None, sc_gdn
+        )
+        assert torch.equal(o1, o2) and torch.equal(ht1, ht2)
+        # Pure PyTorch FP32 recurrence ground truth (zero kernel self-comparison)
+        G = HV // Hg
+        qf = q[0].float().repeat_interleave(G, dim=1)
+        kf = k[0].float().repeat_interleave(G, dim=1)
+        vf, gf, bf = v[0].float(), g[0].float(), beta[0].float()
+        h = h0[0].float().clone()
+        outs = []
+        for t in range(L):
+            h = h * torch.exp(gf[t]).unsqueeze(-1).unsqueeze(-1)
+            kh = torch.einsum("hvk,hk->hv", h, kf[t])
+            delta = bf[t].unsqueeze(-1) * (vf[t] - kh)
+            h = h + torch.einsum("hv,hk->hvk", delta, kf[t])
+            outs.append(torch.einsum("hvk,hk->hv", h, qf[t]) * sc_gdn)
+        o_ref = torch.stack(outs, dim=0).unsqueeze(0).half()
+        assert (o1.float() - o_ref.float()).abs().max().item() < 3e-3
+        assert (ht1[0] - h).abs().max().item() < 3e-3
+
+    # Pillar 4: B=32 skinny-GEMM zero-lock DB128 / pure-DP / 2-CTA/SM DB128-SK routing
+    p4_shapes = (
+        (4096, 4096),
+        (6144, 4096),
+        (4096, 12288),
+        (12288, 2560),
+        (2560, 9216),
+    )
+    for M in (17, 32):
+        for N, K in p4_shapes:
+            x = torch.randn(M, K, dtype=torch.float16, device=dev) * 0.15
+            w = torch.randn(N, K, dtype=torch.float16, device=dev) * 0.15
+            b = torch.randn(N, dtype=torch.float16, device=dev) * 0.1
+            y1 = ops.skinny_gemm(x, w, b)
+            y2 = ops.skinny_gemm(x, w, b)
+            assert torch.equal(y1, y2)
+            ref = F.linear(x.float(), w.float(), b.float())
+            cb = F.linear(x, w, b)
+            assert (y1.float() - ref).abs().max().item() <= max(
+                (cb.float() - ref).abs().max().item() * 1.5, 5e-3
+            )
+
+

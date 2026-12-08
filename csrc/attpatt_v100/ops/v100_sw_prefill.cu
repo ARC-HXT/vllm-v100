@@ -1499,7 +1499,9 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_1m_bn64_kernel(
   }
 }
 
-__global__ void __launch_bounds__(128, 1) sw_gqa4_d256_kernel(
+// Wave-3 GQA-4 Packed 2-M-Tile D=128 Kernel (BM=128 = 32 tok x 4 Q-heads, BN=32, 48 KiB -> 2 CTAs/SM, 0/0 spills!)
+// Supports any gq % 4 == 0 (GQA=4, 8, 16) via gq4_div = gq / 4.
+__global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
     const half* __restrict__ q,
     const half* __restrict__ k_cache,
     const half* __restrict__ v_cache,
@@ -1515,9 +1517,312 @@ __global__ void __launch_bounds__(128, 1) sw_gqa4_d256_kernel(
     int32_t s_vb, int32_t s_vp, int32_t s_vh,
     int32_t page,
     int32_t page_shift,
-    int32_t window) {
+    int32_t window,
+    int32_t gq4_div) {
+  constexpr int BM_TOK = 32, BM = 128, BN = 32, MTILES = 2, N_TILES = 2, RSTEP = 8, QI = 16, KVI = 4;
+  const int grp4 = blockIdx.x;
+  const int qh_base = grp4 * 4;
+  const int kvh = grp4 / gq4_div;
+  const int q_tile = (gridDim.y - 1) - blockIdx.y;
+  const int req = blockIdx.z;
+
+  const int q_start = __ldg(cu_seqlens_q + req);
+  const int M = __ldg(cu_seqlens_q + req + 1) - q_start;
+  const int q_tile_off = q_tile * BM_TOK;
+  if (q_tile_off >= M) return;
+  const int L = __ldg(seqused_k + req);
+  if (L <= 0) return;
+
+  const int valid_m = min(BM_TOK, M - q_tile_off);
+  const int q_abs_0 = (L - M) + q_tile_off;
+  const int k_lo = (window > 0) ? max(0, q_abs_0 - window + 1) : 0;
+  const int k_hi = min(L, q_abs_0 + valid_m);
+
+  const int tid = threadIdx.x, wm = tid >> 5, lane = tid & 31;
+  const int r_base = tid >> 4, c0 = tid & 15;
+  const int page_mask = page - 1;
+
+  extern __shared__ uint4 smem_u4[];
+  uint4 (*sQ)[16] = reinterpret_cast<uint4 (*)[16]>(smem_u4);
+  uint4 (*sK)[16] = sQ + BM;
+  uint4 (*sV)[16] = sK + BN;
+
+  const int32_t* bt_row = block_table + static_cast<int64_t>(req) * s_bt;
+  const half* kc_h = k_cache + static_cast<int64_t>(kvh) * s_kh + c0 * 8;
+  const half* vc_h = v_cache + static_cast<int64_t>(kvh) * s_vh + c0 * 8;
+
+#pragma unroll 4
+  for (int t = 0; t < QI; ++t) {
+    const int r = r_base + t * RSTEP;
+    const int h_loc = r >> 5, t_loc = r & 31;
+    uint4 qv = make_uint4(0, 0, 0, 0);
+    if (t_loc < valid_m) {
+      const half* qp = q + static_cast<int64_t>(q_start + q_tile_off + t_loc) * s_q0 +
+                       static_cast<int64_t>(qh_base + h_loc) * s_q1 + c0 * 8;
+      qv = __ldg(reinterpret_cast<const uint4*>(qp));
+    }
+    sQ[r][c0 ^ sw_swz_row(r)] = qv;
+  }
+
+  auto load_kv = [&](const half* base_h, int32_t sb, int32_t sp, int k_base, uint4 (&dst)[KVI]) {
+    const int off0 = k_base & page_mask;
+    if (page >= 32 && off0 + 32 <= page && k_base + 32 <= k_hi) {
+      const int blk0 = __ldg(bt_row + (k_base >> page_shift));
+      const half* p0 = base_h + static_cast<int64_t>(blk0) * sb + static_cast<int64_t>(off0 + r_base) * sp;
+      const int64_t sp8 = static_cast<int64_t>(sp) * 8;
+      dst[0] = __ldg(reinterpret_cast<const uint4*>(p0));
+      dst[1] = __ldg(reinterpret_cast<const uint4*>(p0 + sp8));
+      dst[2] = __ldg(reinterpret_cast<const uint4*>(p0 + sp8 * 2));
+      dst[3] = __ldg(reinterpret_cast<const uint4*>(p0 + sp8 * 3));
+      return;
+    }
+    if (page == 16 && (k_base & 15) == 0 && k_base + 32 <= k_hi) {
+      const int pb0 = k_base >> 4;
+      const int blk0 = __ldg(bt_row + pb0), blk1 = __ldg(bt_row + pb0 + 1);
+      const half* p0 = base_h + static_cast<int64_t>(blk0) * sb + static_cast<int64_t>(r_base) * sp;
+      const half* p1 = base_h + static_cast<int64_t>(blk1) * sb + static_cast<int64_t>(r_base) * sp;
+      const int64_t sp8 = static_cast<int64_t>(sp) * 8;
+      dst[0] = __ldg(reinterpret_cast<const uint4*>(p0));
+      dst[1] = __ldg(reinterpret_cast<const uint4*>(p0 + sp8));
+      dst[2] = __ldg(reinterpret_cast<const uint4*>(p1));
+      dst[3] = __ldg(reinterpret_cast<const uint4*>(p1 + sp8));
+      return;
+    }
+#pragma unroll
+    for (int t = 0; t < KVI; ++t) {
+      const int j = k_base + r_base + t * RSTEP;
+      if (j < k_hi) {
+        const int blk = __ldg(bt_row + (j >> page_shift));
+        const int off = j & page_mask;
+        dst[t] = __ldg(reinterpret_cast<const uint4*>(
+            base_h + static_cast<int64_t>(blk) * sb + static_cast<int64_t>(off) * sp));
+      } else {
+        dst[t] = make_uint4(0, 0, 0, 0);
+      }
+    }
+  };
+  auto store_k = [&](const uint4 (&src)[KVI]) {
+#pragma unroll
+    for (int t = 0; t < KVI; ++t) { const int r = r_base + t * RSTEP; sK[r][c0 ^ sw_swz_row(r)] = src[t]; }
+  };
+  auto store_v = [&](const uint4 (&src)[KVI]) {
+#pragma unroll
+    for (int t = 0; t < KVI; ++t) { const int r = r_base + t * RSTEP; sV[r][c0 ^ sw_swz_v(r)] = src[t]; }
+  };
+
+  uint4 reg_kv[KVI];
+  if (k_lo < k_hi) { load_kv(kc_h, s_kb, s_kp, k_lo, reg_kv); store_k(reg_kv); }
+  __syncthreads();
+
+  const int r0_base = ((lane & 4) << 1) | ((lane & 16) >> 2) | (lane & 1);
+  const int c_base = (lane & 8) | (lane & 2);
+  const float scale_log2 = scale * SW_LOG2E;
+  const int full_mask_lo = (window > 0) ? (q_abs_0 + valid_m - window) : 0;
+
+  const int a_r = (lane & 3) | ((lane & 16) >> 2) | ((lane & 4) << 1);
+  const int b_r = (lane & 3) | ((lane & 16) >> 2) | (lane & 8);
+  const int swz_a = sw_swz_row(a_r), swz_b = sw_swz_row(b_r);
+  const uint4* q_ptr0 = &sQ[wm * 32 + a_r][0];
+
+  const int vk_off = lane & 3, vc_u4_bit = (lane & 8) >> 3, vc_half_off = (lane & 16) >> 4;
+  const uint2* v_base_zbc = reinterpret_cast<const uint2*>(&sV[vk_off][0]) + vc_half_off;
+
+  float o_acc[MTILES][8][8];
+#pragma unroll
+  for (int m = 0; m < MTILES; ++m)
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) o_acc[m][j][e] = 0.0f;
+  float m0[MTILES], m1[MTILES], l0[MTILES], l1[MTILES];
+#pragma unroll
+  for (int m = 0; m < MTILES; ++m) {
+    m0[m] = -FLT_MAX; m1[m] = -FLT_MAX; l0[m] = 0.0f; l1[m] = 0.0f;
+  }
+
+  for (int k0 = k_lo; k0 < k_hi; k0 += BN) {
+    load_kv(vc_h, s_vb, s_vp, k0, reg_kv);
+
+    float s_acc[MTILES][N_TILES][8];
+#pragma unroll
+    for (int m = 0; m < MTILES; ++m)
+#pragma unroll
+      for (int j = 0; j < N_TILES; ++j)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) s_acc[m][j][e] = 0.0f;
+
+#pragma unroll 2
+    for (int ks = 0; ks < 16; ++ks) {
+      const uint4 qa0 = q_ptr0[ks ^ swz_a];
+      const uint4 qa1 = q_ptr0[16 * 16 + (ks ^ swz_a)];
+      const uint4 kb0 = sK[b_r][ks ^ swz_b];
+      const uint4 kb1 = sK[16 + b_r][ks ^ swz_b];
+      sw_mma_rc(s_acc[0][0], qa0.x, qa0.y, kb0.x, kb0.y);
+      sw_mma_rc(s_acc[0][0], qa0.z, qa0.w, kb0.z, kb0.w);
+      sw_mma_rc(s_acc[0][1], qa0.x, qa0.y, kb1.x, kb1.y);
+      sw_mma_rc(s_acc[0][1], qa0.z, qa0.w, kb1.z, kb1.w);
+      sw_mma_rc(s_acc[1][0], qa1.x, qa1.y, kb0.x, kb0.y);
+      sw_mma_rc(s_acc[1][0], qa1.z, qa1.w, kb0.z, kb0.w);
+      sw_mma_rc(s_acc[1][1], qa1.x, qa1.y, kb1.x, kb1.y);
+      sw_mma_rc(s_acc[1][1], qa1.z, qa1.w, kb1.z, kb1.w);
+    }
+
+    store_v(reg_kv);
+
+    const bool interior = (valid_m == BM_TOK) && (k0 + BN <= k_hi) && (k0 + BN - 1 <= q_abs_0) &&
+                          (window <= 0 || k0 >= full_mask_lo);
+
+#pragma unroll
+    for (int m = 0; m < MTILES; ++m) {
+      float lmax0 = -FLT_MAX, lmax1 = -FLT_MAX;
+      if (interior) {
+#pragma unroll
+        for (int j = 0; j < N_TILES; ++j) {
+          lmax0 = fmaxf(lmax0, fmaxf(fmaxf(s_acc[m][j][0], s_acc[m][j][1]), fmaxf(s_acc[m][j][4], s_acc[m][j][5])));
+          lmax1 = fmaxf(lmax1, fmaxf(fmaxf(s_acc[m][j][2], s_acc[m][j][3]), fmaxf(s_acc[m][j][6], s_acc[m][j][7])));
+        }
+      } else {
+        const int r0 = r0_base + m * 16;
+        const bool v_r0 = (r0 < valid_m), v_r1 = (r0 + 2 < valid_m);
+        const int q_pos0 = q_abs_0 + r0, q_pos1 = q_pos0 + 2;
+        const int k_min0 = (window > 0) ? (q_pos0 - window + 1) : 0;
+        const int k_min1 = (window > 0) ? (q_pos1 - window + 1) : 0;
+#pragma unroll
+        for (int j = 0; j < N_TILES; ++j) {
+          const int kc0 = k0 + j * 16 + c_base;
+          const int cols[4] = {kc0, kc0 + 1, kc0 + 4, kc0 + 5};
+          const int i0[4] = {0, 1, 4, 5}, i1[4] = {2, 3, 6, 7};
+#pragma unroll
+          for (int t = 0; t < 4; ++t) {
+            const int kp = cols[t];
+            if (v_r0 && kp < k_hi && kp <= q_pos0 && kp >= k_min0) lmax0 = fmaxf(lmax0, s_acc[m][j][i0[t]]);
+            else s_acc[m][j][i0[t]] = -FLT_MAX;
+            if (v_r1 && kp < k_hi && kp <= q_pos1 && kp >= k_min1) lmax1 = fmaxf(lmax1, s_acc[m][j][i1[t]]);
+            else s_acc[m][j][i1[t]] = -FLT_MAX;
+          }
+        }
+      }
+      lmax0 = fmaxf(lmax0, __shfl_xor_sync(0xffffffffu, lmax0, 2));
+      lmax0 = fmaxf(lmax0, __shfl_xor_sync(0xffffffffu, lmax0, 8));
+      lmax1 = fmaxf(lmax1, __shfl_xor_sync(0xffffffffu, lmax1, 2));
+      lmax1 = fmaxf(lmax1, __shfl_xor_sync(0xffffffffu, lmax1, 8));
+
+      const float m0_new = fmaxf(m0[m], lmax0), m1_new = fmaxf(m1[m], lmax1);
+      if (__any_sync(0xffffffffu, m0_new != m0[m] || m1_new != m1[m])) {
+        const float a0 = (m0_new > -FLT_MAX * 0.5f && m0[m] > -FLT_MAX * 0.5f) ? sw_exp2f((m0[m] - m0_new) * scale_log2) : 0.0f;
+        const float a1 = (m1_new > -FLT_MAX * 0.5f && m1[m] > -FLT_MAX * 0.5f) ? sw_exp2f((m1[m] - m1_new) * scale_log2) : 0.0f;
+        m0[m] = m0_new; m1[m] = m1_new; l0[m] *= a0; l1[m] *= a1;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+          o_acc[m][d][0] *= a0; o_acc[m][d][1] *= a0; o_acc[m][d][4] *= a0; o_acc[m][d][5] *= a0;
+          o_acc[m][d][2] *= a1; o_acc[m][d][3] *= a1; o_acc[m][d][6] *= a1; o_acc[m][d][7] *= a1;
+        }
+      }
+      const float neg_m0s = -m0[m] * scale_log2, neg_m1s = -m1[m] * scale_log2;
+      float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+      for (int j = 0; j < N_TILES; ++j) {
+        if (interior) {
+          s_acc[m][j][0] = sw_exp2f(fmaf(s_acc[m][j][0], scale_log2, neg_m0s));
+          s_acc[m][j][1] = sw_exp2f(fmaf(s_acc[m][j][1], scale_log2, neg_m0s));
+          s_acc[m][j][4] = sw_exp2f(fmaf(s_acc[m][j][4], scale_log2, neg_m0s));
+          s_acc[m][j][5] = sw_exp2f(fmaf(s_acc[m][j][5], scale_log2, neg_m0s));
+          s_acc[m][j][2] = sw_exp2f(fmaf(s_acc[m][j][2], scale_log2, neg_m1s));
+          s_acc[m][j][3] = sw_exp2f(fmaf(s_acc[m][j][3], scale_log2, neg_m1s));
+          s_acc[m][j][6] = sw_exp2f(fmaf(s_acc[m][j][6], scale_log2, neg_m1s));
+          s_acc[m][j][7] = sw_exp2f(fmaf(s_acc[m][j][7], scale_log2, neg_m1s));
+        } else {
+          auto ex = [&](float v, float nm) { return (v > -FLT_MAX * 0.5f) ? sw_exp2f(fmaf(v, scale_log2, nm)) : 0.0f; };
+          s_acc[m][j][0] = ex(s_acc[m][j][0], neg_m0s); s_acc[m][j][1] = ex(s_acc[m][j][1], neg_m0s);
+          s_acc[m][j][4] = ex(s_acc[m][j][4], neg_m0s); s_acc[m][j][5] = ex(s_acc[m][j][5], neg_m0s);
+          s_acc[m][j][2] = ex(s_acc[m][j][2], neg_m1s); s_acc[m][j][3] = ex(s_acc[m][j][3], neg_m1s);
+          s_acc[m][j][6] = ex(s_acc[m][j][6], neg_m1s); s_acc[m][j][7] = ex(s_acc[m][j][7], neg_m1s);
+        }
+        s0 += (s_acc[m][j][0] + s_acc[m][j][1]) + (s_acc[m][j][4] + s_acc[m][j][5]);
+        s1 += (s_acc[m][j][2] + s_acc[m][j][3]) + (s_acc[m][j][6] + s_acc[m][j][7]);
+        sw_pack_p_inreg_inplace(s_acc[m][j], s_acc[m][j], lane);
+      }
+      s0 += __shfl_xor_sync(0xffffffffu, s0, 2); s0 += __shfl_xor_sync(0xffffffffu, s0, 8);
+      s1 += __shfl_xor_sync(0xffffffffu, s1, 2); s1 += __shfl_xor_sync(0xffffffffu, s1, 8);
+      l0[m] += s0; l1[m] += s1;
+    }
+
+    __syncthreads();
+    const bool has_next = (k0 + BN < k_hi);
+    if (has_next) load_kv(kc_h, s_kb, s_kp, k0 + BN, reg_kv);
+
+    const int sw_v = sw_swz_v(vk_off);
+#pragma unroll
+    for (int j = 0; j < N_TILES; ++j) {
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk) {
+        const uint2* vrow = v_base_zbc + (j * 16 + kk * 4) * 32;
+        uint2 vv_cur = vrow[((0 + vc_u4_bit) ^ sw_v) * 2];
+        const uint32_t a0_0 = __float_as_uint(s_acc[0][j][kk * 2]);
+        const uint32_t a1_0 = __float_as_uint(s_acc[0][j][kk * 2 + 1]);
+        const uint32_t a0_1 = __float_as_uint(s_acc[1][j][kk * 2]);
+        const uint32_t a1_1 = __float_as_uint(s_acc[1][j][kk * 2 + 1]);
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+          uint2 vv_next;
+          if (d + 1 < 8) vv_next = vrow[(((d + 1) * 2 + vc_u4_bit) ^ sw_v) * 2];
+          sw_mma_rr(o_acc[0][d], a0_0, a1_0, vv_cur.x, vv_cur.y);
+          sw_mma_rr(o_acc[1][d], a0_1, a1_1, vv_cur.x, vv_cur.y);
+          if (d + 1 < 8) vv_cur = vv_next;
+        }
+      }
+    }
+    if (has_next) { store_k(reg_kv); __syncthreads(); }
+  }
+
+  const int qh = qh_base + wm;
+  const int64_t o_qh_off = static_cast<int64_t>(qh) * s_o1;
+#pragma unroll
+  for (int m = 0; m < MTILES; ++m) {
+    const int r0 = r0_base + m * 16;
+    const float inv0 = (l0[m] > 0.0f) ? (1.0f / l0[m]) : 0.0f;
+    const float inv1 = (l1[m] > 0.0f) ? (1.0f / l1[m]) : 0.0f;
+    if (r0 < valid_m) {
+      half* o0 = out + static_cast<int64_t>(q_start + q_tile_off + r0) * s_o0 + o_qh_off;
+#pragma unroll
+      for (int d = 0; d < 8; ++d) {
+        *reinterpret_cast<half2*>(o0 + d * 16 + c_base)     = __floats2half2_rn(o_acc[m][d][0] * inv0, o_acc[m][d][1] * inv0);
+        *reinterpret_cast<half2*>(o0 + d * 16 + c_base + 4) = __floats2half2_rn(o_acc[m][d][4] * inv0, o_acc[m][d][5] * inv0);
+      }
+    }
+    if (r0 + 2 < valid_m) {
+      half* o1 = out + static_cast<int64_t>(q_start + q_tile_off + r0 + 2) * s_o0 + o_qh_off;
+#pragma unroll
+      for (int d = 0; d < 8; ++d) {
+        *reinterpret_cast<half2*>(o1 + d * 16 + c_base)     = __floats2half2_rn(o_acc[m][d][2] * inv1, o_acc[m][d][3] * inv1);
+        *reinterpret_cast<half2*>(o1 + d * 16 + c_base + 4) = __floats2half2_rn(o_acc[m][d][6] * inv1, o_acc[m][d][7] * inv1);
+      }
+    }
+  }
+}
+
+__global__ void __launch_bounds__(128, 2) sw_gqa4_d256_kernel(
+    const half* __restrict__ q,
+    const half* __restrict__ k_cache,
+    const half* __restrict__ v_cache,
+    half* __restrict__ out,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ cu_seqlens_q,
+    const int32_t* __restrict__ seqused_k,
+    float scale,
+    int32_t s_q0, int32_t s_q1,
+    int32_t s_o0, int32_t s_o1,
+    int32_t s_bt,
+    int32_t s_kb, int32_t s_kp, int32_t s_kh,
+    int32_t s_vb, int32_t s_vp, int32_t s_vh,
+    int32_t page,
+    int32_t page_shift,
+    int32_t window,
+    int32_t gq4_div) {
   constexpr int BM_TOK = 16, BM = 64, BN = 32, RSTEP = 4, QI = 16, KVI = 8;
-  const int kvh = blockIdx.x;
+  const int grp4 = blockIdx.x;
+  const int qh_base = grp4 * 4;
+  const int kvh = grp4 / gq4_div;
   const int q_tile = (gridDim.y - 1) - blockIdx.y;
   const int req = blockIdx.z;
 
@@ -1551,7 +1856,7 @@ __global__ void __launch_bounds__(128, 1) sw_gqa4_d256_kernel(
     uint4 qv = make_uint4(0, 0, 0, 0);
     if (t_loc < valid_m) {
       const half* qp = q + static_cast<int64_t>(q_start + q_tile_off + t_loc) * s_q0 +
-                       static_cast<int64_t>(kvh * 4 + h_loc) * s_q1 + c0 * 8;
+                       static_cast<int64_t>(qh_base + h_loc) * s_q1 + c0 * 8;
       qv = __ldg(reinterpret_cast<const uint4*>(qp));
     }
     sQ[r][c0 ^ sw_swz_row(r)] = qv;
@@ -1737,7 +2042,7 @@ __global__ void __launch_bounds__(128, 1) sw_gqa4_d256_kernel(
     if (has_next) { __syncthreads(); store_k(reg_kv); __syncthreads(); }
   }
 
-  const int qh = kvh * 4 + wm;
+  const int qh = qh_base + wm;
   const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
   const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
   const int64_t o_qh_off = static_cast<int64_t>(qh) * s_o1;
@@ -1775,9 +2080,12 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
     int32_t s_vb, int32_t s_vp, int32_t s_vh,
     int32_t page,
     int32_t page_shift,
-    int32_t window) {
+    int32_t window,
+    int32_t gq4_div) {
   constexpr int BM_TOK = 16, BM = 64, BN = 32, D_U4 = 64, RSTEP = 4, QI = 16, KVI = 8;
-  const int kvh = blockIdx.x;
+  const int grp4 = blockIdx.x;
+  const int qh_base = grp4 * 4;
+  const int kvh = grp4 / gq4_div;
   const int q_tile = (gridDim.y - 1) - blockIdx.y;
   const int req = blockIdx.z;
 
@@ -1814,7 +2122,7 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
     uint4 qv = make_uint4(0, 0, 0, 0);
     if (t_loc < valid_m) {
       const half* qp = q + static_cast<int64_t>(q_start + q_tile_off + t_loc) * s_q0 +
-                       static_cast<int64_t>(kvh * 4 + h_loc) * s_q1 + c0 * 8;
+                       static_cast<int64_t>(qh_base + h_loc) * s_q1 + c0 * 8;
       qv = __ldg(reinterpret_cast<const uint4*>(qp));
     }
     sQ[r][c0 ^ sw_swz_row(r)] = qv;
@@ -2025,7 +2333,7 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
     if (has_next) { __syncthreads(); store_k(reg_kv); __syncthreads(); }
   }
 
-  const int qh = kvh * 4 + wm;
+  const int qh = qh_base + wm;
   const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
   const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
   const int64_t o_qh_off = static_cast<int64_t>(qh) * s_o1 + wd * 256;
@@ -2148,6 +2456,7 @@ void sw_prefill_fp16(
     cfg_dyn(sw_prefill_d512_wd2_kernel<true,  true>,  D512_SMEM);
     cfg_dyn(sw_prefill_d512_wd2_kernel<true,  false>, D512_SMEM);
     cfg_dyn(sw_gqa4_d128_1m_bn64_kernel, D128_2M_SMEM);
+    cfg_dyn(sw_gqa4_d128_2m_bn32_kernel, D128_2M_SMEM);
     cfg_dyn(sw_gqa4_d256_kernel,         D256_SMEM);
     cfg_dyn(sw_gqa4_d512_kernel,         D512_SMEM);
     carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
@@ -2158,10 +2467,11 @@ void sw_prefill_fp16(
   const float scale_f = static_cast<float>(scale);
   const int32_t win_i = static_cast<int32_t>(window);
 
-  // V18 GQA-4 Packed fast-paths (strictly winning regimes verified on V100, 0/0 spills!)
-  if (gq == 4 && !has_sc && pow2) {
-    const dim3 gqa_grid(Hkv, static_cast<int32_t>((max_seqlen_q + 15) / 16), num_reqs);
-    if (D == 128 && max_seqlen_q <= 768) {
+  // V18 / Wave-3 GQA-4 Packed fast-paths (supports any gq % 4 == 0, 0/0 spills!)
+  if ((gq % 4) == 0 && !has_sc && pow2) {
+    const int32_t gq4_div = gq / 4;
+    if (D == 128 && gq == 4 && max_seqlen_q <= 768) {
+      const dim3 gqa_grid(Hkv, static_cast<int32_t>((max_seqlen_q + 15) / 16), num_reqs);
       sw_gqa4_d128_1m_bn64_kernel<<<gqa_grid, 128, D128_2M_SMEM, stream>>>(
           q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f,
           static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
@@ -2173,7 +2483,23 @@ void sw_prefill_fp16(
           static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i);
       return;
     }
-    if (D == 256 && max_seqlen_q >= 2560) {
+    if (D == 128 &&
+        ((window > 0 && max_seqlen_q >= 768) ||
+         (window <= 0 && max_seqlen_q >= 1024 && max_seqlen_q <= 3072))) {
+      const dim3 gqa2m_grid(Hq / 4, static_cast<int32_t>((max_seqlen_q + 31) / 32), num_reqs);
+      sw_gqa4_d128_2m_bn32_kernel<<<gqa2m_grid, 128, D128_2M_SMEM, stream>>>(
+          q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f,
+          static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
+          static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
+          static_cast<int32_t>(block_table.stride(0)),
+          static_cast<int32_t>(k_cache.stride(0)), static_cast<int32_t>(k_cache.stride(1)),
+          static_cast<int32_t>(k_cache.stride(2)),
+          static_cast<int32_t>(v_cache.stride(0)), static_cast<int32_t>(v_cache.stride(1)),
+          static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i, gq4_div);
+      return;
+    }
+    if (D == 256 && ((window > 0 && max_seqlen_q >= 1024) || max_seqlen_q >= 2560)) {
+      const dim3 gqa_grid(Hq / 4, static_cast<int32_t>((max_seqlen_q + 15) / 16), num_reqs);
       sw_gqa4_d256_kernel<<<gqa_grid, 128, D256_SMEM, stream>>>(
           q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f,
           static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
@@ -2182,10 +2508,11 @@ void sw_prefill_fp16(
           static_cast<int32_t>(k_cache.stride(0)), static_cast<int32_t>(k_cache.stride(1)),
           static_cast<int32_t>(k_cache.stride(2)),
           static_cast<int32_t>(v_cache.stride(0)), static_cast<int32_t>(v_cache.stride(1)),
-          static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i);
+          static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i, gq4_div);
       return;
     }
     if (D == 512 && max_seqlen_q >= 2560) {
+      const dim3 gqa_grid(Hq / 4, static_cast<int32_t>((max_seqlen_q + 15) / 16), num_reqs);
       sw_gqa4_d512_kernel<<<gqa_grid, 256, D512_SMEM, stream>>>(
           q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f,
           static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
@@ -2194,7 +2521,7 @@ void sw_prefill_fp16(
           static_cast<int32_t>(k_cache.stride(0)), static_cast<int32_t>(k_cache.stride(1)),
           static_cast<int32_t>(k_cache.stride(2)),
           static_cast<int32_t>(v_cache.stride(0)), static_cast<int32_t>(v_cache.stride(1)),
-          static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i);
+          static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i, gq4_div);
       return;
     }
   }
