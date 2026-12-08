@@ -15,6 +15,12 @@
 
 namespace attpatt_v100 {
 
+bool hmma_bm64_gemm_fp16(
+    const at::Tensor& x,
+    const at::Tensor& w,
+    const c10::optional<at::Tensor>& bias,
+    at::Tensor& y);
+
 namespace {
 
 struct PrefillKey {
@@ -142,17 +148,25 @@ static const CachedPlan* get_or_build_plan(
   if (M <= 192) {
     // Mid-batch wide-N decode (129 <= M <= 192, N >= 12288): algo 21 128x128
     specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
-  } else if (M >= 512 && M < 1024) {
-    if (N == 4096 && K >= 10000) {
-      // Qwen3-8B Down L=512 (4096x12288): id=21 256x128 swz=1 (-1.07 ms)
+  } else if (M <= 384) {
+    if (N == 4608 && K == 3584) {
+      // Dream-7B QKV B=1 (4608x3584, bias): id=21 256x128 swz=1
       specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    }
+  } else if (M >= 512 && M < 1024) {
+    if (N == 12288 && K == 4096) {
+      // LLaDA-8B QKV L=568/576 (12288x4096): id=21 256x128 swz=1
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (N == 4096 && K >= 10000) {
+      // Qwen3-8B / LLaDA-8B Down L=512..576 (4096x12288): id=21 256x128 swz=0 (-0.73 ms vs swz=1)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
     } else if (N >= 5120 && N <= 8192 && K == 4096) {
       // Qwen3-8B QKV L=512 (6144x4096): id=3 128x128 swz=1 stg=7 (-1.15 ms)
       specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
       specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
     } else if (N == 4096 && K == 4096) {
-      // Qwen3-8B O-proj L=512 (4096x4096): id=21 256x128 swz=0 (-0.47 ms)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
+      // Qwen3-8B / LLaDA-8B O-proj L=512..576 (4096x4096): id=21 256x128 swz=1 (-0.40 ms vs swz=0)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
     } else if (K <= 3072 && N >= 12288 && N <= 19456) {
       // Qwen3.5-4B GDNin (12288/12352x2560) & GU (18432x2560) L=512: id=21 128x128 swz=0
       specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
@@ -165,10 +179,24 @@ static const CachedPlan* get_or_build_plan(
       // Qwen3-8B GU L=2048 (24576x4096): id=3 128x128 swz=1 stg=7 (-1.14 ms)
       specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
       specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
-    } else if (N == 4096 && K == 4096) {
-      // Qwen3-8B O-proj L=2048 (4096x4096): id=3 128x128 swz=1 stg=7 (-2.32 ms)
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
+    } else if (N == 12288 && K == 4096) {
+      // LLaDA-8B QKV B=4/B=8 (12288x4096): id=21 256x128 swz=1
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (N == 4096 && K >= 10000) {
+      // LLaDA-8B / Qwen3-8B Down (4096x12288): id=21 256x128 swz=1 (-1.8 to -4.4 ms vs PyTorch 128x128)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (N == 4608 && K == 3584) {
+      // Dream-7B QKV B=4 (4608x3584, bias): id=3 128x128 swz=1 (-1.5 ms E2E vs PyTorch heuristic)
       specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
+    } else if (N == 3584 && K == 3584) {
+      // Dream-7B O-proj B=4 (3584x3584): id=21 256x128 swz=0
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
+    } else if (N >= 32768 && K == 3584 && M >= 2048) {
+      // Dream-7B GU B=8 (37888x3584): id=21 256x128 swz=1 (-2.1 ms)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (N == 4096 && K == 4096) {
+      // LLaDA-8B / Qwen3-8B O-proj (4096x4096): id=21 256x128 swz=1 (-0.49 to -1.45 ms)
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
     } else if (K <= 3072 && N >= 12288) {
       // Qwen3.5-4B GDNin (12288/12352), GU (18432), Gemma-4 GU (20480) L=2048: id=21 128x128 swz=0 (-0.4 to -2.4 ms)
       specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
@@ -250,7 +278,25 @@ bool prefill_gemm_fp16(
   const int64_t M = x.size(0);
   const int64_t K = x.size(1);
   const int64_t N = w.size(0);
-  const bool mid_m_ok = (M >= 129 && M <= 192 && N >= 12288);
+  // Hand-written BM=64 BN=128 BK=64 Volta HMMA.884 GEMM for non-128-multiple M
+  // (beats F.linear 1.06x-1.45x across LLaDA-8B / Dream-7B B=1 shapes, zero Memset/split-K!).
+  if ((N & 127) == 0 && (K & 63) == 0) {
+    const bool bm64_hit =
+        (M >= 193 && M <= 384 &&
+         ((N == 4096 && K >= 10000) ||
+          (N == 4096 && K == 4096 && M > 256) ||
+          (N == 12288 && K == 4096) ||
+          (N == 24576 && K == 4096) ||
+          (N == 3584 && K == 3584 && M > 256) ||
+          (N == 3584 && K >= 16384 && M > 256))) ||
+        (M > 512 && M <= 640 && N == 4608 && K == 3584);
+    if (bm64_hit) {
+      if (hmma_bm64_gemm_fp16(x, w, bias, y)) return true;
+    }
+  }
+  const bool mid_m_ok =
+      (M >= 129 && M <= 192 && N >= 12288) ||
+      (M >= 193 && M <= 384 && N == 4608 && K == 3584);
   if ((M < 512 && !mid_m_ok) || (N & 7) != 0 || (K & 7) != 0) return false;
   if ((reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) != 0 ||
       (reinterpret_cast<uintptr_t>(w.data_ptr()) & 15) != 0 ||

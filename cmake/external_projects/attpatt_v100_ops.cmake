@@ -17,7 +17,8 @@ set(ATTPATT_V100_OPS_SOURCES
   csrc/attpatt_v100/ops/v100_mla_decode.cu
   csrc/attpatt_v100/ops/v100_sw_prefill.cu
   csrc/attpatt_v100/ops/v100_prefill_gemm.cpp
-  csrc/attpatt_v100/ops/v100_fused_norm_rope.cu)
+  csrc/attpatt_v100/ops/v100_fused_norm_rope.cu
+  csrc/attpatt_v100/ops/v100_dlm_ops.cu)
 
 set_gencode_flags_for_srcs(
   SRCS "${ATTPATT_V100_OPS_SOURCES}"

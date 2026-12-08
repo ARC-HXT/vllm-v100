@@ -220,6 +220,35 @@ class Qwen2Attention(nn.Module):
             prefix=f"{prefix}.attn",
             **attention_kwargs,
         )
+        self._use_sm70_qkv_rope = False
+        self._use_sm70_fused_qk_rope = False
+        if dual_chunk_attention_config is None:
+            from vllm.attpatt_v100 import ops as _v100_ops
+            from vllm.model_executor.layers.rotary_embedding.base import (
+                RotaryEmbedding,
+            )
+
+            _std_rope = (
+                isinstance(self.rotary_emb, RotaryEmbedding)
+                and type(self.rotary_emb).forward_cuda is RotaryEmbedding.forward_cuda
+                and not getattr(self.rotary_emb, "is_mrope", False)
+            )
+            if (
+                not self.qk_norm
+                and self.head_dim == 128
+                and _std_rope
+                and self.rotary_emb.is_neox_style
+                and self.rotary_emb.rotary_dim in (64, 128)
+                and _v100_ops.qkv_rope_inplace_enabled()
+            ):
+                self._use_sm70_qkv_rope = True
+            elif (
+                self.qk_norm
+                and self.head_dim in (64, 128, 256, 512)
+                and _std_rope
+                and _v100_ops.fused_norm_rope_enabled()
+            ):
+                self._use_sm70_fused_qk_rope = True
 
     def forward(
         self,
@@ -227,6 +256,57 @@ class Qwen2Attention(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
+        if (
+            self._use_sm70_qkv_rope
+            and qkv.dtype == torch.float16
+            and qkv.ndim == 2
+            and positions.ndim == 1
+            and positions.dtype == torch.int64
+            and self.rotary_emb.cos_sin_cache.device == qkv.device
+            and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, torch.float16)
+        ):
+            torch.ops._attpatt_v100_ops.qkv_rope_inplace_fp16(
+                qkv,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.q_size,
+                self.kv_size,
+                self.head_dim,
+                self.rotary_emb.rotary_dim,
+                True,
+            )
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            attn_output = self.attn(q, k, v)
+            output, _ = self.o_proj(attn_output)
+            return output
+        if (
+            self._use_sm70_fused_qk_rope
+            and qkv.dtype == torch.float16
+            and qkv.ndim == 2
+            and positions.ndim == 1
+            and positions.dtype == torch.int64
+            and self.rotary_emb.cos_sin_cache.device == qkv.device
+            and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, torch.float16)
+        ):
+            torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.q_size,
+                self.kv_size,
+                self.head_dim,
+                self.rotary_emb.rotary_dim,
+                self.q_norm.variance_epsilon,
+                False,
+                self.rotary_emb.is_neox_style,
+                False,
+            )
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            attn_output = self.attn(q, k, v)
+            output, _ = self.o_proj(attn_output)
+            return output
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         # Apply QK normalization if enabled (before RoPE)

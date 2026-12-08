@@ -2500,6 +2500,21 @@ class VllmConfig:
                 cudagraph_capture_sizes += [
                     size for size in uniform_decode_sizes if size <= max_num_tokens
                 ]
+                # Full-sequence diffusion (LLaDA/Dream) runs prompt + 512-token
+                # canvas (typically 520..640 tokens at B=1) every step; capture
+                # 576 and 640 under default settings instead of falling back to
+                # eager execution.
+                if (
+                    self.model_config.is_full_sequence_diffusion
+                    and not legacy_sizes
+                    and self.compilation_config.prefill_cudagraph_capture_token_sizes
+                    is None
+                    and self.compilation_config.max_prefill_cudagraph_capture_tokens
+                    is None
+                ):
+                    cudagraph_capture_sizes += [
+                        size for size in (576, 640) if size <= max_num_tokens
+                    ]
                 # de-duplicate and sort the sizes
                 cudagraph_capture_sizes = sorted(set(cudagraph_capture_sizes))
 

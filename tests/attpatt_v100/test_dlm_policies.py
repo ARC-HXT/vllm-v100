@@ -635,3 +635,175 @@ def test_dlm_logsumexp_and_topk_fast_paths_match_reference():
     out_tm = DreamTopKMargin().score(inp_dr)
     assert torch.equal(out_tm["x0"], ref_x0_mg)
     assert (out_tm["confidence"] - ref_c_tm).abs().max().item() < 1e-6
+
+
+def test_effective_bytes_per_logit_avoids_spurious_chunking():
+    from vllm.v1.worker.gpu.dlm.builtin_policies import (
+        DreamEntropy,
+        DreamMaskGitPlus,
+        DreamOrigin,
+        DreamTopKMargin,
+        LLaDALowConfidence,
+    )
+    from vllm.v1.worker.gpu.dlm.policy import DlmRequestConfig
+
+    dream_greedy = DlmRequestConfig(
+        gen_length=256,
+        steps=128,
+        block_length=256,
+        policy="dream_maskgit_plus",
+        policy_args={"eps": 1e-3, "alg_temp": None},
+        temperature=0.0,
+        top_p=1.0,
+        top_k=0,
+    )
+    dream_temp = DlmRequestConfig(
+        gen_length=256,
+        steps=128,
+        block_length=256,
+        policy="dream_maskgit_plus",
+        policy_args={"eps": 1e-3, "alg_temp": None},
+        temperature=0.7,
+        top_p=1.0,
+        top_k=0,
+    )
+    dream_topp = DlmRequestConfig(
+        gen_length=256,
+        steps=128,
+        block_length=256,
+        policy="dream_maskgit_plus",
+        policy_args={"eps": 1e-3, "alg_temp": None},
+        temperature=0.0,
+        top_p=0.9,
+        top_k=0,
+    )
+    for pol in (DreamMaskGitPlus(), DreamOrigin(), DreamTopKMargin()):
+        assert pol.effective_bytes_per_logit([dream_greedy]) == 6
+        assert pol.effective_bytes_per_logit([dream_greedy, dream_temp]) == 12
+        assert pol.effective_bytes_per_logit([dream_greedy, dream_topp]) == 40
+    assert DreamEntropy().effective_bytes_per_logit([dream_greedy]) == 12
+    assert DreamEntropy().effective_bytes_per_logit([dream_topp]) == 40
+
+    llada_greedy = DlmRequestConfig(
+        gen_length=256,
+        steps=256,
+        block_length=32,
+        policy="llada_low_confidence",
+        policy_args={"logits_eos_inf": False, "confidence_eos_eot_inf": False},
+        temperature=0.0,
+    )
+    llada_eos = DlmRequestConfig(
+        gen_length=256,
+        steps=256,
+        block_length=32,
+        policy="llada_low_confidence",
+        policy_args={"logits_eos_inf": True, "confidence_eos_eot_inf": False},
+        temperature=0.0,
+    )
+    assert LLaDALowConfidence().effective_bytes_per_logit([llada_greedy]) == 6
+    assert (
+        LLaDALowConfidence().effective_bytes_per_logit([llada_greedy, llada_eos]) == 12
+    )
+
+
+def test_only_scores_masked_and_greedy_argmax_conf_mode():
+    from vllm.v1.worker.gpu.dlm.builtin_policies import (
+        DreamEntropy,
+        DreamMaskGitPlus,
+        DreamOrigin,
+        DreamTopKMargin,
+        LLaDALowConfidence,
+        LLaDARandom,
+    )
+    from vllm.v1.worker.gpu.dlm.policy import DlmRequestConfig
+
+    llada_greedy = DlmRequestConfig(
+        gen_length=256,
+        steps=256,
+        block_length=32,
+        policy="llada_low_confidence",
+        policy_args={"logits_eos_inf": False, "confidence_eos_eot_inf": False},
+        temperature=0.0,
+    )
+    llada_eos = DlmRequestConfig(
+        gen_length=256,
+        steps=256,
+        block_length=32,
+        policy="llada_low_confidence",
+        policy_args={"logits_eos_inf": True, "confidence_eos_eot_inf": False},
+        temperature=0.0,
+    )
+    llada_conf_eos = DlmRequestConfig(
+        gen_length=256,
+        steps=256,
+        block_length=32,
+        policy="llada_low_confidence",
+        policy_args={"logits_eos_inf": False, "confidence_eos_eot_inf": True},
+        temperature=0.0,
+    )
+    llada_temp = DlmRequestConfig(
+        gen_length=256,
+        steps=256,
+        block_length=32,
+        policy="llada_low_confidence",
+        policy_args={"logits_eos_inf": False, "confidence_eos_eot_inf": False},
+        temperature=0.5,
+    )
+    assert LLaDALowConfidence.only_scores_masked is True
+    assert LLaDALowConfidence().greedy_argmax_conf_mode([llada_greedy]) == 0
+    assert (
+        LLaDALowConfidence().greedy_argmax_conf_mode([llada_greedy, llada_eos]) is None
+    )
+    assert LLaDALowConfidence().greedy_argmax_conf_mode([llada_conf_eos]) is None
+    assert LLaDALowConfidence().greedy_argmax_conf_mode([llada_temp]) is None
+    assert LLaDARandom().greedy_argmax_conf_mode([llada_greedy]) is None
+
+    dream_greedy = DlmRequestConfig(
+        gen_length=256,
+        steps=128,
+        block_length=256,
+        policy="dream_maskgit_plus",
+        policy_args={"eps": 1e-3, "alg_temp": None},
+        temperature=0.0,
+        top_p=1.0,
+        top_k=0,
+    )
+    dream_topp = DlmRequestConfig(
+        gen_length=256,
+        steps=128,
+        block_length=256,
+        policy="dream_maskgit_plus",
+        policy_args={"eps": 1e-3, "alg_temp": None},
+        temperature=0.0,
+        top_p=0.95,
+        top_k=0,
+    )
+    dream_topk = DlmRequestConfig(
+        gen_length=256,
+        steps=128,
+        block_length=256,
+        policy="dream_maskgit_plus",
+        policy_args={"eps": 1e-3, "alg_temp": None},
+        temperature=0.0,
+        top_p=1.0,
+        top_k=50,
+    )
+    dream_temp = DlmRequestConfig(
+        gen_length=256,
+        steps=128,
+        block_length=256,
+        policy="dream_maskgit_plus",
+        policy_args={"eps": 1e-3, "alg_temp": None},
+        temperature=0.2,
+        top_p=1.0,
+        top_k=0,
+    )
+    assert DreamMaskGitPlus.only_scores_masked is True
+    assert DreamMaskGitPlus().greedy_argmax_conf_mode([dream_greedy]) == 0
+    assert DreamOrigin().greedy_argmax_conf_mode([dream_greedy]) == 0
+    assert DreamTopKMargin().greedy_argmax_conf_mode([dream_greedy]) == 1
+    assert DreamEntropy().greedy_argmax_conf_mode([dream_greedy]) is None
+    for pol in (DreamMaskGitPlus(), DreamOrigin(), DreamTopKMargin()):
+        assert pol.greedy_argmax_conf_mode([dream_greedy, dream_topp]) is None
+        assert pol.greedy_argmax_conf_mode([dream_greedy, dream_topk]) is None
+        assert pol.greedy_argmax_conf_mode([dream_greedy, dream_temp]) is None

@@ -36,6 +36,7 @@ bool prefill_gemm_fp16(
     const c10::optional<at::Tensor>& bias,
     at::Tensor& y);
 at::Tensor fused_act_and_mul_fp16(const at::Tensor& x, int64_t act_type);
+bool hmma_bm64_gu_silu_fp16(const at::Tensor& x, const at::Tensor& w, at::Tensor& y);
 
 __device__ __forceinline__ float sg_silu_f32(float g) {
   return g / (1.0f + expf(-g));
@@ -5401,8 +5402,16 @@ at::Tensor fused_gate_up_act_mul_fp16(
     return y;
   }
 
-  // M > 32 (or unaligned): compute gate_up via skinny_gemm / prefill_gemm / cuBLAS + fused_act_and_mul_fp16!
+  // M > 32 (or unaligned): try Wave-2 fused GateUp+SiLU*Mul (zero [M, 2*D] HBM temp!)
+  // for non-128-multiple M in [193, 384] (64x256x32) and large M >= 448 (128x256x32 / 128x128x32).
   at::Tensor x2 = x_c.view({M, K});
+  if (fast_aligned && act_type == 0 && ((M >= 193 && M <= 384) || M >= 448) &&
+      D >= 8192 && (D & 63) == 0 && (K & 31) == 0) {
+    at::Tensor act_out = at::empty({M, D}, x.options());
+    if (hmma_bm64_gu_silu_fp16(x2, w, act_out)) {
+      return act_out.view(out_sizes);
+    }
+  }
   at::Tensor gate_up = at::empty({M, two_d}, x.options());
   bool done = false;
   if (fast_aligned && M <= 128 && two_d >= 64 && K >= 256 && two_d * K >= 131072LL) {

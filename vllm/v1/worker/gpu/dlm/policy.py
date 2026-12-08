@@ -154,8 +154,30 @@ class UnmaskPolicy(ABC):
     families: ClassVar[tuple[str, ...] | None] = None
     # Pass the final-norm hidden states of the canvas rows to ``score``.
     needs_hidden_states: ClassVar[bool] = False
+    # True when ``select`` only reads ``x0`` / ``confidence`` at masked
+    # positions (never remasks or rewrites revealed tokens), allowing the
+    # sampler to skip lm_head projection on already-revealed rows when neither
+    # logprobs nor trajectory tracing is requested.
+    only_scores_masked: ClassVar[bool] = False
     # Peak transient bytes per logit element in ``score`` (sizes row chunks).
     bytes_per_logit: ClassVar[int] = 16
+
+    def greedy_argmax_conf_mode(
+        self, configs: list[DlmRequestConfig]
+    ) -> int | None:
+        """Return 0 (p1) or 1 (p1 - p2) when ``score`` reduces purely to
+        unmodified greedy argmax + softmax confidence over raw logits; else
+        None."""
+        return None
+
+    def effective_bytes_per_logit(self, configs: list[DlmRequestConfig]) -> int:
+        """Peak transient bytes per logit for this specific batch of configs.
+
+        Policies whose greedy / no-sort fast paths avoid allocating full-vocab
+        probability or sort buffers can override this to avoid unnecessary
+        lm_head row chunking.
+        """
+        return self.bytes_per_logit
 
     def validate(self, args: dict[str, Any], config: DlmRequestConfig) -> None:
         """Check (and fill defaults into) ``args`` at admission (frontend)."""

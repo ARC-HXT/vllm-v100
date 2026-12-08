@@ -696,6 +696,11 @@ class TritonAttentionImpl(AttentionImpl):
         self._attpatt_sw_en = (
             _attpatt_ops_mod is not None and _attpatt_ops_mod.sw_prefill_enabled()
         )
+        self._attpatt_bidir_d128 = (
+            _attpatt_ops_mod is not None
+            and self.head_size == 128
+            and _attpatt_ops_mod.bidir_attn_d128_enabled()
+        )
         self._kv_view_cache: (
             tuple[torch.Tensor, int, tuple[int, ...], torch.Tensor, torch.Tensor] | None
         ) = None
@@ -1052,13 +1057,10 @@ class TritonAttentionImpl(AttentionImpl):
 
         # Use encoder-specific metadata for sequence information
         query_start_loc = attn_metadata.query_start_loc
-        # No KV cache: K/V length is the query length, not seq_lens.
-        seq_lens = query_start_loc[1:] - query_start_loc[:-1]
         max_query_len = attn_metadata.max_query_len
 
         if (
-            _attpatt_encoder_prefill is not None
-            and query.dtype == torch.float16
+            query.dtype == torch.float16
             and key.dtype == torch.float16
             and value.dtype == torch.float16
         ):
@@ -1074,25 +1076,61 @@ class TritonAttentionImpl(AttentionImpl):
                     sinks=self.sinks is not None,
                     chunk_lookback=self.chunk_lookback,
                 )
-            qsl_cpu = getattr(attn_metadata, "attpatt_qsl_cpu", None)
-            if (
-                enc_ok
-                and qsl_cpu is not None
-                and _attpatt_dispatch.encoder_prefill_kernel(
-                    head_dim=query.shape[2], max_query_len=max_query_len
-                )
-                == "cutlass"
-            ):
-                _attpatt_encoder_prefill(
-                    query,
-                    key,
-                    value,
-                    output,
-                    qsl_cpu,
-                    qsl_cpu.shape[0] - 1,
-                    self.scale,
-                )
-                return output
+            if enc_ok:
+                if (
+                    self._attpatt_bidir_d128
+                    and query.is_cuda
+                    and query.stride(2) == 1
+                    and key.stride(2) == 1
+                    and value.stride(2) == 1
+                    and output.stride(2) == 1
+                    and (
+                        (
+                            query.stride(0)
+                            | query.stride(1)
+                            | key.stride(0)
+                            | key.stride(1)
+                            | value.stride(0)
+                            | value.stride(1)
+                            | output.stride(0)
+                            | output.stride(1)
+                        )
+                        & 7
+                    )
+                    == 0
+                ):
+                    _attpatt_ops_mod.bidir_attn_d128(
+                        query,
+                        key,
+                        value,
+                        output,
+                        query_start_loc,
+                        max_query_len,
+                        self.scale,
+                    )
+                    return output
+                if _attpatt_encoder_prefill is not None:
+                    qsl_cpu = getattr(attn_metadata, "attpatt_qsl_cpu", None)
+                    if (
+                        qsl_cpu is not None
+                        and _attpatt_dispatch.encoder_prefill_kernel(
+                            head_dim=query.shape[2], max_query_len=max_query_len
+                        )
+                        == "cutlass"
+                    ):
+                        _attpatt_encoder_prefill(
+                            query,
+                            key,
+                            value,
+                            output,
+                            qsl_cpu,
+                            qsl_cpu.shape[0] - 1,
+                            self.scale,
+                        )
+                        return output
+
+        # No KV cache: K/V length is the query length, not seq_lens.
+        seq_lens = query_start_loc[1:] - query_start_loc[:-1]
 
         # Call flash attention directly on Q, K, V tensors
         context_attention_fwd(

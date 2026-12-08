@@ -47,6 +47,11 @@ _gdn_ws_f32: dict[int, torch.Tensor] = {}
 _gdn_dec_ws_f32: dict[int, torch.Tensor] = {}
 _gdn_dec_done_i32: dict[int, torch.Tensor] = {}
 _mla_ws_f32: dict[int, torch.Tensor] = {}
+_dlm_lm_hidden_f16: dict[int, torch.Tensor] = {}
+_dlm_lm_src_i64: dict[int, torch.Tensor] = {}
+_dlm_lm_flat_i64: dict[int, torch.Tensor] = {}
+_dlm_lm_logits_f32: dict[int, torch.Tensor] = {}
+_dlm_lm_cnt_i32: dict[int, torch.Tensor] = {}
 _attn_locked: set[int] = set()
 _sm70_cache: dict[int, bool] = {}
 _has_prefill_gemm: bool | None = None
@@ -54,6 +59,10 @@ _has_gdn_prefill_full: bool | None = None
 _has_gdn_prefill_full_norm: bool | None = None
 _has_qk_rmsnorm_rope_gate: bool | None = None
 _has_sigmoid_gate_mul: bool | None = None
+_has_bidir_attn_d128: bool | None = None
+_has_dlm_argmax_conf: bool | None = None
+_has_dlm_masked_lm_head: bool | None = None
+_has_qkv_rope_inplace: bool | None = None
 _ORIG_GET_DEV_CAP = torch.cuda.get_device_capability
 _ORIG_CUDA_IS_AVAIL = torch.cuda.is_available
 _cuda_avail_cache: bool | None = None
@@ -1157,9 +1166,25 @@ def prefill_gemm_eligible(M: int, N: int, K: int) -> bool:
     """Exact pure-Python match of v100_prefill_gemm.cpp V8.2 rules; avoids wasted torch.empty() on fallback shapes."""
     if (N & 7) != 0 or (K & 7) != 0:
         return False
+    if (N & 127) == 0 and (K & 63) == 0:
+        if 193 <= M <= 384 and (
+            (N == 4096 and K >= 10000)
+            or (N == 4096 and K == 4096 and M > 256)
+            or (N == 12288 and K == 4096)
+            or (N == 24576 and K == 4096)
+            or (N == 3584 and K == 3584 and M > 256)
+            or (N == 3584 and K >= 16384 and M > 256)
+        ):
+            return True
+        if 512 < M <= 640 and N == 4608 and K == 3584:
+            return True
     if M < 512:
-        return 129 <= M <= 192 and N >= 12288
+        return (129 <= M <= 192 and N >= 12288) or (
+            193 <= M <= 384 and N == 4608 and K == 3584
+        )
     if M < 1024:
+        if N == 12288 and K == 4096:
+            return True
         if N == 4096 and (K >= 10000 or K == 4096):
             return True
         if 5120 <= N <= 8192 and K == 4096:
@@ -1168,7 +1193,15 @@ def prefill_gemm_eligible(M: int, N: int, K: int) -> bool:
             return True
         return False
     if M < 3072:
-        if K == 4096 and (N >= 20480 or N == 4096):
+        if K == 4096 and (N >= 20480 or N == 12288 or N == 4096):
+            return True
+        if N == 4096 and K >= 10000:
+            return True
+        if N == 4608 and K == 3584:
+            return True
+        if N == 3584 and K == 3584:
+            return True
+        if N >= 32768 and K == 3584 and M >= 2048:
             return True
         if K <= 3072 and (N >= 12288 or (3072 <= N <= 4096)):
             return True
@@ -1449,6 +1482,185 @@ def mla_decode(
     return out, lse
 
 
+def bidir_attn_d128_enabled(device=None) -> bool:
+    """True when SM70 Volta HMMA.884 bidirectional attention (D=128) is enabled."""
+    global _has_bidir_attn_d128
+    if os.environ.get("ATTPATT_V100_BIDIR_ATTN", "1") == "0":
+        return False
+    if not (is_sm70(device) and available()):
+        return False
+    if _has_bidir_attn_d128 is None:
+        _has_bidir_attn_d128 = hasattr(
+            torch.ops._attpatt_v100_ops, "bidir_attn_d128_fp16"
+        )
+    return _has_bidir_attn_d128
+
+
+def bidir_attn_d128(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    output: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    scale: float,
+) -> torch.Tensor:
+    """Volta HMMA.884 varlen bidirectional attention (D=128, MHA+GQA, CG-safe)."""
+    if _loaded is None:
+        available()
+    if cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_contiguous():
+        cu_seqlens = cu_seqlens.to(torch.int32).contiguous()
+    torch.ops._attpatt_v100_ops.bidir_attn_d128_fp16(
+        query, key, value, output, cu_seqlens, int(max_seqlen), float(scale)
+    )
+    return output
+
+
+def dlm_argmax_conf_enabled(device=None) -> bool:
+    """True when SM70 single-pass FP32 DLM argmax+confidence kernel is enabled."""
+    global _has_dlm_argmax_conf
+    if os.environ.get("ATTPATT_V100_DLM_SCORE", "1") == "0":
+        return False
+    if not (is_sm70(device) and available()):
+        return False
+    if _has_dlm_argmax_conf is None:
+        _has_dlm_argmax_conf = hasattr(torch.ops._attpatt_v100_ops, "dlm_argmax_conf")
+    return _has_dlm_argmax_conf
+
+
+def dlm_argmax_conf(
+    logits: torch.Tensor, mode: int = 0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass FP32 lowest-index argmax + online softmax confidence."""
+    if _loaded is None:
+        available()
+    if logits.stride(1) != 1:
+        logits = logits.contiguous()
+    return torch.ops._attpatt_v100_ops.dlm_argmax_conf(logits, int(mode))
+
+
+def dlm_masked_lm_head_enabled(device=None) -> bool:
+    """True when SM70 zero-host-sync masked-row lm_head + argmax_conf is enabled."""
+    global _has_dlm_masked_lm_head
+    if (
+        os.environ.get("ATTPATT_V100_DLM_MASKED_LM_HEAD", "1") == "0"
+        or os.environ.get("ATTPATT_V100_DLM_SCORE", "1") == "0"
+    ):
+        return False
+    if not (is_sm70(device) and available()):
+        return False
+    if _has_dlm_masked_lm_head is None:
+        _has_dlm_masked_lm_head = hasattr(
+            torch.ops._attpatt_v100_ops, "dlm_masked_lm_head_argmax_conf"
+        )
+    return _has_dlm_masked_lm_head
+
+
+def _reserve_dlm_lm_head_scratch(
+    device, max_rows: int, K: int, V: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    i = _dev_idx(device)
+    dev = torch.device("cuda", i)
+    cg_err = "attpatt V100 DLM lm_head scratch resized during CUDA graph capture"
+    need_h = max(1, max_rows) * K
+    h_buf = _dlm_lm_hidden_f16.get(i)
+    if h_buf is None or h_buf.numel() < need_h:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(cg_err)
+        h_buf = torch.empty(need_h, dtype=torch.float16, device=dev)
+        _dlm_lm_hidden_f16[i] = h_buf
+
+    need_r = max(1, max_rows)
+    src_buf = _dlm_lm_src_i64.get(i)
+    if src_buf is None or src_buf.numel() < need_r:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(cg_err)
+        src_buf = torch.empty(need_r, dtype=torch.int64, device=dev)
+        _dlm_lm_src_i64[i] = src_buf
+
+    flat_buf = _dlm_lm_flat_i64.get(i)
+    if flat_buf is None or flat_buf.numel() < need_r:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(cg_err)
+        flat_buf = torch.empty(need_r, dtype=torch.int64, device=dev)
+        _dlm_lm_flat_i64[i] = flat_buf
+
+    need_l = max(1, max_rows) * V
+    l_buf = _dlm_lm_logits_f32.get(i)
+    if l_buf is None or l_buf.numel() < need_l:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(cg_err)
+        l_buf = torch.empty(need_l, dtype=torch.float32, device=dev)
+        _dlm_lm_logits_f32[i] = l_buf
+
+    cnt_buf = _dlm_lm_cnt_i32.get(i)
+    if cnt_buf is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(cg_err)
+        cnt_buf = torch.empty(1, dtype=torch.int32, device=dev)
+        _dlm_lm_cnt_i32[i] = cnt_buf
+    return h_buf, src_buf, flat_buf, l_buf, cnt_buf
+
+
+def dlm_masked_lm_head_argmax_conf(
+    hidden_states: torch.Tensor,
+    hidden_rows: torch.Tensor,
+    flat_idx: torch.Tensor,
+    is_masked_flat: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    x0_flat: torch.Tensor,
+    conf_flat: torch.Tensor,
+    org_vocab_size: int,
+    mode: int = 0,
+) -> None:
+    """Zero-host-sync masked-row compaction + FP16->FP32 lm_head + argmax_conf."""
+    if _loaded is None:
+        available()
+    n = hidden_rows.numel()
+    if n == 0:
+        return
+    if not hidden_rows.is_contiguous():
+        hidden_rows = hidden_rows.contiguous()
+    if not flat_idx.is_contiguous():
+        flat_idx = flat_idx.contiguous()
+    if not is_masked_flat.is_contiguous():
+        is_masked_flat = is_masked_flat.contiguous()
+    v, k = lm_head_weight.shape
+    h_buf, src_buf, flat_buf, l_buf, cnt_buf = _reserve_dlm_lm_head_scratch(
+        hidden_states.device, n, k, v
+    )
+    torch.ops._attpatt_v100_ops.dlm_masked_lm_head_argmax_conf(
+        hidden_states,
+        hidden_rows,
+        flat_idx,
+        is_masked_flat,
+        lm_head_weight,
+        x0_flat,
+        conf_flat,
+        h_buf,
+        src_buf,
+        flat_buf,
+        l_buf,
+        cnt_buf,
+        int(org_vocab_size),
+        int(mode),
+    )
+
+
+def qkv_rope_inplace_enabled(device=None) -> bool:
+    """True when SM70 zero-SMEM in-place QKV NeoX RoPE is enabled."""
+    global _has_qkv_rope_inplace
+    if os.environ.get("ATTPATT_V100_FUSED_NORM_ROPE", "1") == "0":
+        return False
+    if not (is_sm70(device) and available()):
+        return False
+    if _has_qkv_rope_inplace is None:
+        _has_qkv_rope_inplace = hasattr(
+            torch.ops._attpatt_v100_ops, "qkv_rope_inplace_fp16"
+        )
+    return _has_qkv_rope_inplace
+
+
 def _reset_for_tests() -> None:
     _moe_scratch_i32.clear()
     _gemm_ws_f32.clear()
@@ -1458,5 +1670,10 @@ def _reset_for_tests() -> None:
     _gdn_dec_ws_f32.clear()
     _gdn_dec_done_i32.clear()
     _mla_ws_f32.clear()
+    _dlm_lm_hidden_f16.clear()
+    _dlm_lm_src_i64.clear()
+    _dlm_lm_flat_i64.clear()
+    _dlm_lm_logits_f32.clear()
+    _dlm_lm_cnt_i32.clear()
     _attn_locked.clear()
     _retired.clear()

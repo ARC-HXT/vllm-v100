@@ -37,6 +37,7 @@ from vllm.v1.worker.gpu.dlm.policy import (
     UnmaskPolicy,
     get_unmask_policy_cls,
 )
+from vllm.v1.worker.gpu.dlm.score import dlm_masked_lm_head_argmax_conf
 from vllm.v1.worker.gpu.dlm.trace import (
     FLAG_REMASKED,
     FLAG_REVEALED,
@@ -393,19 +394,58 @@ class FullSeqDiffusionSampler:
 
         seeds = self.sampling_states.seeds.gpu
         temperature = self.temperature
-        bytes_per_logit = policy.bytes_per_logit
+        bytes_per_logit = policy.effective_bytes_per_logit(configs)
         if trace_topk >= 0:
             bytes_per_logit += _TRACE_BYTES_PER_LOGIT
         if num_logprobs >= 0:
             bytes_per_logit += _LOGPROBS_BYTES_PER_LOGIT
         chunk = max(1, _CHUNK_BYTES // (self.vocab_size * bytes_per_logit))
         logits_mode = self.logprobs_mode.endswith("logits")
+        fast_masked_mode = (
+            policy.greedy_argmax_conf_mode(configs)
+            if (
+                policy.only_scores_masked
+                and not policy.needs_hidden_states
+                and num_logprobs < 0
+                and not traced.any()
+            )
+            else None
+        )
+        fast_lm_head = (
+            self._get_fast_lm_head(compute_logits)
+            if fast_masked_mode is not None
+            else None
+        )
         for start in range(0, total, chunk):
             end = min(start + chunk, total)
             rows = slice(start, end)
+            chunk_req = row_req_t[rows]
+            flat = chunk_req * width + row_pos_t[rows]
+            if (
+                fast_lm_head is not None
+                and fast_masked_mode is not None
+                and end > start
+                and hidden_states.is_cuda
+                and hidden_states.ndim == 2
+                and hidden_states.stride(1) == 1
+                and hidden_states.dtype == fast_lm_head[0].dtype
+                and dlm_masked_lm_head_argmax_conf(
+                    hidden_states,
+                    hidden_rows_t[rows],
+                    flat,
+                    is_masked.view(-1),
+                    fast_lm_head[0],
+                    x0.view(-1),
+                    confidence.view(-1),
+                    fast_lm_head[1],
+                    mode=fast_masked_mode,
+                )
+            ):
+                continue
             hr_np = hidden_rows[rows]
-            # Zero-copy slice when the chunk's hidden rows are contiguous (always true for
-            # single-request steps and contiguous blocks), avoiding a GPU gather copy.
+            # Zero-copy slice when the chunk's hidden rows are contiguous
+            # (always true for single-request steps and contiguous blocks),
+            # avoiding a GPU gather copy.
             if (
                 end > start
                 and int(hr_np[-1] - hr_np[0]) == end - start - 1
@@ -416,10 +456,9 @@ class FullSeqDiffusionSampler:
                 hidden = hidden_states[h_lo:h_hi]
                 policy_hidden = None
                 if policy.needs_hidden_states:
+                    sh = self.logits_shift
                     policy_hidden = (
-                        hidden_states[h_lo + self.logits_shift : h_hi + self.logits_shift]
-                        if self.logits_shift
-                        else hidden
+                        hidden_states[h_lo + sh : h_hi + sh] if sh else hidden
                     )
             else:
                 hidden = hidden_states[hidden_rows_t[rows]]
@@ -432,8 +471,6 @@ class FullSeqDiffusionSampler:
                         else hidden
                     )
             logits = compute_logits(hidden)
-            chunk_req = row_req_t[rows]
-            flat = chunk_req * width + row_pos_t[rows]
             current = canvas.view(-1)[flat]
             out = policy.score(
                 DlmScoreInputs(
@@ -545,6 +582,61 @@ class FullSeqDiffusionSampler:
                     rows_out, (0, out_width - rows_out.shape[1])
                 )
             sampled.index_copy_(0, batch_idx_t, rows_out)
+
+    def _get_fast_lm_head(
+        self,
+        compute_logits: Callable[[torch.Tensor], torch.Tensor],
+    ) -> tuple[torch.Tensor, int] | None:
+        """Return (lm_head.weight, org_vocab_size) when compute_logits reduces
+        directly to an unquantized single-rank fp32-accumulated linear head
+        with no bias, scaling, soft-cap, or LoRA; else None."""
+        model = getattr(self.model_state, "model", None)
+        if model is None:
+            return None
+        if (
+            getattr(compute_logits, "__self__", None) is not model
+            or getattr(compute_logits, "__name__", None) != "compute_logits"
+        ):
+            return None
+        lm_head = getattr(model, "lm_head", None)
+        lp = getattr(model, "logits_processor", None)
+        if lm_head is None or lp is None:
+            return None
+        if getattr(lm_head, "tp_size", 2) != 1:
+            return None
+        if getattr(lm_head, "bias", None) is not None:
+            return None
+        if getattr(lm_head, "punica_wrapper", None) is not None:
+            return None
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+        from vllm.model_executor.layers.logits_processor import LogitsProcessor
+        from vllm.model_executor.layers.vocab_parallel_embedding import (
+            UnquantizedEmbeddingMethod,
+        )
+
+        if type(lp) is not LogitsProcessor:
+            return None
+        if not isinstance(
+            getattr(lm_head, "quant_method", None),
+            (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
+        ):
+            return None
+        if (
+            lp.logits_as_input
+            or lp.soft_cap is not None
+            or lp.scale != 1.0
+            or lp.head_dtype != torch.float32
+        ):
+            return None
+        w = getattr(lm_head, "weight", None)
+        if not isinstance(w, torch.Tensor) or not w.is_cuda or w.ndim != 2:
+            return None
+        if w.dtype not in (torch.float16, torch.bfloat16) or not w.is_contiguous():
+            return None
+        org_vocab_size = int(lp.org_vocab_size)
+        if org_vocab_size <= 0 or org_vocab_size > w.shape[0]:
+            return None
+        return w, org_vocab_size
 
     def _stash_logprobs(
         self,

@@ -306,6 +306,45 @@ void mla_decode_fp16(
     int64_t window,
     int64_t num_kv_splits);
 
+void bidir_attn_d128_fp16(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    at::Tensor& out,
+    const at::Tensor& cu_seqlens,
+    int64_t max_seqlen,
+    double scale);
+
+std::tuple<at::Tensor, at::Tensor> dlm_argmax_conf(
+    const at::Tensor& logits,
+    int64_t mode);
+
+void dlm_masked_lm_head_argmax_conf(
+    const at::Tensor& hidden_states,
+    const at::Tensor& hidden_rows,
+    const at::Tensor& flat_idx,
+    const at::Tensor& is_masked_flat,
+    const at::Tensor& lm_head_weight,
+    at::Tensor& x0_flat,
+    at::Tensor& conf_flat,
+    at::Tensor& compact_hidden,
+    at::Tensor& compact_src,
+    at::Tensor& compact_flat,
+    at::Tensor& logits_ws,
+    at::Tensor& d_num_masked,
+    int64_t org_vocab_size,
+    int64_t mode);
+
+void qkv_rope_inplace_fp16(
+    at::Tensor& qkv,
+    const at::Tensor& positions,
+    const at::Tensor& cos_sin_cache,
+    int64_t q_size,
+    int64_t kv_size,
+    int64_t head_dim,
+    int64_t rotary_dim,
+    bool is_neox);
+
 inline at::Tensor rmsnorm_fp16_meta(
     const at::Tensor& x, const at::Tensor&, double, bool) {
   return at::empty_like(x);
@@ -377,6 +416,27 @@ inline at::Tensor fused_sigmoid_gate_mul_fp16_meta(
     const at::Tensor& x, const at::Tensor&) {
   return at::empty_like(x);
 }
+
+inline void bidir_attn_d128_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&,
+    const at::Tensor&, int64_t, double) {}
+
+inline std::tuple<at::Tensor, at::Tensor> dlm_argmax_conf_meta(
+    const at::Tensor& logits, int64_t) {
+  auto n = logits.sym_size(0);
+  auto idx = at::empty_symint({n}, logits.options().dtype(torch::kInt64));
+  auto conf = at::empty_symint({n}, logits.options().dtype(torch::kFloat32));
+  return {idx, conf};
+}
+
+inline void dlm_masked_lm_head_argmax_conf_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+    at::Tensor&, at::Tensor&, at::Tensor&, int64_t, int64_t) {}
+
+inline void qkv_rope_inplace_fp16_meta(
+    at::Tensor&, const at::Tensor&, const at::Tensor&,
+    int64_t, int64_t, int64_t, int64_t, bool) {}
 
 }  // namespace attpatt_v100
 
@@ -478,6 +538,20 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "-> (Tensor, Tensor, Tensor)");
   m.def(
       "fused_sigmoid_gate_mul_fp16(Tensor x, Tensor gate) -> Tensor");
+  m.def(
+      "bidir_attn_d128_fp16(Tensor q, Tensor k, Tensor v, Tensor(a!) out, "
+      "Tensor cu_seqlens, int max_seqlen, float scale) -> ()");
+  m.def(
+      "dlm_argmax_conf(Tensor logits, int mode) -> (Tensor, Tensor)");
+  m.def(
+      "dlm_masked_lm_head_argmax_conf(Tensor hidden_states, Tensor hidden_rows, "
+      "Tensor flat_idx, Tensor is_masked_flat, Tensor lm_head_weight, "
+      "Tensor(a!) x0_flat, Tensor(b!) conf_flat, Tensor(c!) compact_hidden, "
+      "Tensor(d!) compact_src, Tensor(e!) compact_flat, Tensor(f!) logits_ws, "
+      "Tensor(g!) d_num_masked, int org_vocab_size, int mode) -> ()");
+  m.def(
+      "qkv_rope_inplace_fp16(Tensor(a!) qkv, Tensor positions, Tensor cos_sin_cache, "
+      "int q_size, int kv_size, int head_dim, int rotary_dim, bool is_neox) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
@@ -506,6 +580,10 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
   m.impl("reshape_and_cache_fp16", &attpatt_v100::reshape_and_cache_fp16);
   m.impl("fused_qk_rmsnorm_rope_gate_fp16", &attpatt_v100::fused_qk_rmsnorm_rope_gate_fp16);
   m.impl("fused_sigmoid_gate_mul_fp16", &attpatt_v100::fused_sigmoid_gate_mul_fp16);
+  m.impl("bidir_attn_d128_fp16", &attpatt_v100::bidir_attn_d128_fp16);
+  m.impl("dlm_argmax_conf", &attpatt_v100::dlm_argmax_conf);
+  m.impl("dlm_masked_lm_head_argmax_conf", &attpatt_v100::dlm_masked_lm_head_argmax_conf);
+  m.impl("qkv_rope_inplace_fp16", &attpatt_v100::qkv_rope_inplace_fp16);
 }
 
 TORCH_LIBRARY_IMPL(_attpatt_v100_ops, Meta, m) {
@@ -522,6 +600,10 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, Meta, m) {
   m.impl("reshape_and_cache_fp16", &attpatt_v100::reshape_and_cache_fp16_meta);
   m.impl("fused_qk_rmsnorm_rope_gate_fp16", &attpatt_v100::fused_qk_rmsnorm_rope_gate_fp16_meta);
   m.impl("fused_sigmoid_gate_mul_fp16", &attpatt_v100::fused_sigmoid_gate_mul_fp16_meta);
+  m.impl("bidir_attn_d128_fp16", &attpatt_v100::bidir_attn_d128_fp16_meta);
+  m.impl("dlm_argmax_conf", &attpatt_v100::dlm_argmax_conf_meta);
+  m.impl("dlm_masked_lm_head_argmax_conf", &attpatt_v100::dlm_masked_lm_head_argmax_conf_meta);
+  m.impl("qkv_rope_inplace_fp16", &attpatt_v100::qkv_rope_inplace_fp16_meta);
 }
 
 #ifdef ATTPATT_V100_CMAKE_EXT

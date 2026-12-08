@@ -4,6 +4,8 @@ import pytest
 
 from vllm.attpatt_v100 import ops
 
+pytestmark = pytest.mark.cpu
+
 
 def test_moe_eligible_accepts_decode_prefill_and_ep_fp16_silu():
     assert ops.moe_eligible(
@@ -93,3 +95,31 @@ def test_decode_attn_route_auto_splits_fma_and_hmma():
 def test_decode_attn_scratch_sizing():
     n = ops.decode_attn_scratch_floats(max_rows=64, num_q_heads=4, head_dim=256, num_kv_heads=1)
     assert n >= (512 + 64) * 4 * 258 + 2 * 64
+
+
+def test_prefill_gemm_eligible_dlm_shapes():
+    # BM=64 Volta HMMA fast path for non-128-multiple M (LLaDA & Dream B=1)
+    assert ops.prefill_gemm_eligible(312, 12288, 4096)
+    assert ops.prefill_gemm_eligible(312, 4096, 4096)
+    assert ops.prefill_gemm_eligible(312, 24576, 4096)
+    assert ops.prefill_gemm_eligible(312, 4096, 12288)
+    assert ops.prefill_gemm_eligible(319, 3584, 3584)
+    assert ops.prefill_gemm_eligible(319, 3584, 18944)
+    assert ops.prefill_gemm_eligible(576, 4608, 3584)
+    # 300W-TDP cuBLASLt wins for Dream & LLaDA across B=1..B=8
+    assert ops.prefill_gemm_eligible(320, 4608, 3584)
+    assert ops.prefill_gemm_eligible(568, 12288, 4096)
+    assert ops.prefill_gemm_eligible(576, 12288, 4096)
+    assert ops.prefill_gemm_eligible(1248, 12288, 4096)
+    assert ops.prefill_gemm_eligible(1248, 4096, 12288)
+    assert ops.prefill_gemm_eligible(2272, 12288, 4096)
+    assert ops.prefill_gemm_eligible(2272, 4096, 4096)
+    assert ops.prefill_gemm_eligible(2272, 4096, 12288)
+    assert ops.prefill_gemm_eligible(2496, 4096, 12288)
+    assert ops.prefill_gemm_eligible(1276, 4608, 3584)
+    assert ops.prefill_gemm_eligible(1276, 3584, 3584)
+    assert ops.prefill_gemm_eligible(2552, 37888, 3584)
+    # Non-winning (Dream Down B=4 uses native cuBLAS) or unaligned stay False
+    assert not ops.prefill_gemm_eligible(1276, 3584, 18944)
+    assert not ops.prefill_gemm_eligible(256, 4096, 4096)
+    assert not ops.prefill_gemm_eligible(312, 4092, 4096)

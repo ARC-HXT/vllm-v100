@@ -35,6 +35,7 @@ from vllm.v1.worker.gpu.dlm.policy import (
     hash_uniform,
     register_unmask_policy,
 )
+from vllm.v1.worker.gpu.dlm.score import dlm_argmax_conf
 
 # Token ids hard-coded in the official LLaDA generate.py (:174, :178).
 LLADA_EOS_ID = 126081
@@ -71,9 +72,33 @@ def _row_flags(x: DlmScoreInputs, values: list[Any]) -> np.ndarray:
 class LLaDAPolicy(UnmaskPolicy):
     families: ClassVar[tuple[str, ...]] = ("llada",)
     remasking: ClassVar[str]
+    only_scores_masked: ClassVar[bool] = True
     bytes_per_logit = 12  # logits + softmax + slack
 
     _BOOL_ARGS = ("logits_eos_inf", "confidence_eos_eot_inf")
+
+    def greedy_argmax_conf_mode(
+        self, configs: list[DlmRequestConfig]
+    ) -> int | None:
+        if self.remasking == "low_confidence" and all(
+            c.temperature == 0.0
+            and not c.policy_args.get("logits_eos_inf", False)
+            and not c.policy_args.get("confidence_eos_eot_inf", False)
+            for c in configs
+        ):
+            return 0
+        return None
+
+    def effective_bytes_per_logit(self, configs: list[DlmRequestConfig]) -> int:
+        if all(
+            c.temperature == 0.0
+            and not c.policy_args.get("logits_eos_inf", False)
+            and not c.policy_args.get("confidence_eos_eot_inf", False)
+            for c in configs
+        ):
+            # Greedy single-pass scoring allocates only the [N, V] fp32 logits buffer.
+            return 6
+        return self.bytes_per_logit
 
     def validate(self, args: dict[str, Any], config: DlmRequestConfig) -> None:
         unknown = set(args) - set(self._BOOL_ARGS)
@@ -107,6 +132,16 @@ class LLaDAPolicy(UnmaskPolicy):
 
         eos_inf = [c.policy_args["logits_eos_inf"] for c in cfgs]
         conf_eos = [c.policy_args["confidence_eos_eot_inf"] for c in cfgs]
+        if (
+            self.remasking == "low_confidence"
+            and all(greedy)
+            and not any(eos_inf)
+            and not any(conf_eos)
+        ):
+            # Single-pass pure-FP32 argmax + softmax[x0] (1 HBM pass on V100 & SM80+).
+            x0, confidence = dlm_argmax_conf(logits, mode=0)
+            return {"x0": x0, "confidence": confidence}
+
         if any(eos_inf) or any(conf_eos):
             # The official code edits logits in place; the engine still
             # needs the raw ones (logprobs, trajectory).
@@ -155,8 +190,8 @@ class LLaDAPolicy(UnmaskPolicy):
             )
 
         if self.remasking == "low_confidence":
-            # generate.py:180-183: softmax(logits)[x0] = exp(logits[x0] - logsumexp(logits))
-            # Avoids materializing a full [N, V] fp32 probs tensor just to gather 1 scalar/row.
+            # generate.py:180-183: softmax(logits)[x0] = exp(x0 - logsumexp).
+            # Avoids materializing [N, V] fp32 probs to gather 1 scalar/row.
             lse = torch.logsumexp(logits, dim=-1)
             chosen = logits.gather(-1, x0.unsqueeze(-1)).squeeze(-1)
             confidence = torch.exp(chosen - lse)
@@ -213,7 +248,34 @@ class LLaDARandom(LLaDAPolicy):
 class DreamPolicy(UnmaskPolicy):
     families: ClassVar[tuple[str, ...]] = ("dream",)
     alg: ClassVar[str]
+    only_scores_masked: ClassVar[bool] = True
     bytes_per_logit = 40  # logits, softmax, and top-p sort (values + ids)
+
+    def greedy_argmax_conf_mode(
+        self, configs: list[DlmRequestConfig]
+    ) -> int | None:
+        if all(
+            c.temperature == 0.0 and c.top_p >= 1.0 and c.top_k == 0
+            for c in configs
+        ):
+            if self.alg in ("maskgit_plus", "origin"):
+                return 0
+            if self.alg == "topk_margin":
+                return 1
+        return None
+
+    def effective_bytes_per_logit(self, configs: list[DlmRequestConfig]) -> int:
+        no_filter = all(c.top_p >= 1.0 and c.top_k == 0 for c in configs)
+        if not no_filter:
+            return self.bytes_per_logit
+        if (
+            all(c.temperature == 0.0 for c in configs)
+            and self.alg in ("maskgit_plus", "origin", "topk_margin")
+        ):
+            # Greedy single-pass allocates only [N, V] fp32 logits (no probs/sort).
+            return 6
+        # Non-greedy or entropy without top_p/top_k allocates logits + probs (no sort).
+        return 12
 
     def validate(self, args: dict[str, Any], config: DlmRequestConfig) -> None:
         unknown = set(args) - {"eps", "alg_temp"}
@@ -285,18 +347,12 @@ class DreamPolicy(UnmaskPolicy):
 
         has_temp = any(t > 0 for t in temps)
         if not has_temp and self.alg in ("maskgit_plus", "origin"):
-            # Greedy fast path without allocating a full [N, V] fp32 softmax tensor.
-            max_logit, x0 = logits.max(dim=-1)
-            confidence = torch.exp(max_logit - torch.logsumexp(logits, dim=-1))
+            # Single-pass pure-FP32 argmax + p1 without allocating [N, V] fp32 probs.
+            x0, confidence = dlm_argmax_conf(logits, mode=0)
             return {"x0": x0, "confidence": confidence}
         if not has_temp and self.alg == "topk_margin":
-            # Greedy topk_margin without full [N, V] softmax: p1 - p2 = exp(l1 - lse) - exp(l2 - lse).
-            top2_vals, top2_idx = torch.topk(logits, 2, dim=-1)
-            lse = torch.logsumexp(logits, dim=-1)
-            x0 = top2_idx[:, 0]
-            confidence = torch.exp(top2_vals[:, 0] - lse) - torch.exp(
-                top2_vals[:, 1] - lse
-            )
+            # Single-pass pure-FP32 top-2 argmax + (p1 - p2) without [N, V] fp32 probs.
+            x0, confidence = dlm_argmax_conf(logits, mode=1)
             return {"x0": x0, "confidence": confidence}
 
         probs = torch.softmax(logits, dim=-1)
@@ -404,9 +460,10 @@ def _top_k_logits(
     # Use torch.topk(max_k) instead of O(V log V) full-vocab sort when max_k is bounded.
     vocab = logits.shape[-1]
     if max_k is not None and 0 < max_k < vocab // 2:
-        kth = torch.topk(logits, max_k, dim=-1, largest=True, sorted=True).values.gather(
-            -1, (top_k - 1).unsqueeze(1)
-        )
+        top_vals = torch.topk(
+            logits, max_k, dim=-1, largest=True, sorted=True
+        ).values
+        kth = top_vals.gather(-1, (top_k - 1).unsqueeze(1))
     else:
         kth = torch.sort(logits, dim=-1, descending=True).values.gather(
             -1, (top_k - 1).unsqueeze(1)

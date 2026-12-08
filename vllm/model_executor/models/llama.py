@@ -114,8 +114,24 @@ class LlamaMLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        self._use_sm70_fused_mlp = False
+        if quant_config is None and not bias and self.gate_up_proj.bias is None:
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            self._use_sm70_fused_mlp = _v100_ops.fused_mlp_enabled()
 
     def forward(self, x):
+        if (
+            self._use_sm70_fused_mlp
+            and type(self.gate_up_proj) is MergedColumnParallelLinear
+            and x.dtype == torch.float16
+            and x.ndim >= 2
+        ):
+            x = torch.ops._attpatt_v100_ops.fused_gate_up_act_mul_fp16(
+                x, self.gate_up_proj.weight, 0
+            )
+            x, _ = self.down_proj(x)
+            return x
         x, _ = self.gate_up_proj(x)
         x = maybe_fused_act_quant(self.act_fn, x, self.down_proj)
         x, _ = self.down_proj(x)
@@ -220,6 +236,22 @@ class LlamaAttention(nn.Module):
             attn_type=attn_type,
             prefix=f"{prefix}.attn",
         )
+        self._use_sm70_qkv_rope = False
+        if self.head_dim == 128:
+            from vllm.attpatt_v100 import ops as _v100_ops
+            from vllm.model_executor.layers.rotary_embedding.base import (
+                RotaryEmbedding,
+            )
+
+            if (
+                _v100_ops.qkv_rope_inplace_enabled()
+                and isinstance(self.rotary_emb, RotaryEmbedding)
+                and type(self.rotary_emb).forward_cuda is RotaryEmbedding.forward_cuda
+                and not getattr(self.rotary_emb, "is_mrope", False)
+                and self.rotary_emb.is_neox_style
+                and self.rotary_emb.rotary_dim in (64, 128)
+            ):
+                self._use_sm70_qkv_rope = True
 
     def forward(
         self,
@@ -227,6 +259,29 @@ class LlamaAttention(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
+        if (
+            self._use_sm70_qkv_rope
+            and qkv.dtype == torch.float16
+            and qkv.ndim == 2
+            and positions.ndim == 1
+            and positions.dtype == torch.int64
+            and self.rotary_emb.cos_sin_cache.device == qkv.device
+            and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, torch.float16)
+        ):
+            torch.ops._attpatt_v100_ops.qkv_rope_inplace_fp16(
+                qkv,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.q_size,
+                self.kv_size,
+                self.head_dim,
+                self.rotary_emb.rotary_dim,
+                True,
+            )
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            attn_output = self.attn(q, k, v)
+            output, _ = self.o_proj(attn_output)
+            return output
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)
         attn_output = self.attn(q, k, v)
