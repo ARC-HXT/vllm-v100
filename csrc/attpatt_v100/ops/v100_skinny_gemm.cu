@@ -11,23 +11,78 @@
 //   4. Replaced 2stage_bk64 + reduce_vec4 across all M=5..128 with single-launch BK=128 Stream-K
 //      (-1.6 to -2.6 ms across Qwen3-8B, Qwen3.5-9B/4B, Gemma-4-E4B; zero split-K reduce launches!).
 #include <torch/all.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <atomic>
+#include <climits>
+#include <mutex>
 #include <stdint.h>
+#include <unordered_map>
 
 namespace attpatt_v100 {
 
 constexpr int SG_WARP = 32;
 constexpr int64_t SG_LOCK_RESERVE = 512;
 constexpr int SG_FUSED_LOCKS = 4096;
-constexpr int SG_PLE_WS_FLOATS = 131072;  // 512 KiB static .bss scratch for fused PLE Split-K (M<=32, N<=512, SK<=10)
-constexpr int SG_GU_SK_WS_FLOATS = 80 * 2 * 2 * 32 * 32;  // 1.25 MiB static .bss for BM=32 Fused GateUp Stream-K
+constexpr int SG_GU_SK_WS_FLOATS = 80 * 2 * 2 * 32 * 32;  // 1.25 MiB per-stream scratch for BM=32 Fused GateUp Stream-K
 
-__device__ int32_t g_sg_locks[SG_FUSED_LOCKS];
-__device__ float g_ple_ws[SG_PLE_WS_FLOATS];
-__device__ float g_gu_sk_ws[SG_GU_SK_WS_FLOATS];
+namespace {
+
+struct SgStreamKey {
+  int dev;
+  uintptr_t stream;
+  bool operator==(const SgStreamKey& o) const {
+    return dev == o.dev && stream == o.stream;
+  }
+};
+
+struct SgStreamKeyHash {
+  size_t operator()(const SgStreamKey& k) const {
+    return std::hash<uintptr_t>{}(k.stream) ^ (static_cast<size_t>(k.dev) * 0x9e3779b9u);
+  }
+};
+
+struct SgStreamScratch {
+  int32_t* locks = nullptr;
+  float* gu_sk_ws = nullptr;
+};
+
+static std::mutex g_sg_scratch_mu;
+static std::unordered_map<SgStreamKey, SgStreamScratch, SgStreamKeyHash> g_sg_stream_scratch;
+
+static SgStreamScratch get_sg_stream_scratch(int dev_idx, cudaStream_t stream, bool need_gu_ws) {
+  const SgStreamKey key{dev_idx, reinterpret_cast<uintptr_t>(stream)};
+  std::lock_guard<std::mutex> lk(g_sg_scratch_mu);
+  auto& entry = g_sg_stream_scratch[key];
+  if (entry.locks != nullptr && (!need_gu_ws || entry.gu_sk_ws != nullptr)) {
+    return entry;
+  }
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+    return entry;
+  }
+  if (entry.locks == nullptr) {
+    int32_t* lptr = nullptr;
+    if (cudaMalloc(&lptr, static_cast<size_t>(SG_FUSED_LOCKS) * sizeof(int32_t)) == cudaSuccess) {
+      if (cudaMemsetAsync(lptr, 0, static_cast<size_t>(SG_FUSED_LOCKS) * sizeof(int32_t), stream) == cudaSuccess) {
+        entry.locks = lptr;
+      } else {
+        cudaFree(lptr);
+      }
+    }
+  }
+  if (need_gu_ws && entry.gu_sk_ws == nullptr) {
+    float* wptr = nullptr;
+    if (cudaMalloc(&wptr, static_cast<size_t>(SG_GU_SK_WS_FLOATS) * sizeof(float)) == cudaSuccess) {
+      entry.gu_sk_ws = wptr;
+    }
+  }
+  return entry;
+}
+
+}  // namespace
 
 // Forward declarations of sibling ops in namespace attpatt_v100 for M > 32 fused MLP delegation.
 bool prefill_gemm_fp16(
@@ -1387,6 +1442,7 @@ skinny_gemm_small_n16_kernel(
     const half* __restrict__ bias,
     half* __restrict__ Y,
     float* __restrict__ ws,
+    int32_t* __restrict__ locks,
     int32_t M,
     int32_t N,
     int32_t K,
@@ -1565,9 +1621,9 @@ skinny_gemm_small_n16_kernel(
     __syncthreads();
     __threadfence();
     if (tid == 0) {
-      const int32_t prev = atomicAdd(&g_sg_locks[tile_id], 1);
+      const int32_t prev = atomicAdd(&locks[tile_id], 1);
       if (prev + 1 == SK) {
-        atomicExch(&g_sg_locks[tile_id], 0);
+        atomicExch(&locks[tile_id], 0);
         smem.is_last = 1;
       } else {
         smem.is_last = 0;
@@ -1632,6 +1688,7 @@ skinny_gemm_db128_flat_kernel(
     const half* __restrict__ bias,
     half* __restrict__ Y,
     float* __restrict__ ws,
+    int32_t* __restrict__ locks,
     int32_t M,
     int32_t N,
     int32_t K,
@@ -1867,9 +1924,9 @@ skinny_gemm_db128_flat_kernel(
   __syncthreads();
   __threadfence();
   if (tid == 0) {
-    const int32_t prev = atomicAdd(&g_sg_locks[tile_id], 1);
+    const int32_t prev = atomicAdd(&locks[tile_id], 1);
     if (prev + 1 == SK) {
-      atomicExch(&g_sg_locks[tile_id], 0);
+      atomicExch(&locks[tile_id], 0);
       smem.is_last = 1;
     } else {
       smem.is_last = 0;
@@ -2324,6 +2381,13 @@ static int32_t choose_split_k_fma(int32_t N, int32_t K, int32_t rows_per_cta) {
   if (n_blocks >= 160 && static_cast<int64_t>(N) * K <= 3000000LL) return 1;
   int32_t sk = 1;
   while (n_blocks * sk < 320 && sk < 8 && (K / (sk * 2)) >= 512) sk *= 2;
+  const int32_t k_vecs = K >> 3;
+  while (sk > 1) {
+    const int32_t kvps = (((k_vecs + sk - 1) / sk) + 31) & ~31;
+    const int32_t eff_sk = (k_vecs + kvps - 1) / kvps;
+    if (eff_sk == sk) break;
+    sk = eff_sk;
+  }
   return sk;
 }
 
@@ -2334,14 +2398,25 @@ static void launch_m1(
   constexpr int NW = 4;
   const int32_t n_blocks = (N + NW * RPT - 1) / (NW * RPT);
   const int32_t k_vecs = K >> 3;
-  const int32_t kvps = (((k_vecs + SK - 1) / SK) + 31) & ~31;
-  dim3 grid(n_blocks, SK);
-  if (SK == 1) {
+  int32_t eff_sk = SK;
+  int32_t kvps = k_vecs;
+  while (eff_sk > 1) {
+    kvps = (((k_vecs + eff_sk - 1) / eff_sk) + 31) & ~31;
+    const int32_t actual = (k_vecs + kvps - 1) / kvps;
+    if (actual == eff_sk) break;
+    eff_sk = actual;
+  }
+  if (eff_sk <= 1) {
+    eff_sk = 1;
+    kvps = (k_vecs + 31) & ~31;
+  }
+  dim3 grid(n_blocks, eff_sk);
+  if (eff_sk == 1) {
     if (has_bias) skinny_gemm_m1_kernel<NW, RPT, true, false><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, N, K, kvps);
     else skinny_gemm_m1_kernel<NW, RPT, false, false><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, N, K, kvps);
   } else {
     skinny_gemm_m1_kernel<NW, RPT, false, true><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, N, K, kvps);
-    launch_reduce(ws, bias, y, 1, N, SK, has_bias, stream);
+    launch_reduce(ws, bias, y, 1, N, eff_sk, has_bias, stream);
   }
 }
 
@@ -2352,14 +2427,25 @@ static void launch_m4(
   constexpr int NW = 4;
   const int32_t n_blocks = (N + NW * RPT - 1) / (NW * RPT);
   const int32_t k_vecs = K >> 3;
-  const int32_t kvps = (((k_vecs + SK - 1) / SK) + 31) & ~31;
-  dim3 grid(n_blocks, SK);
-  if (SK == 1) {
+  int32_t eff_sk = SK;
+  int32_t kvps = k_vecs;
+  while (eff_sk > 1) {
+    kvps = (((k_vecs + eff_sk - 1) / eff_sk) + 31) & ~31;
+    const int32_t actual = (k_vecs + kvps - 1) / kvps;
+    if (actual == eff_sk) break;
+    eff_sk = actual;
+  }
+  if (eff_sk <= 1) {
+    eff_sk = 1;
+    kvps = (k_vecs + 31) & ~31;
+  }
+  dim3 grid(n_blocks, eff_sk);
+  if (eff_sk == 1) {
     if (has_bias) skinny_gemm_m4_smem_kernel<4, NW, RPT, true, false><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, M, N, K, kvps);
     else skinny_gemm_m4_smem_kernel<4, NW, RPT, false, false><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, M, N, K, kvps);
   } else {
     skinny_gemm_m4_smem_kernel<4, NW, RPT, false, true><<<grid, NW * SG_WARP, 0, stream>>>(x, w, bias, y, ws, M, N, K, kvps);
-    launch_reduce(ws, bias, y, M, N, SK, has_bias, stream);
+    launch_reduce(ws, bias, y, M, N, eff_sk, has_bias, stream);
   }
 }
 
@@ -2527,6 +2613,7 @@ skinny_gemm_bm8_db256_kernel(
     const half* __restrict__ bias,
     half* __restrict__ Y,
     float* __restrict__ ws,
+    int32_t* __restrict__ locks,
     int32_t M,
     int32_t N,
     int32_t K,
@@ -2646,9 +2733,9 @@ skinny_gemm_bm8_db256_kernel(
   __syncthreads();
   __threadfence();
   if (tid == 0) {
-    const int32_t prev = atomicAdd(&g_sg_locks[tile_id], 1);
+    const int32_t prev = atomicAdd(&locks[tile_id], 1);
     if (prev + 1 == SK) {
-      atomicExch(&g_sg_locks[tile_id], 0);
+      atomicExch(&locks[tile_id], 0);
       smem.is_last = 1;
     } else {
       smem.is_last = 0;
@@ -2678,6 +2765,7 @@ skinny_gemm_bm8_db256_sk_kernel(
     const half* __restrict__ bias,
     half* __restrict__ Y,
     float* __restrict__ partials,
+    int32_t* __restrict__ locks,
     int32_t M,
     int32_t N,
     int32_t K,
@@ -2837,9 +2925,9 @@ skinny_gemm_bm8_db256_sk_kernel(
       const int c_last = static_cast<int>(
           (static_cast<int64_t>(tile_w1) * sk_ctas + sk_work - 1) / sk_work - 1);
       if (tid == 0) {
-        const int32_t prev = atomicAdd(&g_sg_locks[sk_local_o], 1);
+        const int32_t prev = atomicAdd(&locks[sk_local_o], 1);
         if (prev + 1 == c_last - c_first + 1) {
-          atomicExch(&g_sg_locks[sk_local_o], 0);
+          atomicExch(&locks[sk_local_o], 0);
           smem.is_last = 1;
         } else {
           smem.is_last = 0;
@@ -2873,6 +2961,7 @@ skinny_gemm_bm32_32x32_db256_512t_kernel(
     const half* __restrict__ bias,
     half* __restrict__ Y,
     float* __restrict__ ws,
+    int32_t* __restrict__ locks,
     int32_t M,
     int32_t N,
     int32_t K,
@@ -3009,9 +3098,9 @@ skinny_gemm_bm32_32x32_db256_512t_kernel(
   __syncthreads();
   __threadfence();
   if (tid == 0) {
-    const int32_t prev = atomicAdd(&g_sg_locks[tile_id], 1);
+    const int32_t prev = atomicAdd(&locks[tile_id], 1);
     if (prev + 1 == SK) {
-      atomicExch(&g_sg_locks[tile_id], 0);
+      atomicExch(&locks[tile_id], 0);
       *s_is_last = 1;
     } else {
       *s_is_last = 0;
@@ -3062,6 +3151,7 @@ skinny_gemm_bm32_32x32_db256_512t_sk_kernel(
     const half* __restrict__ bias,
     half* __restrict__ Y,
     float* __restrict__ partials,
+    int32_t* __restrict__ locks,
     int32_t M,
     int32_t N,
     int32_t K,
@@ -3236,9 +3326,9 @@ skinny_gemm_bm32_32x32_db256_512t_sk_kernel(
       const int c_last = static_cast<int>(
           (static_cast<int64_t>(tile_w1) * sk_ctas + sk_work - 1) / sk_work - 1);
       if (tid == 0) {
-        const int32_t prev = atomicAdd(&g_sg_locks[sk_local_o], 1);
+        const int32_t prev = atomicAdd(&locks[sk_local_o], 1);
         if (prev + 1 == c_last - c_first + 1) {
-          atomicExch(&g_sg_locks[sk_local_o], 0);
+          atomicExch(&locks[sk_local_o], 0);
           *s_is_last = 1;
         } else {
           *s_is_last = 0;
@@ -4073,6 +4163,8 @@ fused_gu_act_bm32_db256_512t_sk_kernel(
     const half* __restrict__ X,
     const half* __restrict__ W,
     half* __restrict__ Y,
+    float* __restrict__ gu_sk_ws,
+    int32_t* __restrict__ locks,
     int32_t M,
     int32_t D,
     int32_t K,
@@ -4232,7 +4324,7 @@ fused_gu_act_bm32_db256_512t_sk_kernel(
         }
       }
     } else {
-      float4* dst = reinterpret_cast<float4*>(g_gu_sk_ws + static_cast<int64_t>(partial_slot) * 2048);
+      float4* dst = reinterpret_cast<float4*>(gu_sk_ws + static_cast<int64_t>(partial_slot) * 2048);
       st_cg_f4(dst + tid, make_float4(gx, gy, ux, uy));
       __syncthreads();
       __threadfence();
@@ -4243,9 +4335,9 @@ fused_gu_act_bm32_db256_512t_sk_kernel(
       const int c_last = static_cast<int>(
           (static_cast<int64_t>(tile_w1) * sk_ctas + sk_work - 1) / sk_work - 1);
       if (tid == 0) {
-        const int32_t prev = atomicAdd(&g_sg_locks[sk_local_o], 1);
+        const int32_t prev = atomicAdd(&locks[sk_local_o], 1);
         if (prev + 1 == c_last - c_first + 1) {
-          atomicExch(&g_sg_locks[sk_local_o], 0);
+          atomicExch(&locks[sk_local_o], 0);
           *s_is_last = 1;
         } else {
           *s_is_last = 0;
@@ -4255,7 +4347,7 @@ fused_gu_act_bm32_db256_512t_sk_kernel(
       if (*s_is_last && m0 + r_epi < M) {
         const int w0_first = static_cast<int>(static_cast<int64_t>(c_first) * sk_work / sk_ctas);
         const int first_slot = (w0_first == tile_w0) ? (c_first * 2) : (c_first * 2 + 1);
-        const float4* p4 = reinterpret_cast<const float4*>(g_gu_sk_ws);
+        const float4* p4 = reinterpret_cast<const float4*>(gu_sk_ws);
         float4 a = ld_cg_f4(p4 + static_cast<int64_t>(first_slot) * 512 + tid);
         for (int c2 = c_first + 1; c2 <= c_last; ++c2) {
           const float4 v = ld_cg_f4(p4 + static_cast<int64_t>(c2 * 2) * 512 + tid);
@@ -4515,6 +4607,7 @@ ple_gate_gelu_mul_kernel(
     const half* __restrict__ PLE,
     half* __restrict__ Y,
     float* __restrict__ ws,
+    int32_t* __restrict__ locks,
     int32_t M,
     int32_t N,
     int32_t K,
@@ -4671,9 +4764,9 @@ ple_gate_gelu_mul_kernel(
   __syncthreads();
   __threadfence();
   if (tid == 0) {
-    const int32_t prev = atomicAdd(&g_sg_locks[tile_id], 1);
+    const int32_t prev = atomicAdd(&locks[tile_id], 1);
     if (prev + 1 == SK) {
-      atomicExch(&g_sg_locks[tile_id], 0);
+      atomicExch(&locks[tile_id], 0);
       smem.is_last = 1;
     } else {
       smem.is_last = 0;
@@ -4759,29 +4852,29 @@ gelu_tanh_mul_vec8_kernel(
 template <int BM>
 static void launch_small_n16(
     const half* x, const half* w, const half* bias, half* y, float* ws, int64_t ws_numel,
-    int32_t M, int32_t N, int32_t K, int32_t want_sk, bool has_bias, cudaStream_t stream) {
+    int32_t M, int32_t N, int32_t K, int32_t want_sk, bool has_bias, int32_t* locks, cudaStream_t stream) {
   constexpr int NT = (BM == 16) ? 128 : 256;
   const int32_t n_tiles = (N + 15) / 16;
   const int32_t m_blks = (M + BM - 1) / BM;
   const int32_t k_tiles = (K + 255) / 256;
   int32_t sk = (want_sk > k_tiles) ? k_tiles : want_sk;
-  if (sk < 1) sk = 1;
+  if (sk < 1 || locks == nullptr) sk = 1;
   const int64_t total_tiles = static_cast<int64_t>(m_blks) * n_tiles;
   if (total_tiles > SG_FUSED_LOCKS) sk = 1;
   while (sk > 1 && SG_LOCK_RESERVE + total_tiles * sk * (BM * 16) > ws_numel) --sk;
   dim3 grid(n_tiles, sk, m_blks);
   if (sk == 1) {
     if (has_bias) {
-      skinny_gemm_small_n16_kernel<BM, true, false><<<grid, NT, 0, stream>>>(x, w, bias, y, nullptr, M, N, K, 1);
+      skinny_gemm_small_n16_kernel<BM, true, false><<<grid, NT, 0, stream>>>(x, w, bias, y, nullptr, nullptr, M, N, K, 1);
     } else {
-      skinny_gemm_small_n16_kernel<BM, false, false><<<grid, NT, 0, stream>>>(x, w, bias, y, nullptr, M, N, K, 1);
+      skinny_gemm_small_n16_kernel<BM, false, false><<<grid, NT, 0, stream>>>(x, w, bias, y, nullptr, nullptr, M, N, K, 1);
     }
   } else {
     float* p_ws = ws + SG_LOCK_RESERVE;
     if (has_bias) {
-      skinny_gemm_small_n16_kernel<BM, true, true><<<grid, NT, 0, stream>>>(x, w, bias, y, p_ws, M, N, K, sk);
+      skinny_gemm_small_n16_kernel<BM, true, true><<<grid, NT, 0, stream>>>(x, w, bias, y, p_ws, locks, M, N, K, sk);
     } else {
-      skinny_gemm_small_n16_kernel<BM, false, true><<<grid, NT, 0, stream>>>(x, w, nullptr, y, p_ws, M, N, K, sk);
+      skinny_gemm_small_n16_kernel<BM, false, true><<<grid, NT, 0, stream>>>(x, w, nullptr, y, p_ws, locks, M, N, K, sk);
     }
   }
 }
@@ -4789,13 +4882,13 @@ static void launch_small_n16(
 template <int BM, int BN>
 static void launch_db128_flat(
     const half* x, const half* w, const half* bias, half* y, float* ws, int64_t ws_numel,
-    int32_t M, int32_t N, int32_t K, int32_t want_sk, bool has_bias, int dev_idx, cudaStream_t stream) {
+    int32_t M, int32_t N, int32_t K, int32_t want_sk, bool has_bias, int32_t* locks, int dev_idx, cudaStream_t stream) {
   constexpr int NT = (BN == 32) ? 128 : 256;
   const int32_t n_tiles = (N + BN - 1) / BN;
   const int32_t m_blks = (M + BM - 1) / BM;
   const int32_t k_tiles = (K + 127) / 128;
   int32_t sk = (want_sk > k_tiles) ? k_tiles : want_sk;
-  if (sk < 1) sk = 1;
+  if (sk < 1 || locks == nullptr) sk = 1;
   const int64_t total_tiles = static_cast<int64_t>(m_blks) * n_tiles;
   if (total_tiles > SG_FUSED_LOCKS) sk = 1;
   while (sk > 1 && SG_LOCK_RESERVE + total_tiles * sk * (BM * BN) > ws_numel) --sk;
@@ -4810,14 +4903,14 @@ static void launch_db128_flat(
                              cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cm_b.fetch_or(bit, std::memory_order_relaxed);
       }
-      skinny_gemm_db128_flat_kernel<BM, BN, true, false><<<grid, NT, 0, stream>>>(x, w, bias, y, nullptr, M, N, K, 1);
+      skinny_gemm_db128_flat_kernel<BM, BN, true, false><<<grid, NT, 0, stream>>>(x, w, bias, y, nullptr, nullptr, M, N, K, 1);
     } else {
       if (bit && !(cm_nb.load(std::memory_order_relaxed) & bit)) {
         cudaFuncSetAttribute(skinny_gemm_db128_flat_kernel<BM, BN, false, false>,
                              cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cm_nb.fetch_or(bit, std::memory_order_relaxed);
       }
-      skinny_gemm_db128_flat_kernel<BM, BN, false, false><<<grid, NT, 0, stream>>>(x, w, bias, y, nullptr, M, N, K, 1);
+      skinny_gemm_db128_flat_kernel<BM, BN, false, false><<<grid, NT, 0, stream>>>(x, w, bias, y, nullptr, nullptr, M, N, K, 1);
     }
   } else {
     float* p_ws = ws + SG_LOCK_RESERVE;
@@ -4827,26 +4920,26 @@ static void launch_db128_flat(
                              cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cm_sk_b.fetch_or(bit, std::memory_order_relaxed);
       }
-      skinny_gemm_db128_flat_kernel<BM, BN, true, true><<<grid, NT, 0, stream>>>(x, w, bias, y, p_ws, M, N, K, sk);
+      skinny_gemm_db128_flat_kernel<BM, BN, true, true><<<grid, NT, 0, stream>>>(x, w, bias, y, p_ws, locks, M, N, K, sk);
     } else {
       if (bit && !(cm_sk_nb.load(std::memory_order_relaxed) & bit)) {
         cudaFuncSetAttribute(skinny_gemm_db128_flat_kernel<BM, BN, false, true>,
                              cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cm_sk_nb.fetch_or(bit, std::memory_order_relaxed);
       }
-      skinny_gemm_db128_flat_kernel<BM, BN, false, true><<<grid, NT, 0, stream>>>(x, w, nullptr, y, p_ws, M, N, K, sk);
+      skinny_gemm_db128_flat_kernel<BM, BN, false, true><<<grid, NT, 0, stream>>>(x, w, nullptr, y, p_ws, locks, M, N, K, sk);
     }
   }
 }
 
 static void launch_bm8_db256(
     const half* x, const half* w, const half* bias, half* y, float* ws, int64_t ws_numel,
-    int32_t M, int32_t N, int32_t K, int32_t want_sk, bool use_stagger, bool has_bias, int dev_idx, cudaStream_t stream) {
+    int32_t M, int32_t N, int32_t K, int32_t want_sk, bool use_stagger, bool has_bias, int32_t* locks, int dev_idx, cudaStream_t stream) {
   const int32_t n_tiles = (N + 31) / 32;
   const int32_t m_blks = (M + 7) / 8;
   const int32_t k_tiles = (K + 255) / 256;
   int32_t sk = (want_sk > k_tiles) ? k_tiles : want_sk;
-  if (sk < 1) sk = 1;
+  if (sk < 1 || locks == nullptr) sk = 1;
   const int64_t total_tiles = static_cast<int64_t>(m_blks) * n_tiles;
   if (total_tiles > SG_FUSED_LOCKS) sk = 1;
   while (sk > 1 && SG_LOCK_RESERVE + total_tiles * sk * 256 > ws_numel) --sk;
@@ -4865,22 +4958,22 @@ static void launch_bm8_db256(
   dim3 grid(n_tiles, sk, m_blks);
   if (sk == 1) {
     if (has_bias) {
-      if (use_stagger) skinny_gemm_bm8_db256_kernel<true, false, true><<<grid, 256, 0, stream>>>(x, w, bias, y, nullptr, M, N, K, 1);
-      else             skinny_gemm_bm8_db256_kernel<true, false, false><<<grid, 256, 0, stream>>>(x, w, bias, y, nullptr, M, N, K, 1);
+      if (use_stagger) skinny_gemm_bm8_db256_kernel<true, false, true><<<grid, 256, 0, stream>>>(x, w, bias, y, nullptr, nullptr, M, N, K, 1);
+      else             skinny_gemm_bm8_db256_kernel<true, false, false><<<grid, 256, 0, stream>>>(x, w, bias, y, nullptr, nullptr, M, N, K, 1);
     } else {
-      if (use_stagger) skinny_gemm_bm8_db256_kernel<false, false, true><<<grid, 256, 0, stream>>>(x, w, nullptr, y, nullptr, M, N, K, 1);
-      else             skinny_gemm_bm8_db256_kernel<false, false, false><<<grid, 256, 0, stream>>>(x, w, nullptr, y, nullptr, M, N, K, 1);
+      if (use_stagger) skinny_gemm_bm8_db256_kernel<false, false, true><<<grid, 256, 0, stream>>>(x, w, nullptr, y, nullptr, nullptr, M, N, K, 1);
+      else             skinny_gemm_bm8_db256_kernel<false, false, false><<<grid, 256, 0, stream>>>(x, w, nullptr, y, nullptr, nullptr, M, N, K, 1);
     }
   } else {
     float* p_ws = ws + SG_LOCK_RESERVE;
-    if (has_bias) skinny_gemm_bm8_db256_kernel<true, true, false><<<grid, 256, 0, stream>>>(x, w, bias, y, p_ws, M, N, K, sk);
-    else          skinny_gemm_bm8_db256_kernel<false, true, false><<<grid, 256, 0, stream>>>(x, w, nullptr, y, p_ws, M, N, K, sk);
+    if (has_bias) skinny_gemm_bm8_db256_kernel<true, true, false><<<grid, 256, 0, stream>>>(x, w, bias, y, p_ws, locks, M, N, K, sk);
+    else          skinny_gemm_bm8_db256_kernel<false, true, false><<<grid, 256, 0, stream>>>(x, w, nullptr, y, p_ws, locks, M, N, K, sk);
   }
 }
 
 static void launch_bm8_db256_sk(
     const half* x, const half* w, const half* bias, half* y, float* ws, int64_t ws_numel,
-    int32_t M, int32_t N, int32_t K, bool has_bias, int dev_idx, cudaStream_t stream) {
+    int32_t M, int32_t N, int32_t K, bool has_bias, int32_t* locks, int dev_idx, cudaStream_t stream) {
   constexpr int TARGET_CTAS = 160;
   const int32_t n_tiles = (N + 31) / 32;
   const int32_t m_blks = (M + 7) / 8;
@@ -4889,9 +4982,9 @@ static void launch_bm8_db256_sk(
   const int32_t dp_tiles = (total_tiles / TARGET_CTAS) * TARGET_CTAS;
   const int32_t sk_tiles = total_tiles - dp_tiles;
   const int32_t sk_work = sk_tiles * k_tiles;
-  if (sk_tiles <= 0 || sk_tiles > SG_FUSED_LOCKS || sk_work <= sk_tiles ||
+  if (locks == nullptr || sk_tiles <= 0 || sk_tiles > SG_FUSED_LOCKS || sk_work <= sk_tiles ||
       SG_LOCK_RESERVE + static_cast<int64_t>(TARGET_CTAS) * 2 * 256 > ws_numel) {
-    launch_bm8_db256(x, w, bias, y, ws, ws_numel, M, N, K, 1, K >= 4096, has_bias, dev_idx, stream);
+    launch_bm8_db256(x, w, bias, y, ws, ws_numel, M, N, K, 1, K >= 4096, has_bias, locks, dev_idx, stream);
     return;
   }
   const int32_t grid_ctas = (dp_tiles > 0) ? TARGET_CTAS : ((sk_work < TARGET_CTAS) ? sk_work : TARGET_CTAS);
@@ -4907,20 +5000,20 @@ static void launch_bm8_db256_sk(
   float* partials = ws + SG_LOCK_RESERVE;
   if (has_bias) {
     skinny_gemm_bm8_db256_sk_kernel<true><<<grid_ctas, 256, 0, stream>>>(
-        x, w, bias, y, partials, M, N, K, dp_tiles, sk_tiles, sk_ctas, grid_ctas);
+        x, w, bias, y, partials, locks, M, N, K, dp_tiles, sk_tiles, sk_ctas, grid_ctas);
   } else {
     skinny_gemm_bm8_db256_sk_kernel<false><<<grid_ctas, 256, 0, stream>>>(
-        x, w, nullptr, y, partials, M, N, K, dp_tiles, sk_tiles, sk_ctas, grid_ctas);
+        x, w, nullptr, y, partials, locks, M, N, K, dp_tiles, sk_tiles, sk_ctas, grid_ctas);
   }
 }
 
 static void launch_bm32_32x32_db256_512t(
     const half* x, const half* w, const half* bias, half* y, float* ws, int64_t ws_numel,
-    int32_t M, int32_t N, int32_t K, int32_t want_sk, bool use_stagger, bool has_bias, int dev_idx, cudaStream_t stream);
+    int32_t M, int32_t N, int32_t K, int32_t want_sk, bool use_stagger, bool has_bias, int32_t* locks, int dev_idx, cudaStream_t stream);
 
 static void launch_bm32_32x32_db256_512t_sk(
     const half* x, const half* w, const half* bias, half* y, float* ws, int64_t ws_numel,
-    int32_t M, int32_t N, int32_t K, bool has_bias, int dev_idx, cudaStream_t stream) {
+    int32_t M, int32_t N, int32_t K, bool has_bias, int32_t* locks, int dev_idx, cudaStream_t stream) {
   constexpr int TARGET_CTAS = 80;
   const int32_t n_tiles = (N + 31) / 32;
   const int32_t m_blks = (M + 31) / 32;
@@ -4929,9 +5022,9 @@ static void launch_bm32_32x32_db256_512t_sk(
   const int32_t dp_tiles = (total_tiles / TARGET_CTAS) * TARGET_CTAS;
   const int32_t sk_tiles = total_tiles - dp_tiles;
   const int32_t sk_work = sk_tiles * k_tiles;
-  if (sk_tiles <= 0 || sk_tiles > SG_FUSED_LOCKS || sk_work <= sk_tiles ||
+  if (locks == nullptr || sk_tiles <= 0 || sk_tiles > SG_FUSED_LOCKS || sk_work <= sk_tiles ||
       SG_LOCK_RESERVE + static_cast<int64_t>(TARGET_CTAS) * 2 * 1024 > ws_numel) {
-    launch_bm32_32x32_db256_512t(x, w, bias, y, ws, ws_numel, M, N, K, 1, K >= 4096, has_bias, dev_idx, stream);
+    launch_bm32_32x32_db256_512t(x, w, bias, y, ws, ws_numel, M, N, K, 1, K >= 4096, has_bias, locks, dev_idx, stream);
     return;
   }
   const int32_t grid_ctas = (dp_tiles > 0) ? TARGET_CTAS : ((sk_work < TARGET_CTAS) ? sk_work : TARGET_CTAS);
@@ -4951,10 +5044,10 @@ static void launch_bm32_32x32_db256_512t_sk(
   float* partials = ws + SG_LOCK_RESERVE;
   if (has_bias) {
     skinny_gemm_bm32_32x32_db256_512t_sk_kernel<true><<<grid_ctas, 512, 65536, stream>>>(
-        x, w, bias, y, partials, M, N, K, dp_tiles, sk_tiles, sk_ctas, grid_ctas);
+        x, w, bias, y, partials, locks, M, N, K, dp_tiles, sk_tiles, sk_ctas, grid_ctas);
   } else {
     skinny_gemm_bm32_32x32_db256_512t_sk_kernel<false><<<grid_ctas, 512, 65536, stream>>>(
-        x, w, nullptr, y, partials, M, N, K, dp_tiles, sk_tiles, sk_ctas, grid_ctas);
+        x, w, nullptr, y, partials, locks, M, N, K, dp_tiles, sk_tiles, sk_ctas, grid_ctas);
   }
 }
 
@@ -4973,12 +5066,12 @@ static void launch_k256_direct(
 
 static void launch_bm32_32x32_db256_512t(
     const half* x, const half* w, const half* bias, half* y, float* ws, int64_t ws_numel,
-    int32_t M, int32_t N, int32_t K, int32_t want_sk, bool use_stagger, bool has_bias, int dev_idx, cudaStream_t stream) {
+    int32_t M, int32_t N, int32_t K, int32_t want_sk, bool use_stagger, bool has_bias, int32_t* locks, int dev_idx, cudaStream_t stream) {
   const int32_t n_tiles = (N + 31) / 32;
   const int32_t m_blks = (M + 31) / 32;
   const int32_t k_tiles = (K + 255) / 256;
   int32_t sk = (want_sk > k_tiles) ? k_tiles : want_sk;
-  if (sk < 1) sk = 1;
+  if (sk < 1 || locks == nullptr) sk = 1;
   const int64_t total_tiles = static_cast<int64_t>(m_blks) * n_tiles;
   if (total_tiles > SG_FUSED_LOCKS) sk = 1;
   while (sk > 1 && SG_LOCK_RESERVE + total_tiles * sk * 1024 > ws_numel) --sk;
@@ -5001,16 +5094,16 @@ static void launch_bm32_32x32_db256_512t(
   dim3 grid(n_tiles, sk, m_blks);
   if (sk == 1) {
     if (has_bias) {
-      if (use_stagger) skinny_gemm_bm32_32x32_db256_512t_kernel<true, false, true><<<grid, 512, 65536, stream>>>(x, w, bias, y, nullptr, M, N, K, 1);
-      else             skinny_gemm_bm32_32x32_db256_512t_kernel<true, false, false><<<grid, 512, 65536, stream>>>(x, w, bias, y, nullptr, M, N, K, 1);
+      if (use_stagger) skinny_gemm_bm32_32x32_db256_512t_kernel<true, false, true><<<grid, 512, 65536, stream>>>(x, w, bias, y, nullptr, nullptr, M, N, K, 1);
+      else             skinny_gemm_bm32_32x32_db256_512t_kernel<true, false, false><<<grid, 512, 65536, stream>>>(x, w, bias, y, nullptr, nullptr, M, N, K, 1);
     } else {
-      if (use_stagger) skinny_gemm_bm32_32x32_db256_512t_kernel<false, false, true><<<grid, 512, 65536, stream>>>(x, w, nullptr, y, nullptr, M, N, K, 1);
-      else             skinny_gemm_bm32_32x32_db256_512t_kernel<false, false, false><<<grid, 512, 65536, stream>>>(x, w, nullptr, y, nullptr, M, N, K, 1);
+      if (use_stagger) skinny_gemm_bm32_32x32_db256_512t_kernel<false, false, true><<<grid, 512, 65536, stream>>>(x, w, nullptr, y, nullptr, nullptr, M, N, K, 1);
+      else             skinny_gemm_bm32_32x32_db256_512t_kernel<false, false, false><<<grid, 512, 65536, stream>>>(x, w, nullptr, y, nullptr, nullptr, M, N, K, 1);
     }
   } else {
     float* p_ws = ws + SG_LOCK_RESERVE;
-    if (has_bias) skinny_gemm_bm32_32x32_db256_512t_kernel<true, true, false><<<grid, 512, 65536, stream>>>(x, w, bias, y, p_ws, M, N, K, sk);
-    else          skinny_gemm_bm32_32x32_db256_512t_kernel<false, true, false><<<grid, 512, 65536, stream>>>(x, w, nullptr, y, p_ws, M, N, K, sk);
+    if (has_bias) skinny_gemm_bm32_32x32_db256_512t_kernel<true, true, false><<<grid, 512, 65536, stream>>>(x, w, bias, y, p_ws, locks, M, N, K, sk);
+    else          skinny_gemm_bm32_32x32_db256_512t_kernel<false, true, false><<<grid, 512, 65536, stream>>>(x, w, nullptr, y, p_ws, locks, M, N, K, sk);
   }
 }
 
@@ -5106,22 +5199,37 @@ at::Tensor skinny_gemm_fp16(
     const c10::optional<at::Tensor>& bias,
     at::Tensor& ws,
     at::Tensor& y) {
-  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.is_contiguous());
-  TORCH_CHECK(w.is_cuda() && w.dtype() == torch::kFloat16 && w.is_contiguous());
-  TORCH_CHECK(y.is_cuda() && y.dtype() == torch::kFloat16 && y.is_contiguous());
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.is_contiguous() && x.dim() == 2);
+  const auto dev = x.device();
+  TORCH_CHECK(w.is_cuda() && w.device() == dev && w.dtype() == torch::kFloat16 && w.is_contiguous() && w.dim() == 2);
+  TORCH_CHECK(y.is_cuda() && y.device() == dev && y.dtype() == torch::kFloat16 && y.is_contiguous() && y.dim() == 2);
+  TORCH_CHECK(ws.is_cuda() && ws.device() == dev && ws.dtype() == torch::kFloat32 && ws.is_contiguous());
+  TORCH_CHECK(x.size(0) >= 1 && x.size(0) <= 128 && x.size(1) > 0 && x.size(1) <= INT32_MAX &&
+              w.size(0) > 0 && w.size(0) <= INT32_MAX,
+              "skinny_gemm_fp16 supports 1 <= M <= 128 and 0 < N, K <= INT32_MAX");
   const int32_t M = static_cast<int32_t>(x.size(0));
   const int32_t K = static_cast<int32_t>(x.size(1));
   const int32_t N = static_cast<int32_t>(w.size(0));
-  TORCH_CHECK(K % 8 == 0 && M >= 1 && M <= 128, "skinny_gemm_fp16 supports 1 <= M <= 128 and K % 8 == 0");
+  TORCH_CHECK(w.size(1) == K && y.size(0) == M && y.size(1) == N,
+              "skinny_gemm_fp16 shape mismatch between x, w, and y");
+  TORCH_CHECK(K % 8 == 0, "skinny_gemm_fp16 supports K % 8 == 0");
 
   const bool has_bias = bias.has_value() && bias.value().defined();
+  if (has_bias) {
+    const auto& b = bias.value();
+    TORCH_CHECK(b.is_cuda() && b.device() == dev && b.dtype() == torch::kFloat16 &&
+                b.is_contiguous() && b.numel() == N,
+                "skinny_gemm_fp16 bias must be contiguous CUDA FP16 of length N on same device");
+  }
   const half* b_ptr = has_bias ? reinterpret_cast<const half*>(bias.value().data_ptr<at::Half>()) : nullptr;
   const half* x_ptr = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
   const half* w_ptr = reinterpret_cast<const half*>(w.data_ptr<at::Half>());
   half* y_ptr = reinterpret_cast<half*>(y.data_ptr<at::Half>());
   float* ws_ptr = ws.data_ptr<float>();
-  const int dev_idx = x.device().index();
+  c10::DeviceGuard device_guard(dev);
+  const int dev_idx = dev.index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
+  int32_t* stream_locks = (M > 4 && M <= 32) ? get_sg_stream_scratch(dev_idx, stream, false).locks : nullptr;
 
   if (M == 1) {
     if (K <= 256 && N <= 4096) {
@@ -5169,29 +5277,29 @@ at::Tensor skinny_gemm_fp16(
       if (has_bias) skinny_gemm_k256_m32_fast_kernel<true><<<grid, 128, 0, stream>>>(x_ptr, w_ptr, b_ptr, y_ptr, M, N, K);
       else skinny_gemm_k256_m32_fast_kernel<false><<<grid, 128, 0, stream>>>(x_ptr, w_ptr, nullptr, y_ptr, M, N, K);
     } else if (K <= 512 && N <= 4096) {
-      launch_small_n16<16>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, has_bias, stream);
+      launch_small_n16<16>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, has_bias, stream_locks, stream);
     } else if (N <= 512 && K >= 1024) {
       const int32_t nt16 = (N + 15) / 16;
       const int32_t want_sk = (nt16 < 80) ? ((80 / nt16) > 1 ? (80 / nt16) : 1) : 1;
-      launch_small_n16<16>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, want_sk, has_bias, stream);
+      launch_small_n16<16>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, want_sk, has_bias, stream_locks, stream);
     } else if (n_tiles == 80 && k_tiles >= 4) {
       // Exact 80-tile shapes (Q35/G4 Dn & O): flat SK=2 = 160 CTAs exact (2 CTAs/SM, ZERO locks!)
-      launch_bm8_db256(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 2, false, has_bias, dev_idx, stream);
+      launch_bm8_db256(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 2, false, has_bias, stream_locks, dev_idx, stream);
     } else if (n_tiles < 480 && (n_tiles % 160) != 0 && k_tiles >= 4) {
       // Wave-imbalanced shapes (Q3 Dn/O/QKV, Q35 QKZ, G4 QKV/QKVf): Stream-K 160 CTAs = 0 wave tail!
-      launch_bm8_db256_sk(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, has_bias, dev_idx, stream);
+      launch_bm8_db256_sk(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, has_bias, stream_locks, dev_idx, stream);
     } else {
       const bool use_stagger = (K >= 4096);
-      launch_bm8_db256(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, use_stagger, has_bias, dev_idx, stream);
+      launch_bm8_db256(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, use_stagger, has_bias, stream_locks, dev_idx, stream);
     }
   } else if (M <= 16) {
     const int64_t ws_numel = ws.numel();
     if (K <= 512 && N <= 4096) {
-      launch_small_n16<16>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, has_bias, stream);
+      launch_small_n16<16>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, has_bias, stream_locks, stream);
     } else if (N <= 512 && K >= 1024) {
       const int32_t nt16 = (N + 15) / 16;
       const int32_t want_sk = (nt16 < 80) ? ((80 / nt16) > 1 ? (80 / nt16) : 1) : 1;
-      launch_small_n16<16>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, want_sk, has_bias, stream);
+      launch_small_n16<16>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, want_sk, has_bias, stream_locks, stream);
     } else if (N >= 65536) {
       const int64_t need = SG_LOCK_RESERVE + static_cast<int64_t>(240) * 2 * 16 * 64;
       TORCH_CHECK(ws_numel >= need, "skinny_gemm_fp16 ws too small: need ", need, ", got ", ws_numel);
@@ -5203,7 +5311,7 @@ at::Tensor skinny_gemm_fp16(
     } else if (N < 10240 && K >= 1024) {
       const int32_t nt64 = (N + 63) / 64;
       const int32_t want_sk = (nt64 <= 40) ? 2 : ((nt64 <= 48 && K <= 3072) ? 3 : ((nt64 <= 64) ? 2 : 4));
-      launch_db128_flat<16, 64>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, want_sk, has_bias, dev_idx, stream);
+      launch_db128_flat<16, 64>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, want_sk, has_bias, stream_locks, dev_idx, stream);
     } else {
       const int64_t need = SG_LOCK_RESERVE + static_cast<int64_t>(320) * 2 * 16 * 32;
       TORCH_CHECK(ws_numel >= need, "skinny_gemm_fp16 ws too small: need ", need, ", got ", ws_numel);
@@ -5219,24 +5327,24 @@ at::Tensor skinny_gemm_fp16(
       if (has_bias) skinny_gemm_k256_m32_fast_kernel<true><<<grid, 128, 0, stream>>>(x_ptr, w_ptr, b_ptr, y_ptr, M, N, K);
       else skinny_gemm_k256_m32_fast_kernel<false><<<grid, 128, 0, stream>>>(x_ptr, w_ptr, nullptr, y_ptr, M, N, K);
     } else if (K <= 512 && N <= 4096) {
-      launch_small_n16<32>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, has_bias, stream);
+      launch_small_n16<32>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, has_bias, stream_locks, stream);
     } else if (N <= 512 && K >= 1024) {
       const int32_t nt16 = (N + 15) / 16;
       const int32_t want_sk = (nt16 < 80) ? ((80 / nt16) > 1 ? (80 / nt16) : 1) : 1;
-      launch_small_n16<32>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, want_sk, has_bias, stream);
+      launch_small_n16<32>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, want_sk, has_bias, stream_locks, stream);
     } else if (N >= 65536) {
       // Huge vocab LM-head: 96 KiB 32x64 DB256 512t (512B burst, 0 Stream-K locks!)
       launch_bm32_32x64_db256_512t(x_ptr, w_ptr, b_ptr, y_ptr, M, N, K, true, has_bias, dev_idx, stream);
     } else if (N >= 16384 && K < 4096) {
-      launch_db128_flat<32, 64>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, has_bias, dev_idx, stream);
+      launch_db128_flat<32, 64>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, has_bias, stream_locks, dev_idx, stream);
     } else if (N >= 16384) {
       launch_bm32_32x64_db256_512t(x_ptr, w_ptr, b_ptr, y_ptr, M, N, K, true, has_bias, dev_idx, stream);
     } else if ((n_tiles % 80) == 0 || k_tiles < 2) {
       // Exact 80-tile multiples (Q35/G4 Dn & O): pure DP 32x32 DB256 512t (ZERO locks!)
-      launch_bm32_32x32_db256_512t(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, K >= 4096, has_bias, dev_idx, stream);
+      launch_bm32_32x32_db256_512t(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, 1, K >= 4096, has_bias, stream_locks, dev_idx, stream);
     } else {
       // ALL other M=17..32 shapes (Q3 Dn/QKV/O, Q35 QKZ, G4 QKV/QKVf): Stream-K 80 CTAs 512B burst!
-      launch_bm32_32x32_db256_512t_sk(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, has_bias, dev_idx, stream);
+      launch_bm32_32x32_db256_512t_sk(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr, ws_numel, M, N, K, has_bias, stream_locks, dev_idx, stream);
     }
   } else if (M <= 64) {
     if (N <= 512 && K >= 1024) {
@@ -5287,14 +5395,17 @@ at::Tensor fused_gate_up_act_mul_fp16(
     int64_t act_type) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.dim() >= 2,
               "fused_gate_up_act_mul_fp16 requires CUDA FP16 x with dim >= 2");
-  TORCH_CHECK(w.is_cuda() && w.dtype() == torch::kFloat16 && w.dim() == 2 && w.is_contiguous(),
-              "fused_gate_up_act_mul_fp16 requires contiguous 2D CUDA FP16 weight");
+  const auto dev = x.device();
+  TORCH_CHECK(w.is_cuda() && w.device() == dev && w.dtype() == torch::kFloat16 &&
+              w.dim() == 2 && w.is_contiguous(),
+              "fused_gate_up_act_mul_fp16 requires contiguous 2D CUDA FP16 weight on same device");
   TORCH_CHECK(act_type == 0 || act_type == 1, "fused_gate_up_act_mul_fp16 supports act_type 0 (silu) or 1 (gelu_tanh)");
   const int64_t two_d = w.size(0);
   const int64_t K = w.size(1);
-  TORCH_CHECK((two_d & 1) == 0 && two_d > 0 && x.size(-1) == K);
+  TORCH_CHECK((two_d & 1) == 0 && two_d > 0 && K > 0 && x.size(-1) == K);
   const int64_t D = two_d >> 1;
 
+  c10::DeviceGuard device_guard(dev);
   auto out_sizes = x.sizes().vec();
   out_sizes.back() = D;
   at::Tensor x_c = x.is_contiguous() ? x : x.contiguous();
@@ -5302,7 +5413,7 @@ at::Tensor fused_gate_up_act_mul_fp16(
   at::Tensor y = at::empty(out_sizes, x.options());
   if (M == 0) return y;
 
-  const int dev_idx = x.device().index();
+  const int dev_idx = dev.index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
   const bool fast_aligned = ((K & 7) == 0) &&
                             ((reinterpret_cast<uintptr_t>(x_c.data_ptr()) & 15) == 0) &&
@@ -5377,19 +5488,24 @@ at::Tensor fused_gate_up_act_mul_fp16(
     const int32_t dp_tiles = (n_tiles / 80) * 80;
     const int32_t sk_tiles = n_tiles - dp_tiles;
     if (sk_tiles > 0 && k_tiles >= 4 && sk_tiles <= SG_FUSED_LOCKS && sk_tiles * k_tiles > sk_tiles) {
-      const int32_t sk_work = sk_tiles * k_tiles;
-      const int32_t grid_ctas = (dp_tiles > 0) ? 80 : ((sk_work < 80) ? sk_work : 80);
-      const int32_t sk_ctas = (sk_work < 80) ? sk_work : 80;
-      if (act_type == 0) {
-        fused_gu_act_bm32_db256_512t_sk_kernel<0><<<grid_ctas, 512, 98304, stream>>>(
-            x_ptr, w_ptr, y_ptr, static_cast<int32_t>(M), static_cast<int32_t>(D), static_cast<int32_t>(K),
-            dp_tiles, sk_tiles, sk_ctas, grid_ctas);
-      } else {
-        fused_gu_act_bm32_db256_512t_sk_kernel<1><<<grid_ctas, 512, 98304, stream>>>(
-            x_ptr, w_ptr, y_ptr, static_cast<int32_t>(M), static_cast<int32_t>(D), static_cast<int32_t>(K),
-            dp_tiles, sk_tiles, sk_ctas, grid_ctas);
+      const SgStreamScratch sc = get_sg_stream_scratch(dev_idx, stream, true);
+      if (sc.locks != nullptr && sc.gu_sk_ws != nullptr) {
+        const int32_t sk_work = sk_tiles * k_tiles;
+        const int32_t grid_ctas = (dp_tiles > 0) ? 80 : ((sk_work < 80) ? sk_work : 80);
+        const int32_t sk_ctas = (sk_work < 80) ? sk_work : 80;
+        if (act_type == 0) {
+          fused_gu_act_bm32_db256_512t_sk_kernel<0><<<grid_ctas, 512, 98304, stream>>>(
+              x_ptr, w_ptr, y_ptr, sc.gu_sk_ws, sc.locks,
+              static_cast<int32_t>(M), static_cast<int32_t>(D), static_cast<int32_t>(K),
+              dp_tiles, sk_tiles, sk_ctas, grid_ctas);
+        } else {
+          fused_gu_act_bm32_db256_512t_sk_kernel<1><<<grid_ctas, 512, 98304, stream>>>(
+              x_ptr, w_ptr, y_ptr, sc.gu_sk_ws, sc.locks,
+              static_cast<int32_t>(M), static_cast<int32_t>(D), static_cast<int32_t>(K),
+              dp_tiles, sk_tiles, sk_ctas, grid_ctas);
+        }
+        return y;
       }
-      return y;
     }
     const dim3 grid(n_tiles, 1, 1);
     if (act_type == 0) {
@@ -5446,18 +5562,22 @@ at::Tensor fused_ple_gate_gelu_mul_fp16(
     const at::Tensor& w_gate,
     const at::Tensor& ple_in) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.dim() == 2 && x.stride(1) == 1);
-  TORCH_CHECK(w_gate.is_cuda() && w_gate.dtype() == torch::kFloat16 && w_gate.dim() == 2 && w_gate.is_contiguous());
-  TORCH_CHECK(ple_in.is_cuda() && ple_in.dtype() == torch::kFloat16 && ple_in.dim() == 2 && ple_in.stride(1) == 1);
+  const auto dev = x.device();
+  TORCH_CHECK(w_gate.is_cuda() && w_gate.device() == dev && w_gate.dtype() == torch::kFloat16 &&
+              w_gate.dim() == 2 && w_gate.is_contiguous());
+  TORCH_CHECK(ple_in.is_cuda() && ple_in.device() == dev && ple_in.dtype() == torch::kFloat16 &&
+              ple_in.dim() == 2 && ple_in.stride(1) == 1);
   const int32_t M = static_cast<int32_t>(x.size(0));
   const int32_t K = static_cast<int32_t>(x.size(1));
   const int32_t N = static_cast<int32_t>(w_gate.size(0));
   TORCH_CHECK(w_gate.size(1) == K && ple_in.size(0) == M && ple_in.size(1) == N);
 
+  c10::DeviceGuard device_guard(dev);
   at::Tensor out = at::empty({M, N}, x.options());
   if (M == 0 || N == 0) return out;
 
   at::Tensor x_c = x.is_contiguous() ? x : x.contiguous();
-  const int dev_idx = x.device().index();
+  const int dev_idx = dev.index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
   const half* x_ptr = reinterpret_cast<const half*>(x_c.data_ptr<at::Half>());
   const half* w_ptr = reinterpret_cast<const half*>(w_gate.data_ptr<at::Half>());

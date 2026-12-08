@@ -14,6 +14,7 @@
 //     HBM2 read/write bus turnarounds!) -> self-resetting atomic last-CTA-wins fused RMSNormGated!
 // Strict IEEE FP32 math (expf, log1pf, rsqrtf, fmaf, RTNE FP16 stores), 0/0 register spills.
 #include <torch/all.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -887,12 +888,29 @@ void gdn_decode_fused_fp16(
               done_cnt.is_contiguous() && done_cnt.numel() >= bh,
               "gdn_decode_fused_fp16 done_cnt too small: need ", bh, " got ", done_cnt.numel());
 
+  const auto dev = mixed_qkv.device();
+  TORCH_CHECK(z.device() == dev && b.device() == dev && a.device() == dev &&
+              conv_w.device() == dev && conv_state.device() == dev && ssm_state.device() == dev &&
+              A_log.device() == dev && dt_bias.device() == dev && norm_weight.device() == dev &&
+              state_indices.device() == dev && out.device() == dev &&
+              scratch_f32.device() == dev && done_cnt.device() == dev,
+              "gdn_decode_fused_fp16 requires all tensors on the same CUDA device");
+  TORCH_CHECK(state_indices.numel() >= B && b.size(0) == B && a.size(0) == B &&
+              z.size(0) == B && out.size(0) == B &&
+              A_log.numel() == HV && dt_bias.numel() == HV,
+              "gdn_decode_fused_fp16 metadata shape mismatch");
   const bool has_bias = conv_b.has_value() && conv_b.value().defined();
+  if (has_bias) {
+    const auto& cb = conv_b.value();
+    TORCH_CHECK(cb.is_cuda() && cb.device() == dev && cb.dtype() == torch::kFloat16 &&
+                cb.is_contiguous() && cb.numel() == (2 * H + HV) * 128);
+  }
   const half* bias_ptr = has_bias ? reinterpret_cast<const half*>(conv_b.value().data_ptr<at::Half>()) : nullptr;
   const bool dt_fp16 = (dt_bias.dtype() == torch::kFloat16);
   const bool nw_fp16 = (norm_weight.dtype() == torch::kFloat16);
   const bool ssm_fp16 = (ssm_state.dtype() == torch::kFloat16);
 
+  c10::DeviceGuard device_guard(dev);
   const half* qkv_p = reinterpret_cast<const half*>(mixed_qkv.data_ptr<at::Half>());
   const half* z_p = reinterpret_cast<const half*>(z.data_ptr<at::Half>());
   const half* b_p = reinterpret_cast<const half*>(b.data_ptr<at::Half>());
@@ -905,7 +923,7 @@ void gdn_decode_fused_fp16(
   const void* nw_p = norm_weight.data_ptr();
   const int32_t* idx_p = state_indices.data_ptr<int32_t>();
   half* out_p = reinterpret_cast<half*>(out.data_ptr<at::Half>());
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(mixed_qkv.device().index()).stream();
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
 
   float* q_tmp = scratch_f32.data_ptr<float>();
   float* k_tmp = q_tmp + q_elems;

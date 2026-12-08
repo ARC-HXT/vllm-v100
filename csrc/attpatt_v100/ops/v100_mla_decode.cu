@@ -11,6 +11,7 @@
 //   - Parallelized split-K merge (dim3(H, B, 2) for small B*H) cutting merge latency by 2-3x!
 //   - Strict IEEE FP32 math (expf, logf, fmaf, RTNE FP16 downcasts), 0/0 register spills.
 #include <torch/all.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -758,22 +759,28 @@ void mla_decode_fp16(
     int64_t num_kv_splits) {
   TORCH_CHECK(q.is_cuda() && q.dtype() == torch::kFloat16 && q.dim() == 3 &&
               q.size(2) == MLA_W && q.stride(2) == 1);
-  TORCH_CHECK(kv_cache.is_cuda() && kv_cache.dtype() == torch::kFloat16 &&
+  const auto dev = q.device();
+  TORCH_CHECK(kv_cache.is_cuda() && kv_cache.device() == dev && kv_cache.dtype() == torch::kFloat16 &&
               (kv_cache.dim() == 3 || kv_cache.dim() == 4) &&
               kv_cache.size(-1) == MLA_W && kv_cache.stride(-1) == 1);
   if (kv_cache.dim() == 4) TORCH_CHECK(kv_cache.size(2) == 1);
-  TORCH_CHECK(block_table.is_cuda() && block_table.dtype() == torch::kInt32 &&
+  TORCH_CHECK(block_table.is_cuda() && block_table.device() == dev && block_table.dtype() == torch::kInt32 &&
               block_table.dim() == 2 && block_table.stride(1) == 1);
-  TORCH_CHECK(seq_lens.is_cuda() && seq_lens.dtype() == torch::kInt32 &&
+  TORCH_CHECK(seq_lens.is_cuda() && seq_lens.device() == dev && seq_lens.dtype() == torch::kInt32 &&
               seq_lens.is_contiguous() && seq_lens.dim() == 1);
-  TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kFloat16 && out.dim() == 3 &&
+  TORCH_CHECK(out.is_cuda() && out.device() == dev && out.dtype() == torch::kFloat16 && out.dim() == 3 &&
               out.size(2) == MLA_R && out.stride(2) == 1);
-  TORCH_CHECK(lse.is_cuda() && (lse.dtype() == torch::kFloat16 || lse.dtype() == torch::kFloat32) &&
+  TORCH_CHECK(lse.is_cuda() && lse.device() == dev &&
+              (lse.dtype() == torch::kFloat16 || lse.dtype() == torch::kFloat32) &&
               lse.dim() == 2 && lse.stride(1) == 1);
 
   const int32_t B = static_cast<int32_t>(q.size(0));
   const int32_t H = static_cast<int32_t>(q.size(1));
   const int32_t page = static_cast<int32_t>(kv_cache.size(1));
+  TORCH_CHECK(page > 0, "mla_decode_fp16 requires page > 0");
+  TORCH_CHECK(out.size(0) == B && out.size(1) == H && lse.size(0) == B && lse.size(1) == H &&
+              seq_lens.size(0) >= B && block_table.size(0) >= B,
+              "mla_decode_fp16 batch/head metadata shape mismatch");
   if (B == 0 || H == 0) return;
 
   // Choose head-tile MT in {1, 2, 4} to minimize KV cache reloads while filling 80 SMs
@@ -804,7 +811,8 @@ void mla_decode_fp16(
   if (nsplit > 1) {
     const int64_t bh_s = static_cast<int64_t>(B) * H * nsplit;
     const int64_t need = bh_s * (MLA_R + 2);
-    TORCH_CHECK(scratch_f32.is_cuda() && scratch_f32.dtype() == torch::kFloat32 &&
+    TORCH_CHECK(scratch_f32.is_cuda() && scratch_f32.device() == dev &&
+                scratch_f32.dtype() == torch::kFloat32 &&
                 scratch_f32.is_contiguous() && scratch_f32.numel() >= need,
                 "mla_decode_fp16 scratch_f32 too small: need ", need, " got ", scratch_f32.numel());
     part_o = scratch_f32.data_ptr<float>();
@@ -812,7 +820,8 @@ void mla_decode_fp16(
     part_l = part_m + bh_s;
   }
 
-  const int dev_idx = q.device().index();
+  c10::DeviceGuard device_guard(dev);
+  const int dev_idx = dev.index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
 
   static std::atomic<uint32_t> init_mask{0};

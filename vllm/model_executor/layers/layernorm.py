@@ -101,37 +101,46 @@ class RMSNorm(CustomOp):
             and self.weight.dtype == torch.float16
             and x.is_cuda
             and x.is_contiguous()
+            and (x.data_ptr() & 15) == 0
+            and self.weight.device == x.device
+            and self.weight.is_contiguous()
+            and (self.weight.data_ptr() & 15) == 0
         ):
-            if residual is None:
-                if x.ndim == 2:
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            if _v100_ops.is_sm70(x.device):
+                if residual is None:
+                    if x.ndim == 2:
+                        return torch.ops._attpatt_v100_ops.rmsnorm_fp16(
+                            x, self.weight, self.variance_epsilon, False
+                        )
+                    orig_shape = x.shape
                     return torch.ops._attpatt_v100_ops.rmsnorm_fp16(
-                        x, self.weight, self.variance_epsilon, False
-                    )
-                orig_shape = x.shape
-                return torch.ops._attpatt_v100_ops.rmsnorm_fp16(
-                    x.view(-1, orig_shape[-1]),
-                    self.weight,
-                    self.variance_epsilon,
-                    False,
-                ).view(orig_shape)
-            elif (
-                residual.dtype == torch.float16
-                and residual.is_cuda
-                and residual.is_contiguous()
-                and residual.shape == x.shape
-            ):
-                if x.ndim == 2:
+                        x.view(-1, orig_shape[-1]),
+                        self.weight,
+                        self.variance_epsilon,
+                        False,
+                    ).view(orig_shape)
+                elif (
+                    residual.dtype == torch.float16
+                    and residual.is_cuda
+                    and residual.device == x.device
+                    and residual.is_contiguous()
+                    and (residual.data_ptr() & 15) == 0
+                    and residual.shape == x.shape
+                ):
+                    if x.ndim == 2:
+                        torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
+                            x, residual, self.weight, self.variance_epsilon, False
+                        )
+                        return x, residual
+                    orig_shape = x.shape
+                    x2 = x.view(-1, orig_shape[-1])
+                    r2 = residual.view(-1, orig_shape[-1])
                     torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
-                        x, residual, self.weight, self.variance_epsilon, False
+                        x2, r2, self.weight, self.variance_epsilon, False
                     )
                     return x, residual
-                orig_shape = x.shape
-                x2 = x.view(-1, orig_shape[-1])
-                r2 = residual.view(-1, orig_shape[-1])
-                torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
-                    x2, r2, self.weight, self.variance_epsilon, False
-                )
-                return x, residual
         if residual is None:
             return ir.ops.rms_norm(
                 x,
@@ -234,37 +243,46 @@ class GemmaRMSNorm(CustomOp):
             and self.weight.dtype == torch.float16
             and x.is_cuda
             and x.is_contiguous()
+            and (x.data_ptr() & 15) == 0
+            and self.weight.device == x.device
+            and self.weight.is_contiguous()
+            and (self.weight.data_ptr() & 15) == 0
         ):
-            if residual is None:
-                if x.ndim == 2:
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            if _v100_ops.is_sm70(x.device):
+                if residual is None:
+                    if x.ndim == 2:
+                        return torch.ops._attpatt_v100_ops.rmsnorm_fp16(
+                            x, self.weight, self.variance_epsilon, True
+                        )
+                    orig_shape = x.shape
                     return torch.ops._attpatt_v100_ops.rmsnorm_fp16(
-                        x, self.weight, self.variance_epsilon, True
-                    )
-                orig_shape = x.shape
-                return torch.ops._attpatt_v100_ops.rmsnorm_fp16(
-                    x.view(-1, orig_shape[-1]),
-                    self.weight,
-                    self.variance_epsilon,
-                    True,
-                ).view(orig_shape)
-            elif (
-                residual.dtype == torch.float16
-                and residual.is_cuda
-                and residual.is_contiguous()
-                and residual.shape == x.shape
-            ):
-                if x.ndim == 2:
+                        x.view(-1, orig_shape[-1]),
+                        self.weight,
+                        self.variance_epsilon,
+                        True,
+                    ).view(orig_shape)
+                elif (
+                    residual.dtype == torch.float16
+                    and residual.is_cuda
+                    and residual.device == x.device
+                    and residual.is_contiguous()
+                    and (residual.data_ptr() & 15) == 0
+                    and residual.shape == x.shape
+                ):
+                    if x.ndim == 2:
+                        torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
+                            x, residual, self.weight, self.variance_epsilon, True
+                        )
+                        return x, residual
+                    orig_shape = x.shape
+                    x2 = x.view(-1, orig_shape[-1])
+                    r2 = residual.view(-1, orig_shape[-1])
                     torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
-                        x, residual, self.weight, self.variance_epsilon, True
+                        x2, r2, self.weight, self.variance_epsilon, True
                     )
                     return x, residual
-                orig_shape = x.shape
-                x2 = x.view(-1, orig_shape[-1])
-                r2 = residual.view(-1, orig_shape[-1])
-                torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
-                    x2, r2, self.weight, self.variance_epsilon, True
-                )
-                return x, residual
         weight = self.weight.float() + 1.0
         if residual is None:
             return ir.ops.rms_norm(x, weight, self.variance_epsilon)

@@ -7,6 +7,7 @@
 //      (supports D in {64, 128, 256, 512}, full or partial rotary_dim, optional K/V, arbitrary row strides).
 // Strict IEEE math (1.0f / sqrtf, FP32 variance & rotation, RTNE downcasts), <= 8 KiB SMEM, 0 register spills.
 #include <torch/all.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1591,17 +1592,26 @@ __global__ void __launch_bounds__(128, 8) fused_act_and_mul_vec8_kernel(
 // Host Dispatch Wrappers (100% Dynamo / AOTAutograd / CUDA-Graph friendly:
 // zero aliased mutable inputs, clean Meta impls registered in v100_ops_bind.cpp)
 // ---------------------------------------------------------------------------
+static inline bool is_aligned16(const void* ptr) {
+  return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
+}
+
 at::Tensor rmsnorm_fp16(
     const at::Tensor& x,
     const at::Tensor& weight,
     double eps,
     bool unit_offset) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.dim() == 2 && x.stride(1) == 1);
-  TORCH_CHECK(weight.is_cuda() && weight.dtype() == torch::kFloat16 && weight.is_contiguous());
+  TORCH_CHECK(weight.is_cuda() && weight.device() == x.device() &&
+              weight.dtype() == torch::kFloat16 && weight.is_contiguous());
   const int32_t M = static_cast<int32_t>(x.size(0));
   const int32_t H = static_cast<int32_t>(x.size(1));
+  TORCH_CHECK(weight.numel() == H, "rmsnorm_fp16 weight length must match hidden dim H");
   TORCH_CHECK((H & 7) == 0 && (x.stride(0) & 7) == 0,
               "rmsnorm_fp16 requires H and row stride divisible by 8");
+  TORCH_CHECK(is_aligned16(x.data_ptr()) && is_aligned16(weight.data_ptr()),
+              "rmsnorm_fp16 requires 16-byte aligned pointers");
+  c10::DeviceGuard device_guard(x.device());
   at::Tensor out = at::empty({M, H}, x.options());
   if (M == 0) return out;
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
@@ -1623,13 +1633,21 @@ void fused_add_rmsnorm_fp16(
     double eps,
     bool unit_offset) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.dim() == 2 && x.stride(1) == 1);
-  TORCH_CHECK(residual.is_cuda() && residual.dtype() == torch::kFloat16 && residual.dim() == 2 && residual.stride(1) == 1);
-  TORCH_CHECK(weight.is_cuda() && weight.dtype() == torch::kFloat16 && weight.is_contiguous());
+  TORCH_CHECK(residual.is_cuda() && residual.device() == x.device() &&
+              residual.dtype() == torch::kFloat16 && residual.dim() == 2 && residual.stride(1) == 1);
+  TORCH_CHECK(weight.is_cuda() && weight.device() == x.device() &&
+              weight.dtype() == torch::kFloat16 && weight.is_contiguous());
+  TORCH_CHECK(x.sizes() == residual.sizes(), "fused_add_rmsnorm_fp16 requires x and residual to have matching shapes");
   const int32_t M = static_cast<int32_t>(x.size(0));
   const int32_t H = static_cast<int32_t>(x.size(1));
+  TORCH_CHECK(weight.numel() == H, "fused_add_rmsnorm_fp16 weight length must match hidden dim H");
   TORCH_CHECK((H & 7) == 0 && (x.stride(0) & 7) == 0 && (residual.stride(0) & 7) == 0,
               "fused_add_rmsnorm_fp16 requires H and row strides divisible by 8");
+  TORCH_CHECK(is_aligned16(x.data_ptr()) && is_aligned16(residual.data_ptr()) &&
+              is_aligned16(weight.data_ptr()),
+              "fused_add_rmsnorm_fp16 requires 16-byte aligned pointers");
   if (M == 0) return;
+  c10::DeviceGuard device_guard(x.device());
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
   half* xp = reinterpret_cast<half*>(x.data_ptr<at::Half>());
   half* rp = reinterpret_cast<half*>(residual.data_ptr<at::Half>());
@@ -1649,13 +1667,23 @@ std::tuple<at::Tensor, at::Tensor> fused_post_add_pre_rmsnorm_fp16(
     double eps,
     bool unit_offset) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.dim() == 2 && x.stride(1) == 1);
-  TORCH_CHECK(residual.is_cuda() && residual.dtype() == torch::kFloat16 && residual.dim() == 2 && residual.stride(1) == 1);
-  TORCH_CHECK(w_post.is_cuda() && w_post.dtype() == torch::kFloat16 && w_post.is_contiguous());
-  TORCH_CHECK(w_pre.is_cuda() && w_pre.dtype() == torch::kFloat16 && w_pre.is_contiguous());
+  TORCH_CHECK(residual.is_cuda() && residual.device() == x.device() &&
+              residual.dtype() == torch::kFloat16 && residual.dim() == 2 && residual.stride(1) == 1);
+  TORCH_CHECK(w_post.is_cuda() && w_post.device() == x.device() &&
+              w_post.dtype() == torch::kFloat16 && w_post.is_contiguous());
+  TORCH_CHECK(w_pre.is_cuda() && w_pre.device() == x.device() &&
+              w_pre.dtype() == torch::kFloat16 && w_pre.is_contiguous());
+  TORCH_CHECK(x.sizes() == residual.sizes(), "fused_post_add_pre_rmsnorm_fp16 requires matching x and residual shapes");
   const int32_t M = static_cast<int32_t>(x.size(0));
   const int32_t H = static_cast<int32_t>(x.size(1));
+  TORCH_CHECK(w_post.numel() == H && w_pre.numel() == H,
+              "fused_post_add_pre_rmsnorm_fp16 weight lengths must match hidden dim H");
   TORCH_CHECK((H & 7) == 0 && (x.stride(0) & 7) == 0 && (residual.stride(0) & 7) == 0,
               "fused_post_add_pre_rmsnorm_fp16 requires H and row strides divisible by 8");
+  TORCH_CHECK(is_aligned16(x.data_ptr()) && is_aligned16(residual.data_ptr()) &&
+              is_aligned16(w_post.data_ptr()) && is_aligned16(w_pre.data_ptr()),
+              "fused_post_add_pre_rmsnorm_fp16 requires 16-byte aligned pointers");
+  c10::DeviceGuard device_guard(x.device());
   at::Tensor out = at::empty({M, H}, x.options());
   at::Tensor new_res = at::empty({M, H}, residual.options());
   if (M == 0) return {out, new_res};
@@ -1772,8 +1800,10 @@ void fused_qkv_norm_rope_fp16(
     bool is_neox,
     bool has_v_norm) {
   TORCH_CHECK(qkv.is_cuda() && qkv.dtype() == torch::kFloat16 && qkv.dim() == 2 && qkv.stride(1) == 1);
-  TORCH_CHECK(positions.is_cuda() && positions.dtype() == torch::kInt64 && positions.is_contiguous());
-  TORCH_CHECK(cos_sin_cache.is_cuda() && cos_sin_cache.is_contiguous() &&
+  const auto dev = qkv.device();
+  TORCH_CHECK(positions.is_cuda() && positions.device() == dev &&
+              positions.dtype() == torch::kInt64 && positions.is_contiguous());
+  TORCH_CHECK(cos_sin_cache.is_cuda() && cos_sin_cache.device() == dev && cos_sin_cache.is_contiguous() &&
               (cos_sin_cache.dtype() == torch::kFloat16 || cos_sin_cache.dtype() == torch::kFloat32));
   TORCH_CHECK(head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512,
               "fused_qkv_norm_rope_fp16 supports head_dim in {64, 128, 256, 512}");
@@ -1781,27 +1811,42 @@ void fused_qkv_norm_rope_fp16(
   TORCH_CHECK(q_size > 0 && q_size % head_dim == 0 && kv_size >= 0 && kv_size % head_dim == 0);
   TORCH_CHECK(qkv.size(1) >= q_size + (kv_size > 0 ? (has_v_norm ? 2 * kv_size : kv_size) : 0));
   const int32_t T = static_cast<int32_t>(qkv.size(0));
+  TORCH_CHECK(positions.numel() >= T, "fused_qkv_norm_rope_fp16 positions length must be >= T");
   if (T == 0) return;
 
   const int32_t Hq = static_cast<int32_t>(q_size / head_dim);
   const int32_t Hk = static_cast<int32_t>(kv_size / head_dim);
   const int32_t Hv = (has_v_norm && Hk > 0) ? Hk : 0;
   const int64_t s0 = qkv.stride(0);
+  TORCH_CHECK((s0 & 7) == 0 && is_aligned16(qkv.data_ptr()),
+              "fused_qkv_norm_rope_fp16 requires qkv stride(0) divisible by 8 and 16-byte aligned pointer");
   half* base = reinterpret_cast<half*>(qkv.data_ptr<at::Half>());
   half* qp = base;
   half* kp = (Hk > 0) ? (base + q_size) : nullptr;
   half* vp = (Hv > 0) ? (base + q_size + kv_size) : nullptr;
 
-  const half* qwp = (q_w.has_value() && q_w.value().defined())
-                        ? reinterpret_cast<const half*>(q_w.value().data_ptr<at::Half>())
-                        : nullptr;
-  const half* kwp = (k_w.has_value() && k_w.value().defined())
-                        ? reinterpret_cast<const half*>(k_w.value().data_ptr<at::Half>())
-                        : nullptr;
+  const bool has_qw = q_w.has_value() && q_w.value().defined();
+  const bool has_kw = k_w.has_value() && k_w.value().defined();
+  if (has_qw) {
+    const auto& qw = q_w.value();
+    TORCH_CHECK(qw.is_cuda() && qw.device() == dev && qw.dtype() == torch::kFloat16 &&
+                qw.is_contiguous() && qw.numel() == head_dim);
+  }
+  if (has_kw) {
+    const auto& kw = k_w.value();
+    TORCH_CHECK(kw.is_cuda() && kw.device() == dev && kw.dtype() == torch::kFloat16 &&
+                kw.is_contiguous() && kw.numel() == head_dim);
+  } else {
+    TORCH_CHECK(Hk == 0 || !has_qw,
+                "fused_qkv_norm_rope_fp16 requires k_w when kv_size > 0 and q_w is provided");
+  }
+  const half* qwp = has_qw ? reinterpret_cast<const half*>(q_w.value().data_ptr<at::Half>()) : nullptr;
+  const half* kwp = has_kw ? reinterpret_cast<const half*>(k_w.value().data_ptr<at::Half>()) : nullptr;
   const int64_t* pos = positions.data_ptr<int64_t>();
   const bool cs_fp32 = (cos_sin_cache.dtype() == torch::kFloat32);
   const void* cs = cos_sin_cache.data_ptr();
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(qkv.device().index()).stream();
+  c10::DeviceGuard device_guard(dev);
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
 
   if (head_dim == 64) {
     dispatch_qk_norm_rope<64>(qp, kp, vp, qwp, kwp, pos, cs, s0, s0, s0, T, Hq, Hk, Hv,
@@ -1826,17 +1871,32 @@ at::Tensor fused_post_add_scale_rmsnorm_fp16(
     double eps,
     bool unit_offset) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.dim() == 2 && x.stride(1) == 1);
-  TORCH_CHECK(residual.is_cuda() && residual.dtype() == torch::kFloat16 && residual.dim() == 2 && residual.stride(1) == 1);
-  TORCH_CHECK(w_post.is_cuda() && w_post.dtype() == torch::kFloat16 && w_post.is_contiguous());
+  const auto dev = x.device();
+  TORCH_CHECK(residual.is_cuda() && residual.device() == dev &&
+              residual.dtype() == torch::kFloat16 && residual.dim() == 2 && residual.stride(1) == 1);
+  TORCH_CHECK(w_post.is_cuda() && w_post.device() == dev &&
+              w_post.dtype() == torch::kFloat16 && w_post.is_contiguous());
+  TORCH_CHECK(x.sizes() == residual.sizes());
   const int32_t M = static_cast<int32_t>(x.size(0));
   const int32_t H = static_cast<int32_t>(x.size(1));
+  TORCH_CHECK(w_post.numel() == H);
   TORCH_CHECK((H & 7) == 0 && (x.stride(0) & 7) == 0 && (residual.stride(0) & 7) == 0);
+  TORCH_CHECK(is_aligned16(x.data_ptr()) && is_aligned16(residual.data_ptr()) &&
+              is_aligned16(w_post.data_ptr()),
+              "fused_post_add_scale_rmsnorm_fp16 requires 16-byte aligned pointers");
+  const bool has_scale = scale_opt.has_value() && scale_opt.value().defined();
+  if (has_scale) {
+    const auto& sc = scale_opt.value();
+    TORCH_CHECK(sc.is_cuda() && sc.device() == dev && sc.is_contiguous() &&
+                sc.numel() >= 1 && (sc.dtype() == torch::kFloat16 || sc.dtype() == torch::kFloat32),
+                "fused_post_add_scale_rmsnorm_fp16 scale must be CUDA FP16/FP32 contiguous with numel >= 1");
+  }
+  c10::DeviceGuard device_guard(dev);
   at::Tensor out = at::empty({M, H}, x.options());
   if (M == 0) return out;
-  const bool has_scale = scale_opt.has_value() && scale_opt.value().defined();
   const bool scale_fp16 = has_scale && (scale_opt.value().dtype() == torch::kFloat16);
   const void* sp = has_scale ? scale_opt.value().data_ptr() : nullptr;
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
   const half* xp = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
   const half* rp = reinterpret_cast<const half*>(residual.data_ptr<at::Half>());
   const half* wpp = reinterpret_cast<const half*>(w_post.data_ptr<at::Half>());
@@ -1867,19 +1927,30 @@ std::tuple<at::Tensor, at::Tensor> fused_post_add_scale_pre_rmsnorm_fp16(
     double eps,
     bool unit_offset) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.dim() == 2 && x.stride(1) == 1);
-  TORCH_CHECK(residual.is_cuda() && residual.dtype() == torch::kFloat16 && residual.dim() == 2 && residual.stride(1) == 1);
-  TORCH_CHECK(w_post.is_cuda() && w_post.dtype() == torch::kFloat16 && w_post.is_contiguous());
-  TORCH_CHECK(w_pre.is_cuda() && w_pre.dtype() == torch::kFloat16 && w_pre.is_contiguous());
-  TORCH_CHECK(scale.is_cuda() && (scale.dtype() == torch::kFloat16 || scale.dtype() == torch::kFloat32));
+  const auto dev = x.device();
+  TORCH_CHECK(residual.is_cuda() && residual.device() == dev &&
+              residual.dtype() == torch::kFloat16 && residual.dim() == 2 && residual.stride(1) == 1);
+  TORCH_CHECK(w_post.is_cuda() && w_post.device() == dev &&
+              w_post.dtype() == torch::kFloat16 && w_post.is_contiguous());
+  TORCH_CHECK(w_pre.is_cuda() && w_pre.device() == dev &&
+              w_pre.dtype() == torch::kFloat16 && w_pre.is_contiguous());
+  TORCH_CHECK(scale.is_cuda() && scale.device() == dev && scale.is_contiguous() && scale.numel() >= 1 &&
+              (scale.dtype() == torch::kFloat16 || scale.dtype() == torch::kFloat32));
+  TORCH_CHECK(x.sizes() == residual.sizes());
   const int32_t M = static_cast<int32_t>(x.size(0));
   const int32_t H = static_cast<int32_t>(x.size(1));
+  TORCH_CHECK(w_post.numel() == H && w_pre.numel() == H);
   TORCH_CHECK((H & 7) == 0 && (x.stride(0) & 7) == 0 && (residual.stride(0) & 7) == 0);
+  TORCH_CHECK(is_aligned16(x.data_ptr()) && is_aligned16(residual.data_ptr()) &&
+              is_aligned16(w_post.data_ptr()) && is_aligned16(w_pre.data_ptr()),
+              "fused_post_add_scale_pre_rmsnorm_fp16 requires 16-byte aligned pointers");
+  c10::DeviceGuard device_guard(dev);
   at::Tensor out = at::empty({M, H}, x.options());
   at::Tensor new_res = at::empty({M, H}, residual.options());
   if (M == 0) return {out, new_res};
   const bool scale_fp16 = (scale.dtype() == torch::kFloat16);
   const void* sp = scale.data_ptr();
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
   const half* xp = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
   const half* rp = reinterpret_cast<const half*>(residual.data_ptr<at::Half>());
   const half* wpp = reinterpret_cast<const half*>(w_post.data_ptr<at::Half>());
@@ -1912,18 +1983,26 @@ void fused_gdn_gated_rmsnorm_fp16(
     bool norm_before_gate,
     bool is_silu) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.dim() == 2 && x.stride(1) == 1);
-  TORCH_CHECK(z.is_cuda() && z.dtype() == torch::kFloat16 && z.dim() == 2 && z.stride(1) == 1);
-  TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kFloat16 && out.dim() == 2 && out.stride(1) == 1);
-  TORCH_CHECK(weight.is_cuda() && weight.is_contiguous() &&
+  const auto dev = x.device();
+  TORCH_CHECK(z.is_cuda() && z.device() == dev && z.dtype() == torch::kFloat16 && z.dim() == 2 && z.stride(1) == 1);
+  TORCH_CHECK(out.is_cuda() && out.device() == dev && out.dtype() == torch::kFloat16 && out.dim() == 2 && out.stride(1) == 1);
+  TORCH_CHECK(weight.is_cuda() && weight.device() == dev && weight.is_contiguous() &&
               (weight.dtype() == torch::kFloat16 || weight.dtype() == torch::kFloat32));
   TORCH_CHECK(head_v_dim == 128, "fused_gdn_gated_rmsnorm_fp16 requires head_v_dim == 128");
+  TORCH_CHECK(x.sizes() == z.sizes() && x.sizes() == out.sizes(),
+              "fused_gdn_gated_rmsnorm_fp16 requires matching x, z, and out shapes");
+  TORCH_CHECK(num_v_heads >= 0 && x.size(1) == num_v_heads * 128 && weight.numel() == 128);
   TORCH_CHECK((x.stride(0) & 7) == 0 && (z.stride(0) & 7) == 0 && (out.stride(0) & 7) == 0);
+  TORCH_CHECK(is_aligned16(x.data_ptr()) && is_aligned16(z.data_ptr()) &&
+              is_aligned16(out.data_ptr()) && is_aligned16(weight.data_ptr()),
+              "fused_gdn_gated_rmsnorm_fp16 requires 16-byte aligned pointers");
   const int32_t M = static_cast<int32_t>(x.size(0));
   const int32_t H = static_cast<int32_t>(num_v_heads);
   if (M == 0 || H == 0) return;
 
+  c10::DeviceGuard device_guard(dev);
   const int32_t blocks = (M * H + 7) / 8;
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
   const half* xp = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
   const half* zp = reinterpret_cast<const half*>(z.data_ptr<at::Half>());
   const void* wp = weight.data_ptr();
@@ -1976,6 +2055,7 @@ at::Tensor fused_act_and_mul_fp16(
     M = x.numel() / two_d;
   }
 
+  c10::DeviceGuard device_guard(x.device());
   auto out_sizes = x.sizes().vec();
   out_sizes.back() = D;
   at::Tensor out = at::empty(out_sizes, x.options());
@@ -2017,19 +2097,41 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qk_rmsnorm_rope_gate_fp16(
     int64_t mrope_section_h,
     int64_t mrope_section_w) {
   TORCH_CHECK(q_gate.is_cuda() && q_gate.dtype() == torch::kFloat16 && q_gate.dim() == 2 && q_gate.stride(1) == 1);
-  TORCH_CHECK(k.is_cuda() && k.dtype() == torch::kFloat16 && k.dim() == 2 && k.stride(1) == 1);
-  TORCH_CHECK(q_weight.is_cuda() && q_weight.dtype() == torch::kFloat16 && q_weight.is_contiguous());
-  TORCH_CHECK(k_weight.is_cuda() && k_weight.dtype() == torch::kFloat16 && k_weight.is_contiguous());
-  TORCH_CHECK(cos_sin_cache.is_cuda() && cos_sin_cache.stride(-1) == 1 &&
+  const auto dev = q_gate.device();
+  TORCH_CHECK(k.is_cuda() && k.device() == dev && k.dtype() == torch::kFloat16 && k.dim() == 2 && k.stride(1) == 1);
+  TORCH_CHECK(q_weight.is_cuda() && q_weight.device() == dev && q_weight.dtype() == torch::kFloat16 &&
+              q_weight.is_contiguous() && q_weight.numel() == head_dim);
+  TORCH_CHECK(k_weight.is_cuda() && k_weight.device() == dev && k_weight.dtype() == torch::kFloat16 &&
+              k_weight.is_contiguous() && k_weight.numel() == head_dim);
+  TORCH_CHECK(cos_sin_cache.is_cuda() && cos_sin_cache.device() == dev && cos_sin_cache.stride(-1) == 1 &&
               (cos_sin_cache.dtype() == torch::kFloat16 || cos_sin_cache.dtype() == torch::kFloat32));
-  TORCH_CHECK(positions.is_cuda() && (positions.dtype() == torch::kInt64 || positions.dtype() == torch::kInt32));
+  TORCH_CHECK(positions.is_cuda() && positions.device() == dev &&
+              (positions.dtype() == torch::kInt64 || positions.dtype() == torch::kInt32));
   TORCH_CHECK(head_dim == 128 || head_dim == 256, "fused_qk_rmsnorm_rope_gate_fp16 supports head_dim in {128, 256}");
-  TORCH_CHECK(rotary_dim == 32 || rotary_dim == 64 || rotary_dim == 128 || rotary_dim == 256);
+  TORCH_CHECK((rotary_dim == 32 || rotary_dim == 64 || rotary_dim == 128 || rotary_dim == 256) &&
+              rotary_dim <= head_dim, "fused_qk_rmsnorm_rope_gate_fp16 requires rotary_dim <= head_dim");
+  TORCH_CHECK(num_q_heads > 0 && num_kv_heads > 0 &&
+              q_gate.size(0) == k.size(0) &&
+              q_gate.size(1) == num_q_heads * 2 * head_dim &&
+              k.size(1) == num_kv_heads * head_dim);
   TORCH_CHECK((q_gate.stride(0) & 7) == 0 && (k.stride(0) & 7) == 0);
+  TORCH_CHECK(is_aligned16(q_gate.data_ptr()) && is_aligned16(k.data_ptr()) &&
+              is_aligned16(q_weight.data_ptr()) && is_aligned16(k_weight.data_ptr()),
+              "fused_qk_rmsnorm_rope_gate_fp16 requires 16-byte aligned pointers");
 
   const int32_t M = static_cast<int32_t>(q_gate.size(0));
+  if (positions.dim() == 1) {
+    TORCH_CHECK(positions.size(0) >= M, "1D positions must have length >= M");
+  } else {
+    TORCH_CHECK(positions.dim() == 2 && positions.size(0) == 3 && positions.size(1) >= M,
+                "MRoPE positions must have shape [3, >=M]");
+    TORCH_CHECK(mrope_section_h >= 0 && mrope_section_w >= 0 &&
+                2 * (mrope_section_h + mrope_section_w) <= rotary_dim,
+                "MRoPE section bounds exceed rotary_dim");
+  }
   const int32_t Hq = static_cast<int32_t>(num_q_heads);
   const int32_t Hkv = static_cast<int32_t>(num_kv_heads);
+  c10::DeviceGuard device_guard(dev);
   at::Tensor q_out = at::empty({M, Hq * head_dim}, q_gate.options());
   at::Tensor k_out = at::empty({M, Hkv * head_dim}, k.options());
   at::Tensor gate_out = at::empty({M, Hq * head_dim}, q_gate.options());
@@ -2081,11 +2183,15 @@ at::Tensor fused_sigmoid_gate_mul_fp16(
     const at::Tensor& x,
     const at::Tensor& gate) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.dim() == 2 && x.stride(1) == 1);
-  TORCH_CHECK(gate.is_cuda() && gate.dtype() == torch::kFloat16 && gate.dim() == 2 && gate.stride(1) == 1);
+  TORCH_CHECK(gate.is_cuda() && gate.device() == x.device() &&
+              gate.dtype() == torch::kFloat16 && gate.dim() == 2 && gate.stride(1) == 1);
   TORCH_CHECK(x.sizes() == gate.sizes());
   const int64_t M = x.size(0);
   const int32_t H = static_cast<int32_t>(x.size(1));
   TORCH_CHECK((H & 7) == 0 && (x.stride(0) & 7) == 0 && (gate.stride(0) & 7) == 0);
+  TORCH_CHECK(is_aligned16(x.data_ptr()) && is_aligned16(gate.data_ptr()),
+              "fused_sigmoid_gate_mul_fp16 requires 16-byte aligned pointers");
+  c10::DeviceGuard device_guard(x.device());
   at::Tensor out = at::empty({M, H}, x.options());
   if (M == 0 || H == 0) return out;
 

@@ -37,22 +37,42 @@ _loaded: bool | None = None
 _logged: set[str] = set()
 _retired: list[torch.Tensor] = []
 
-# Per-device CUDA-graph-safe scratch buffers (allocated lazily outside capture)
+# Per-(device, stream) CUDA-graph-safe scratch buffers (allocated lazily outside capture)
 _moe_scratch_i32: dict[int, torch.Tensor] = {}
-_gemm_ws_f32: dict[int, torch.Tensor] = {}
-_attn_scratch_f32: dict[int, torch.Tensor] = {}
-_sample_scratch_i32: dict[int, torch.Tensor] = {}
-_gdn_ws_f16: dict[int, torch.Tensor] = {}
-_gdn_ws_f32: dict[int, torch.Tensor] = {}
-_gdn_dec_ws_f32: dict[int, torch.Tensor] = {}
-_gdn_dec_done_i32: dict[int, torch.Tensor] = {}
+_gemm_ws_f32: dict[tuple[int, int], torch.Tensor] = {}
+_attn_scratch_f32: dict[tuple[int, int], torch.Tensor] = {}
+_sample_scratch_i32: dict[tuple[int, int], torch.Tensor] = {}
+_gdn_ws_f16: dict[tuple[int, int], torch.Tensor] = {}
+_gdn_ws_f32: dict[tuple[int, int], torch.Tensor] = {}
+_gdn_dec_ws_f32: dict[tuple[int, int], torch.Tensor] = {}
+_gdn_dec_done_i32: dict[tuple[int, int], torch.Tensor] = {}
 _mla_ws_f32: dict[int, torch.Tensor] = {}
 _dlm_lm_hidden_f16: dict[int, torch.Tensor] = {}
 _dlm_lm_src_i64: dict[int, torch.Tensor] = {}
 _dlm_lm_flat_i64: dict[int, torch.Tensor] = {}
 _dlm_lm_logits_f32: dict[int, torch.Tensor] = {}
 _dlm_lm_cnt_i32: dict[int, torch.Tensor] = {}
-_attn_locked: set[int] = set()
+_attn_locked: set[tuple[int, int]] = set()
+
+
+def _stream_key(device) -> tuple[int, int]:
+    i = _dev_idx(device)
+    if torch.cuda.is_available():
+        return (i, int(torch.cuda.current_stream(i).cuda_stream))
+    return (i, 0)
+
+
+def _lookup_stream_buf(store: dict[tuple[int, int], torch.Tensor], device, need: int) -> tuple[tuple[int, int], torch.Tensor | None]:
+    key = _stream_key(device)
+    buf = store.get(key)
+    if buf is not None and buf.numel() >= need:
+        return key, buf
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        # Reuse pre-reserved default-stream buffer if capture runs on a fresh capture stream
+        fallback = store.get((key[0], 0))
+        if fallback is not None and fallback.numel() >= need:
+            return (key[0], 0), fallback
+    return key, buf
 _sm70_cache: dict[int, bool] = {}
 _has_prefill_gemm: bool | None = None
 _has_gdn_prefill_full: bool | None = None
@@ -403,6 +423,13 @@ def skinny_gemm_split_k(M: int, N: int, K: int) -> int:
         sk = 1
         while n_blocks * sk < 320 and sk < 8 and (K // (sk * 2)) >= 512:
             sk *= 2
+        k_vecs = K >> 3
+        while sk > 1:
+            kvps = (((k_vecs + sk - 1) // sk) + 31) & ~31
+            eff_sk = (k_vecs + kvps - 1) // kvps
+            if eff_sk == sk:
+                break
+            sk = eff_sk
         return sk
     return 1
 
@@ -421,9 +448,9 @@ def skinny_gemm_workspace_floats(M: int, N: int, K: int) -> int:
 
 
 def reserve_gemm_workspace(device, min_floats: int = 8 * 1024 * 1024) -> torch.Tensor:
-    """Reserve per-device zero-initialized FP32 workspace for skinny_gemm (default 32 MB = 8M floats)."""
-    i = _dev_idx(device)
-    buf = _gemm_ws_f32.get(i)
+    """Reserve per-(device, stream) zero-initialized FP32 workspace for skinny_gemm (default 32 MB = 8M floats)."""
+    key, buf = _lookup_stream_buf(_gemm_ws_f32, device, min_floats)
+    i = key[0]
     if buf is None or buf.numel() < min_floats:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("attpatt V100 skinny_gemm workspace must be reserved before CUDA graph capture")
@@ -431,7 +458,9 @@ def reserve_gemm_workspace(device, min_floats: int = 8 * 1024 * 1024) -> torch.T
             _retired.append(buf)
         # Zero-init once so in-kernel Stream-K locks start at 0 (and self-reset to 0 after every call).
         buf = torch.zeros(min_floats, dtype=torch.float32, device=torch.device("cuda", i))
-        _gemm_ws_f32[i] = buf
+        _gemm_ws_f32[key] = buf
+        if (i, 0) not in _gemm_ws_f32 or _gemm_ws_f32[(i, 0)].numel() < min_floats:
+            _gemm_ws_f32[(i, 0)] = buf
     return buf
 
 
@@ -451,14 +480,12 @@ def skinny_gemm(
         y = torch.empty((*x.shape[:-1], N), dtype=x.dtype, device=x.device)
     else:
         y = out
-    dev_i = x.device.index
-    if dev_i is None:
-        dev_i = torch.cuda.current_device()
-    ws = _gemm_ws_f32.get(dev_i)
+    _, ws = _lookup_stream_buf(_gemm_ws_f32, x.device, 2_621_952)
     # Default 8M-float reservation exceeds worst-case workspace for all valid M <= 128 shapes
     # (512-word lock header + max Stream-K = 2,621,952 floats; max Regime-1 split-K = 41,472 floats).
     if ws is None or ws.numel() < 2_621_952:
         need = skinny_gemm_workspace_floats(M, N, K)
+        _, ws = _lookup_stream_buf(_gemm_ws_f32, x.device, need)
         if ws is None or ws.numel() < need:
             if torch.cuda.is_current_stream_capturing():
                 if need == 0:
@@ -487,17 +514,20 @@ def reserve(device, max_rows, num_q_heads, max_tokens=None, page=None, exact=Fal
     split_impl = os.environ.get("ATTPATT_V100_SPLIT_IMPL", "auto")
     route = decode_attn_route(num_q_heads=num_q_heads, num_kv_heads=hkv, head_dim=head_dim, split_impl=split_impl)
     if route == "cuda_aot" and available():
-        i = _dev_idx(device)
         need = decode_attn_scratch_floats(max_rows, num_q_heads, head_dim, hkv)
-        buf = _attn_scratch_f32.get(i)
+        key, buf = _lookup_stream_buf(_attn_scratch_f32, device, need)
+        i = key[0]
         if buf is None or (buf.numel() < need) or (exact and buf.numel() != need):
-            if i in _attn_locked:
+            if key in _attn_locked:
                 raise RuntimeError("attpatt V100 CUDA decode scratch is captured by a CUDA graph and cannot be reallocated")
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("attpatt V100 CUDA decode scratch: call reserve() before CUDA graph capture")
             if buf is not None:
                 _retired.append(buf)
-            _attn_scratch_f32[i] = buf = torch.empty(need, dtype=torch.float32, device=torch.device("cuda", i))
+            buf = torch.empty(need, dtype=torch.float32, device=torch.device("cuda", i))
+            _attn_scratch_f32[key] = buf
+            if (i, 0) not in _attn_scratch_f32 or _attn_scratch_f32[(i, 0)].numel() < need:
+                _attn_scratch_f32[(i, 0)] = buf
             _log(f"reserved CUDA decode scratch {need * 4 / 1e6:.1f} MB on cuda:{i} "
                  f"(up to {max_rows} rows x {num_q_heads} q heads x D={head_dim})")
         return buf
@@ -512,13 +542,12 @@ def decode_attention(q, k_cache, v_cache, out, block_table, seq_lens, scale, win
     split_impl = os.environ.get("ATTPATT_V100_SPLIT_IMPL", "auto")
     route = decode_attn_route(num_q_heads=nq, num_kv_heads=hkv, head_dim=D, split_impl=split_impl)
     if route == "cuda_aot" and available():
-        i = _dev_idx(q.device)
         need = decode_attn_scratch_floats(B, nq, D, hkv)
-        buf = _attn_scratch_f32.get(i)
+        key, buf = _lookup_stream_buf(_attn_scratch_f32, q.device, need)
         if buf is None or buf.numel() < need:
             buf = reserve(q.device, max(B, 64), nq, head_dim=D, num_kv_heads=hkv)
         if torch.cuda.is_current_stream_capturing():
-            _attn_locked.add(i)
+            _attn_locked.add(key)
         torch.ops._attpatt_v100_ops.decode_attn_fp16(
             q, k_cache, v_cache, out, block_table, seq_lens, buf, float(scale), int(window), float(softcap)
         )
@@ -536,15 +565,21 @@ def sample_topk_available() -> bool:
 
 
 def _get_sample_scratch(device, need_words: int) -> torch.Tensor:
-    i = _dev_idx(device)
-    buf = _sample_scratch_i32.get(i)
+    key, buf = _lookup_stream_buf(_sample_scratch_i32, device, need_words)
+    i = key[0]
     if buf is None or buf.numel() < need_words:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"attpatt V100 sample scratch ({need_words} words) must be reserved before CUDA graph capture"
+            )
         if buf is not None:
             _retired.append(buf)
         # Generous default (covers up to B=256, S=64/16, K_CAP=64, 4 arrays -> ~1.1M words = 4.4 MB)
         cap = max(need_words, 1024 * 1024)
         buf = torch.empty(cap, dtype=torch.int32, device=torch.device("cuda", i))
-        _sample_scratch_i32[i] = buf
+        _sample_scratch_i32[key] = buf
+        if (i, 0) not in _sample_scratch_i32 or _sample_scratch_i32[(i, 0)].numel() < cap:
+            _sample_scratch_i32[(i, 0)] = buf
     return buf
 
 
@@ -638,24 +673,36 @@ def gdn_prefill_enabled(device=None) -> bool:
 
 
 def _get_gdn_prefill_scratch(device, need_f16: int) -> torch.Tensor:
-    i = device.index if isinstance(device, torch.device) and device.index is not None else _dev_idx(device)
-    buf = _gdn_ws_f16.get(i)
+    key, buf = _lookup_stream_buf(_gdn_ws_f16, device, need_f16)
+    i = key[0]
     if buf is None or buf.numel() < need_f16:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"attpatt V100 GDN prefill FP16 scratch ({need_f16} halves) must be reserved before CUDA graph capture"
+            )
         if buf is not None:
             _retired.append(buf)
         buf = torch.empty(need_f16, dtype=torch.float16, device=torch.device("cuda", i))
-        _gdn_ws_f16[i] = buf
+        _gdn_ws_f16[key] = buf
+        if (i, 0) not in _gdn_ws_f16 or _gdn_ws_f16[(i, 0)].numel() < need_f16:
+            _gdn_ws_f16[(i, 0)] = buf
     return buf
 
 
 def _get_gdn_prefill_scratch_f32(device, need_f32: int) -> torch.Tensor:
-    i = device.index if isinstance(device, torch.device) and device.index is not None else _dev_idx(device)
-    buf = _gdn_ws_f32.get(i)
+    key, buf = _lookup_stream_buf(_gdn_ws_f32, device, need_f32)
+    i = key[0]
     if buf is None or buf.numel() < need_f32:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"attpatt V100 GDN prefill FP32 scratch ({need_f32} floats) must be reserved before CUDA graph capture"
+            )
         if buf is not None:
             _retired.append(buf)
         buf = torch.empty(need_f32, dtype=torch.float32, device=torch.device("cuda", i))
-        _gdn_ws_f32[i] = buf
+        _gdn_ws_f32[key] = buf
+        if (i, 0) not in _gdn_ws_f32 or _gdn_ws_f32[(i, 0)].numel() < need_f32:
+            _gdn_ws_f32[(i, 0)] = buf
     return buf
 
 
@@ -1259,27 +1306,31 @@ def reserve_gdn_decode_workspace(
     num_v_heads: int = 32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pre-allocate CUDA-graph-safe scratch_f32 and zero-init self-resetting done_cnt for GDN decode."""
-    i = _dev_idx(device)
     bh = max(1, max_batch) * max(1, num_v_heads)
     need_f32 = 2 * max(1, max_batch) * max(1, num_k_heads) * 128 + 2 * bh * 128 + 2 * bh
     cap_f32 = max(need_f32, 4 * 1024 * 1024)
-    ws = _gdn_dec_ws_f32.get(i)
+    key_ws, ws = _lookup_stream_buf(_gdn_dec_ws_f32, device, need_f32)
+    i = key_ws[0]
     if ws is None or ws.numel() < need_f32:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("attpatt V100 GDN decode scratch must be reserved before CUDA graph capture")
         if ws is not None:
             _retired.append(ws)
         ws = torch.empty(cap_f32, dtype=torch.float32, device=torch.device("cuda", i))
-        _gdn_dec_ws_f32[i] = ws
+        _gdn_dec_ws_f32[key_ws] = ws
+        if (i, 0) not in _gdn_dec_ws_f32 or _gdn_dec_ws_f32[(i, 0)].numel() < cap_f32:
+            _gdn_dec_ws_f32[(i, 0)] = ws
     cap_done = max(bh, 16384)
-    done = _gdn_dec_done_i32.get(i)
+    key_done, done = _lookup_stream_buf(_gdn_dec_done_i32, device, bh)
     if done is None or done.numel() < bh:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("attpatt V100 GDN decode done_cnt must be reserved before CUDA graph capture")
         if done is not None:
             _retired.append(done)
         done = torch.zeros(cap_done, dtype=torch.int32, device=torch.device("cuda", i))
-        _gdn_dec_done_i32[i] = done
+        _gdn_dec_done_i32[key_done] = done
+        if (i, 0) not in _gdn_dec_done_i32 or _gdn_dec_done_i32[(i, 0)].numel() < cap_done:
+            _gdn_dec_done_i32[(i, 0)] = done
     return ws, done
 
 
@@ -1667,6 +1718,7 @@ def _reset_for_tests() -> None:
     _attn_scratch_f32.clear()
     _sample_scratch_i32.clear()
     _gdn_ws_f16.clear()
+    _gdn_ws_f32.clear()
     _gdn_dec_ws_f32.clear()
     _gdn_dec_done_i32.clear()
     _mla_ws_f32.clear()

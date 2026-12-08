@@ -136,16 +136,18 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
         tl.store(gate_out_base + head_offs, g, mask=head_mask)
 
 
-_SM70_QKRG_CACHE: bool | None = None
+_SM70_QKRG_CACHE: dict[int, bool] = {}
 
 
 def _sm70_qkrg_available(device: torch.device) -> bool:
-    global _SM70_QKRG_CACHE
-    if _SM70_QKRG_CACHE is None:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _SM70_QKRG_CACHE.get(idx)
+    if cached is None:
         from vllm.attpatt_v100 import ops as _v100_ops
 
-        _SM70_QKRG_CACHE = _v100_ops.fused_qk_rmsnorm_rope_gate_enabled(device)
-    return _SM70_QKRG_CACHE
+        cached = _v100_ops.fused_qk_rmsnorm_rope_gate_enabled(device)
+        _SM70_QKRG_CACHE[idx] = cached
+    return cached
 
 
 def fused_qk_rmsnorm_rope_gate(
@@ -193,19 +195,32 @@ def fused_qk_rmsnorm_rope_gate(
         and k_weight.dtype == torch.float16
         and head_dim in (128, 256)
         and rotary_dim in (32, 64, 128, 256)
+        and rotary_dim <= head_dim
         and q_gate.dim() == 2
         and k.dim() == 2
+        and q_gate.device == k.device == q_weight.device == k_weight.device
+        and q_gate.device == cos_sin_cache.device == positions.device
         and q_gate.stride(1) == 1
         and k.stride(1) == 1
         and (q_gate.stride(0) & 7) == 0
         and (k.stride(0) & 7) == 0
+        and (q_gate.data_ptr() & 15) == 0
+        and (k.data_ptr() & 15) == 0
+        and (q_weight.data_ptr() & 15) == 0
+        and (k_weight.data_ptr() & 15) == 0
         and q_weight.is_contiguous()
         and k_weight.is_contiguous()
         and cos_sin_cache.stride(-1) == 1
         and cos_sin_cache.dtype in (torch.float16, torch.float32)
         and positions.dtype in (torch.int32, torch.int64)
-        and positions.ndim in (1, 2)
-        and positions.shape[-1] == q_gate.shape[0]
+        and (
+            (positions.ndim == 1 and positions.shape[0] == q_gate.shape[0])
+            or (
+                positions.ndim == 2
+                and positions.shape[0] == 3
+                and positions.shape[1] == q_gate.shape[0]
+            )
+        )
         and _sm70_qkrg_available(q_gate.device)
     ):
         mh = mrope_section[1] if (positions.ndim == 2 and mrope_section is not None) else 0

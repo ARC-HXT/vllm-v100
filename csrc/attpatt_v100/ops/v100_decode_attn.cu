@@ -12,12 +12,16 @@
 //      s_blk/s_off & Volta L1 K/V): drops G=8 regs from 182 -> ~120 (2x occupancy for Llama-70B
 //      TP=8, Qwen3-32B/72B, Qwen3.5-35B TP=1, Gemma-4 G=8!).
 #include <torch/all.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cfloat>
 #include <climits>
+#include <mutex>
 #include <stdint.h>
+#include <unordered_map>
 
 namespace attpatt_v100 {
 
@@ -29,7 +33,48 @@ constexpr int ATTN_TG = 8;
 constexpr int ATTN_NG = ATTN_NT / ATTN_TG;
 static constexpr float ATTN_LOG2E = 1.4426950408889634074f;
 constexpr int ATTN_MAX_FUSED_LOCKS = 4096;
-__device__ int32_t g_attn_locks[ATTN_MAX_FUSED_LOCKS];
+
+namespace {
+
+struct AttnStreamKey {
+  int dev;
+  uintptr_t stream;
+  bool operator==(const AttnStreamKey& o) const {
+    return dev == o.dev && stream == o.stream;
+  }
+};
+
+struct AttnStreamKeyHash {
+  size_t operator()(const AttnStreamKey& k) const {
+    return std::hash<uintptr_t>{}(k.stream) ^ (static_cast<size_t>(k.dev) * 0x9e3779b9u);
+  }
+};
+
+static std::mutex g_attn_locks_mu;
+static std::unordered_map<AttnStreamKey, int32_t*, AttnStreamKeyHash> g_attn_stream_locks;
+
+static int32_t* get_attn_locks_for_stream(int dev_idx, cudaStream_t stream) {
+  const AttnStreamKey key{dev_idx, reinterpret_cast<uintptr_t>(stream)};
+  std::lock_guard<std::mutex> lk(g_attn_locks_mu);
+  auto it = g_attn_stream_locks.find(key);
+  if (it != g_attn_stream_locks.end()) return it->second;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+    return nullptr;
+  }
+  int32_t* ptr = nullptr;
+  if (cudaMalloc(&ptr, static_cast<size_t>(ATTN_MAX_FUSED_LOCKS) * sizeof(int32_t)) != cudaSuccess) {
+    return nullptr;
+  }
+  if (cudaMemsetAsync(ptr, 0, static_cast<size_t>(ATTN_MAX_FUSED_LOCKS) * sizeof(int32_t), stream) != cudaSuccess) {
+    cudaFree(ptr);
+    return nullptr;
+  }
+  g_attn_stream_locks.emplace(key, ptr);
+  return ptr;
+}
+
+}  // namespace
 
 __device__ __forceinline__ float attn_ld_cg_f32(const float* p) {
   float v;
@@ -469,7 +514,8 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
     int32_t B,
     int32_t target,
     int32_t min_seg,
-    int32_t plan_mode) {
+    int32_t plan_mode,
+    int32_t* __restrict__ fused_locks) {
   constexpr int NW = NT / 32;
   constexpr int PART = NT;
   constexpr int NG = NT / ATTN_TG;
@@ -958,9 +1004,9 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
       __threadfence();
       const int lock_idx = b * hkv + h;
       if (tid == 0) {
-        const int32_t prev = atomicAdd(&g_attn_locks[lock_idx], 1);
+        const int32_t prev = atomicAdd(&fused_locks[lock_idx], 1);
         if (prev + 1 == nseg) {
-          atomicExch(&g_attn_locks[lock_idx], 0);
+          atomicExch(&fused_locks[lock_idx], 0);
           s_is_last = 1;
         } else {
           s_is_last = 0;
@@ -1632,7 +1678,7 @@ static void dispatch_softcap_le4(
     int64_t s_kb, int64_t s_kp, int64_t s_kh,
     int64_t s_vb, int64_t s_vp, int64_t s_vh,
     int32_t page, int32_t page_shift, uint32_t page_rcp, int32_t window, int32_t gq, int32_t B, int32_t hkv, int32_t max_items,
-    int32_t target, int32_t min_seg, int32_t plan_mode, bool fuse_combine, cudaStream_t stream) {
+    int32_t target, int32_t min_seg, int32_t plan_mode, bool fuse_combine, int32_t* fused_locks, cudaStream_t stream) {
   dim3 grid(plan_mode == 2 ? B : max_items, hkv);
   if constexpr (D == 512 && G == 4) {
     if (B > 1) {
@@ -1641,24 +1687,24 @@ static void dispatch_softcap_le4(
           attn_split_kernel<D, G, 256, true, true><<<grid, 256, 0, stream>>>(
               out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
               s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
-              page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode);
+              page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, fused_locks);
         } else {
           attn_split_kernel<D, G, 256, false, true><<<grid, 256, 0, stream>>>(
               out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
               s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
-              page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode);
+              page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, fused_locks);
         }
       } else {
         if (softcap > 0.0f) {
           attn_split_kernel<D, G, 256, true, false><<<grid, 256, 0, stream>>>(
               out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
               s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
-              page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode);
+              page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, nullptr);
         } else {
           attn_split_kernel<D, G, 256, false, false><<<grid, 256, 0, stream>>>(
               out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
               s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
-              page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode);
+              page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, nullptr);
         }
       }
       return;
@@ -1669,24 +1715,24 @@ static void dispatch_softcap_le4(
       attn_split_kernel<D, G, 128, true, true><<<grid, 128, 0, stream>>>(
           out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
           s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
-          page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode);
+          page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, fused_locks);
     } else {
       attn_split_kernel<D, G, 128, false, true><<<grid, 128, 0, stream>>>(
           out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
           s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
-          page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode);
+          page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, fused_locks);
     }
   } else {
     if (softcap > 0.0f) {
       attn_split_kernel<D, G, 128, true, false><<<grid, 128, 0, stream>>>(
           out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
           s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
-          page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode);
+          page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, nullptr);
     } else {
       attn_split_kernel<D, G, 128, false, false><<<grid, 128, 0, stream>>>(
           out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
           s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
-          page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode);
+          page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, nullptr);
     }
   }
 }
@@ -1701,21 +1747,22 @@ static void dispatch_g(
     int64_t s_kb, int64_t s_kp, int64_t s_kh,
     int64_t s_vb, int64_t s_vp, int64_t s_vh,
     int32_t page, int32_t page_shift, uint32_t page_rcp, int32_t window, int32_t gq, int32_t B, int32_t hkv, int32_t max_items,
-    int32_t target, int32_t min_seg, int32_t plan_mode, cudaStream_t stream) {
+    int32_t target, int32_t min_seg, int32_t plan_mode, int32_t* fused_locks, cudaStream_t stream) {
   const bool fuse_combine = (plan_mode == 1 || plan_mode == 3) && (gq <= 4) &&
-                            (static_cast<int64_t>(B) * hkv <= ATTN_MAX_FUSED_LOCKS);
+                            (static_cast<int64_t>(B) * hkv <= ATTN_MAX_FUSED_LOCKS) &&
+                            (fused_locks != nullptr);
   if (gq == 1) {
     dispatch_softcap_le4<D, 1>(out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
                                s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
-                               page, page_shift, page_rcp, window, gq, B, hkv, max_items, target, min_seg, plan_mode, fuse_combine, stream);
+                               page, page_shift, page_rcp, window, gq, B, hkv, max_items, target, min_seg, plan_mode, fuse_combine, fused_locks, stream);
   } else if (gq == 2) {
     dispatch_softcap_le4<D, 2>(out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
                                s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
-                               page, page_shift, page_rcp, window, gq, B, hkv, max_items, target, min_seg, plan_mode, fuse_combine, stream);
+                               page, page_shift, page_rcp, window, gq, B, hkv, max_items, target, min_seg, plan_mode, fuse_combine, fused_locks, stream);
   } else if (gq <= 4) {
     dispatch_softcap_le4<D, 4>(out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
                                s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
-                               page, page_shift, page_rcp, window, gq, B, hkv, max_items, target, min_seg, plan_mode, fuse_combine, stream);
+                               page, page_shift, page_rcp, window, gq, B, hkv, max_items, target, min_seg, plan_mode, fuse_combine, fused_locks, stream);
   } else {
     dim3 grid(plan_mode == 2 ? B : max_items, hkv);
     if (softcap > 0.0f) {
@@ -1749,12 +1796,18 @@ at::Tensor decode_attn_fp16(
     double scale,
     int64_t window,
     double softcap) {
-  TORCH_CHECK(q.is_cuda() && q.dtype() == torch::kFloat16 && q.stride(2) == 1);
-  TORCH_CHECK(k_cache.is_cuda() && k_cache.dtype() == torch::kFloat16 && k_cache.stride(3) == 1);
-  TORCH_CHECK(v_cache.is_cuda() && v_cache.dtype() == torch::kFloat16 && v_cache.stride(3) == 1);
-  TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kFloat16 && out.stride(2) == 1);
-  TORCH_CHECK(block_table.is_cuda() && block_table.dtype() == torch::kInt32 && block_table.stride(1) == 1);
-  TORCH_CHECK(seq_lens.is_cuda() && seq_lens.dtype() == torch::kInt32 && seq_lens.is_contiguous());
+  TORCH_CHECK(q.is_cuda() && q.dtype() == torch::kFloat16 && q.dim() == 3 && q.stride(2) == 1);
+  const auto dev = q.device();
+  TORCH_CHECK(k_cache.is_cuda() && k_cache.device() == dev && k_cache.dtype() == torch::kFloat16 &&
+              k_cache.dim() == 4 && k_cache.stride(3) == 1);
+  TORCH_CHECK(v_cache.is_cuda() && v_cache.device() == dev && v_cache.dtype() == torch::kFloat16 &&
+              v_cache.dim() == 4 && v_cache.stride(3) == 1);
+  TORCH_CHECK(out.is_cuda() && out.device() == dev && out.dtype() == torch::kFloat16 &&
+              out.dim() == 3 && out.stride(2) == 1);
+  TORCH_CHECK(block_table.is_cuda() && block_table.device() == dev && block_table.dtype() == torch::kInt32 &&
+              block_table.dim() == 2 && block_table.stride(1) == 1);
+  TORCH_CHECK(seq_lens.is_cuda() && seq_lens.device() == dev && seq_lens.dtype() == torch::kInt32 &&
+              seq_lens.dim() == 1 && seq_lens.is_contiguous());
 
   const int32_t B = static_cast<int32_t>(q.size(0));
   const int32_t nq = static_cast<int32_t>(q.size(1));
@@ -1762,7 +1815,15 @@ at::Tensor decode_attn_fp16(
   const int32_t page = static_cast<int32_t>(k_cache.size(1));
   const int32_t hkv = static_cast<int32_t>(k_cache.size(2));
   TORCH_CHECK(D == 128 || D == 256 || D == 512, "decode_attn_fp16 supports D in {128, 256, 512}");
+  TORCH_CHECK(page > 0, "decode_attn_fp16 requires page > 0");
   TORCH_CHECK(hkv > 0 && nq % hkv == 0, "nq must be divisible by hkv");
+  TORCH_CHECK(out.sizes() == q.sizes(), "decode_attn_fp16 out shape must match q");
+  TORCH_CHECK(k_cache.size(3) == D && v_cache.size(0) == k_cache.size(0) &&
+              v_cache.size(1) == page && v_cache.size(2) == hkv && v_cache.size(3) == D,
+              "decode_attn_fp16 k_cache/v_cache shape mismatch");
+  TORCH_CHECK(seq_lens.size(0) >= B && block_table.size(0) >= B,
+              "decode_attn_fp16 seq_lens/block_table batch size too small");
+  if (B == 0) return out;
   const int32_t gq = nq / hkv;
   TORCH_CHECK(gq >= 1 && gq <= 8, "decode_attn_fp16 supports G in 1..8");
 
@@ -1809,7 +1870,9 @@ at::Tensor decode_attn_fp16(
     const int64_t stat_elems = static_cast<int64_t>(max_items) * nq;
     const int64_t meta_elems = static_cast<int64_t>(2 * B + 2);
     const int64_t need = tmp_elems + 2 * stat_elems + meta_elems;
-    TORCH_CHECK(scratch_f32.numel() >= need && scratch_f32.dtype() == torch::kFloat32,
+    TORCH_CHECK(scratch_f32.is_cuda() && scratch_f32.device() == dev &&
+                scratch_f32.is_contiguous() && scratch_f32.numel() >= need &&
+                scratch_f32.dtype() == torch::kFloat32,
                 "scratch_f32 too small: need ", need, " floats, got ", scratch_f32.numel());
     tmp_out = scratch_f32.data_ptr<float>();
     max_logits = tmp_out + tmp_elems;
@@ -1817,7 +1880,12 @@ at::Tensor decode_attn_fp16(
     meta = reinterpret_cast<int32_t*>(exp_sums + stat_elems);
   }
 
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(q.device().index()).stream();
+  c10::DeviceGuard device_guard(dev);
+  const int dev_idx = dev.index();
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
+  int32_t* fused_locks = ((plan_mode == 1 || plan_mode == 3) && gq <= 4 && bh <= ATTN_MAX_FUSED_LOCKS)
+                             ? get_attn_locks_for_stream(dev_idx, stream)
+                             : nullptr;
 
   if (plan_mode == 0) {
     attn_plan_kernel<<<1, 256, 0, stream>>>(
@@ -1836,17 +1904,16 @@ at::Tensor decode_attn_fp16(
                     q.stride(0), q.stride(1), out.stride(0), out.stride(1), block_table.stride(0),
                     k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
                     v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
-                    page, page_shift, page_rcp, static_cast<int32_t>(window), gq, B, hkv, max_items, target, min_seg, plan_mode, stream);
+                    page, page_shift, page_rcp, static_cast<int32_t>(window), gq, B, hkv, max_items, target, min_seg, plan_mode, fused_locks, stream);
   } else if (D == 256) {
-    static uint32_t d256_carveout_mask = 0;
-    const int dev_idx = q.device().index();
+    static std::atomic<uint32_t> d256_carveout_mask{0};
     const uint32_t bit = (dev_idx >= 0 && dev_idx < 32) ? (1u << dev_idx) : 0u;
-    if (bit && !(d256_carveout_mask & bit)) {
+    if (bit && !(d256_carveout_mask.load(std::memory_order_relaxed) & bit)) {
       cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      d256_carveout_mask |= bit;
+      d256_carveout_mask.fetch_or(bit, std::memory_order_relaxed);
     }
     dispatch_g<256>(o_ptr, tmp_out, max_logits, exp_sums, q_ptr, k_ptr, v_ptr,
                     block_table.data_ptr<int32_t>(), seq_lens.data_ptr<int32_t>(), meta,
@@ -1854,7 +1921,7 @@ at::Tensor decode_attn_fp16(
                     q.stride(0), q.stride(1), out.stride(0), out.stride(1), block_table.stride(0),
                     k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
                     v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
-                    page, page_shift, page_rcp, static_cast<int32_t>(window), gq, B, hkv, max_items, target, min_seg, plan_mode, stream);
+                    page, page_shift, page_rcp, static_cast<int32_t>(window), gq, B, hkv, max_items, target, min_seg, plan_mode, fused_locks, stream);
   } else {
     dispatch_g<512>(o_ptr, tmp_out, max_logits, exp_sums, q_ptr, k_ptr, v_ptr,
                     block_table.data_ptr<int32_t>(), seq_lens.data_ptr<int32_t>(), meta,
@@ -1862,7 +1929,7 @@ at::Tensor decode_attn_fp16(
                     q.stride(0), q.stride(1), out.stride(0), out.stride(1), block_table.stride(0),
                     k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
                     v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
-                    page, page_shift, page_rcp, static_cast<int32_t>(window), gq, B, hkv, max_items, target, min_seg, plan_mode, stream);
+                    page, page_shift, page_rcp, static_cast<int32_t>(window), gq, B, hkv, max_items, target, min_seg, plan_mode, fused_locks, stream);
   }
   return out;
 }
@@ -1886,7 +1953,8 @@ __global__ void __launch_bounds__(128, 8) reshape_and_cache_fp16_kernel(
     int32_t hkv,
     int32_t D_vec8,
     int32_t page,
-    int32_t page_shift) {
+    int32_t page_shift,
+    int64_t total_slots) {
   const int warp_global = (blockIdx.x << 2) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int total_pairs = num_tokens * hkv;
@@ -1895,7 +1963,7 @@ __global__ void __launch_bounds__(128, 8) reshape_and_cache_fp16_kernel(
   const int h = warp_global - tok * hkv;
 
   const int64_t slot = static_cast<int64_t>(__ldg(slot_mapping + tok));
-  if (slot < 0) return;
+  if (slot < 0 || slot >= total_slots) return;
   int64_t blk, off;
   if (page_shift >= 0) {
     blk = slot >> page_shift;
@@ -1922,22 +1990,31 @@ void reshape_and_cache_fp16(
     at::Tensor& kv_cache,
     const at::Tensor& slot_mapping) {
   TORCH_CHECK(key.is_cuda() && key.dtype() == torch::kFloat16 && key.dim() == 3 && key.stride(2) == 1);
-  TORCH_CHECK(value.is_cuda() && value.dtype() == torch::kFloat16 && value.dim() == 3 && value.stride(2) == 1);
-  TORCH_CHECK(kv_cache.is_cuda() && kv_cache.dtype() == torch::kFloat16 && kv_cache.dim() == 4 && kv_cache.stride(3) == 1);
-  TORCH_CHECK(slot_mapping.is_cuda() && slot_mapping.is_contiguous() &&
+  const auto dev = key.device();
+  TORCH_CHECK(value.is_cuda() && value.device() == dev && value.dtype() == torch::kFloat16 &&
+              value.dim() == 3 && value.stride(2) == 1);
+  TORCH_CHECK(kv_cache.is_cuda() && kv_cache.device() == dev && kv_cache.dtype() == torch::kFloat16 &&
+              kv_cache.dim() == 4 && kv_cache.stride(3) == 1);
+  TORCH_CHECK(slot_mapping.is_cuda() && slot_mapping.device() == dev && slot_mapping.is_contiguous() &&
               (slot_mapping.dtype() == torch::kInt64 || slot_mapping.dtype() == torch::kInt32));
   const int32_t num_tokens = static_cast<int32_t>(key.size(0));
   const int32_t hkv = static_cast<int32_t>(key.size(1));
   const int32_t D = static_cast<int32_t>(key.size(2));
   const int32_t page = static_cast<int32_t>(kv_cache.size(2));
+  TORCH_CHECK(page > 0, "reshape_and_cache_fp16 requires page > 0");
+  TORCH_CHECK(value.sizes() == key.sizes() && slot_mapping.numel() == num_tokens &&
+              kv_cache.size(1) == hkv && kv_cache.size(3) >= 2 * D,
+              "reshape_and_cache_fp16 shape mismatch");
   TORCH_CHECK((D & 7) == 0 && (key.stride(0) & 7) == 0 && (key.stride(1) & 7) == 0 &&
               (value.stride(0) & 7) == 0 && (value.stride(1) & 7) == 0 &&
               (kv_cache.stride(0) & 7) == 0 && (kv_cache.stride(1) & 7) == 0 && (kv_cache.stride(2) & 7) == 0);
   if (num_tokens == 0 || hkv == 0) return;
 
-  const int32_t page_shift = (page > 0 && (page & (page - 1)) == 0) ? __builtin_ctz(page) : -1;
+  c10::DeviceGuard device_guard(dev);
+  const int64_t total_slots = static_cast<int64_t>(kv_cache.size(0)) * page;
+  const int32_t page_shift = ((page & (page - 1)) == 0) ? __builtin_ctz(page) : -1;
   const int32_t blocks = (num_tokens * hkv + 3) / 4;
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(key.device().index()).stream();
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
   const half* kp = reinterpret_cast<const half*>(key.data_ptr<at::Half>());
   const half* vp = reinterpret_cast<const half*>(value.data_ptr<at::Half>());
   half* cp = reinterpret_cast<half*>(kv_cache.data_ptr<at::Half>());
@@ -1946,13 +2023,13 @@ void reshape_and_cache_fp16(
         kp, vp, cp, slot_mapping.data_ptr<int64_t>(),
         key.stride(0), key.stride(1), value.stride(0), value.stride(1),
         kv_cache.stride(0), kv_cache.stride(1), kv_cache.stride(2),
-        num_tokens, hkv, D >> 3, page, page_shift);
+        num_tokens, hkv, D >> 3, page, page_shift, total_slots);
   } else {
     reshape_and_cache_fp16_kernel<int32_t><<<blocks, 128, 0, stream>>>(
         kp, vp, cp, slot_mapping.data_ptr<int32_t>(),
         key.stride(0), key.stride(1), value.stride(0), value.stride(1),
         kv_cache.stride(0), kv_cache.stride(1), kv_cache.stride(2),
-        num_tokens, hkv, D >> 3, page, page_shift);
+        num_tokens, hkv, D >> 3, page, page_shift, total_slots);
   }
 }
 

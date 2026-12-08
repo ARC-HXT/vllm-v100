@@ -1331,8 +1331,152 @@ def test_sm70_v18_kernels_parity_and_determinism_gpu():
         assert (u1.float() - ple.float() @ w_up.float().T).abs().max().item() < 5e-3
 
 
+@pytest.mark.cpu
+def test_audit_fixes_cpu():
+    from vllm.attpatt_v100 import gemm as v100_gemm
+    from vllm.model_executor.layers.fused_qk_norm_rope import _SM70_QKRG_CACHE
+
+    # A-P0-1: fixed-point Split-K FMA never yields empty splits on K in {4104..6144}
+    for m in (1, 2, 4):
+        for n in (64, 128, 256):
+            for k in (4104, 4608, 5120, 5376, 6144):
+                sk = ops.skinny_gemm_split_k(m, n, k)
+                assert sk >= 1
+                if sk > 1:
+                    k_per = ((k + sk - 1) // sk + 7) & ~7
+                    assert (sk - 1) * k_per < k
+
+    # A-P2-2: K=0 empty linear avoids ZeroDivisionError
+    x0 = torch.empty((4, 0), dtype=torch.float16)
+    w0 = torch.empty((8, 0), dtype=torch.float16)
+    out0 = v100_gemm.gemm(x0, w0, None)
+    assert out0.shape == (4, 8) and (out0 == 0).all()
+
+    # C-P0-2: QKRG capability cache is per-device dict
+    assert isinstance(_SM70_QKRG_CACHE, dict)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not ops.is_sm70(),
+    reason="Requires SM70 (V100) GPU",
+)
+def test_audit_fixes_gpu():
+    import math
+    import torch.nn.functional as F
+    from vllm.models.qwen3_5.nvidia.model import Qwen3_5RMSNorm
+    from vllm.v1.worker.gpu.dlm import score as dlm_score
 
+    if not ops.available():
+        pytest.skip("attpatt V100 native ops library not loaded")
+    op = torch.ops._attpatt_v100_ops
+    dev = torch.device("cuda")
+    torch.manual_seed(0)
+
+    # A-P0-1: Split-K FMA empty-split stale workspace poison guard
+    for m, n, k in ((1, 64, 5120), (2, 128, 4104), (4, 256, 4608)):
+        x = torch.randn(m, k, dtype=torch.float16, device=dev) * 0.1
+        w = torch.randn(n, k, dtype=torch.float16, device=dev) * 0.1
+        ws = torch.full((32 * m * n,), 999.0, dtype=torch.float32, device=dev)
+        y = torch.empty(m, n, dtype=torch.float16, device=dev)
+        op.skinny_gemm_fp16(x, w, None, ws, y)
+        assert (y.float() - F.linear(x, w).float()).abs().max().item() < 0.05
+
+    # A-P0-2 / B-P0-1: multi-stream concurrent execution + fresh-stream capture
+    s1, s2 = torch.cuda.Stream(device=dev), torch.cuda.Stream(device=dev)
+    x1 = torch.randn(2, 5120, dtype=torch.float16, device=dev) * 0.1
+    w1 = torch.randn(128, 5120, dtype=torch.float16, device=dev) * 0.1
+    ws1 = torch.empty(32 * 2 * 128, dtype=torch.float32, device=dev)
+    ws2 = torch.empty(32 * 2 * 128, dtype=torch.float32, device=dev)
+    y1, y2 = torch.empty(2, 128, dtype=torch.float16, device=dev), torch.empty(
+        2, 128, dtype=torch.float16, device=dev
+    )
+    with torch.cuda.stream(s1):
+        op.skinny_gemm_fp16(x1, w1, None, ws1, y1)
+    with torch.cuda.stream(s2):
+        op.skinny_gemm_fp16(x1, w1, None, ws2, y2)
+    torch.cuda.synchronize()
+    assert torch.equal(y1, y2)
+
+    # B-P1-4: GDN conv1d SiLU extreme negative inputs must stay finite
+    t, hk, hv, d = 4, 2, 4, 128
+    c_qkv = (2 * hk + hv) * d
+    mq = torch.full((t, c_qkv), -10000.0, dtype=torch.float16, device=dev)
+    cw = torch.zeros((c_qkv, 4), dtype=torch.float16, device=dev)
+    cw[:, 3] = 1.0
+    qo = torch.empty((t, hk, d), dtype=torch.float16, device=dev)
+    ko = torch.empty((t, hk, d), dtype=torch.float16, device=dev)
+    vo = torch.empty((t, hv, d), dtype=torch.float16, device=dev)
+    go = torch.empty((t, hv), dtype=torch.float32, device=dev)
+    bo = torch.empty((t, hv), dtype=torch.float32, device=dev)
+    op.fused_conv1d_post_conv_prefill_fp16(
+        mq,
+        cw,
+        torch.zeros((c_qkv,), dtype=torch.float16, device=dev),
+        torch.zeros((1, c_qkv, 3), dtype=torch.float16, device=dev),
+        torch.tensor([False], dtype=torch.bool, device=dev),
+        torch.tensor([0], dtype=torch.int32, device=dev),
+        torch.tensor([0, t], dtype=torch.int32, device=dev),
+        torch.tensor([[0, 0]], dtype=torch.int32, device=dev),
+        torch.zeros((t, hv), dtype=torch.float16, device=dev),
+        torch.zeros((t, hv), dtype=torch.float16, device=dev),
+        torch.zeros((hv,), dtype=torch.float32, device=dev),
+        torch.zeros((hv,), dtype=torch.float32, device=dev),
+        qo,
+        ko,
+        vo,
+        go,
+        bo,
+    )
+    assert torch.isfinite(vo).all() and vo.abs().max().item() == 0.0
+
+    # A-P1-2 / A-P1-3: DLM argmax_conf sentinel & FP16 softmax overflow
+    x_neg = torch.full((1, 256), -3.0e38, dtype=torch.float32, device=dev)
+    x_neg[:, 1] = -2.0e38
+    assert op.dlm_argmax_conf(x_neg, 0)[0].item() == 1
+    x_ovf = torch.full((2, 256), 10000.0, dtype=torch.float16, device=dev)
+    _, conf_pt = dlm_score._argmax_conf_torch(x_ovf, 0)
+    _, conf_cu = op.dlm_argmax_conf(x_ovf, 0)
+    assert (conf_pt - 1.0 / 256.0).abs().max().item() < 1e-5
+    assert (conf_cu - 1.0 / 256.0).abs().max().item() < 1e-5
+
+    # C-P0-3: non-contiguous Qwen3_5RMSNorm in-place update
+    norm = Qwen3_5RMSNorm(128, eps=1e-6).to(device=dev, dtype=torch.float16)
+    x_nc = torch.randn(128, 4, dtype=torch.float16, device=dev).transpose(0, 1)
+    r_nc = torch.randn(128, 4, dtype=torch.float16, device=dev).transpose(0, 1)
+    r_ref = (r_nc.float() + x_nc.float()).half()
+    xo, ro = norm(x_nc, r_nc)
+    assert xo is x_nc and ro is r_nc
+    assert (r_nc.float() - r_ref.float()).abs().max().item() < 1e-2
+
+    # B-P1-1 / B-P1-2: pure FP32 sample_topk logprob exactness on 8-way tie
+    lg = torch.full((2, 256), -20.0, dtype=torch.float16, device=dev)
+    lg[:, :8] = 5.0
+    lp_vals = torch.empty((2, 3), dtype=torch.float32, device=dev)
+    op.fused_sample_topk_fp16(
+        lg,
+        torch.arange(2, dtype=torch.int32, device=dev),
+        torch.zeros(2, dtype=torch.int64, device=dev),
+        torch.ones(2, dtype=torch.float32, device=dev),
+        torch.full((2,), 2, dtype=torch.int32, device=dev),
+        torch.ones(2, dtype=torch.float32, device=dev),
+        torch.zeros(2, dtype=torch.float32, device=dev),
+        torch.tensor([1, 2], dtype=torch.int64, device=dev),
+        torch.ones(2, dtype=torch.float32, device=dev),
+        torch.zeros(2, dtype=torch.float32, device=dev),
+        torch.empty((0, 0), dtype=torch.int32, device=dev),
+        torch.empty((0, 0), dtype=torch.int32, device=dev),
+        torch.empty((2 * 520,), dtype=torch.int32, device=dev),
+        torch.empty(2, dtype=torch.int64, device=dev),
+        torch.empty((2, 3), dtype=torch.int64, device=dev),
+        lp_vals,
+        torch.empty(2, dtype=torch.int64, device=dev),
+        64,
+        2,
+        True,
+        False,
+        False,
+        False,
+    )
+    assert (lp_vals[:, 0] + math.log(8.0)).abs().max().item() < 1e-3
 
 

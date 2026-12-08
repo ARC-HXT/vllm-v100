@@ -15,11 +15,10 @@ import torch
 
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
-_TRITON_LM_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_TRITON_LM_SCRATCH: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 if HAS_TRITON:
-    _NEG_FINITE_GUARD = tl.constexpr(-1.7014118e38)
-    _NEG_FLT_MAX = tl.constexpr(-3.4028235e38)
+    _NEG_INF = tl.constexpr(float("-inf"))
 
     @triton.jit(do_not_specialize=["row_stride"])
     def _dlm_argmax_conf_triton_kernel(
@@ -34,29 +33,29 @@ if HAS_TRITON:
         row = tl.program_id(0).to(tl.int64)
         base_ptr = logits_ptr + row * row_stride.to(tl.int64)
 
-        m1 = tl.full((), _NEG_FLT_MAX, dtype=tl.float32)
-        m2 = tl.full((), _NEG_FLT_MAX, dtype=tl.float32)
+        m1 = tl.full((), _NEG_INF, dtype=tl.float32)
+        m2 = tl.full((), _NEG_INF, dtype=tl.float32)
         i1 = tl.full((), 0, dtype=tl.int32)
         acc = tl.full((), 0.0, dtype=tl.float32)
 
         for start in range(0, vocab_size, BLOCK):
             offs = start + tl.arange(0, BLOCK)
             in_bounds = offs < vocab_size
-            raw = tl.load(base_ptr + offs, mask=in_bounds, other=_NEG_FLT_MAX)
+            raw = tl.load(base_ptr + offs, mask=in_bounds, other=_NEG_INF)
             x = raw.to(tl.float32)
-            valid = in_bounds & (x > _NEG_FINITE_GUARD)
-            x_safe = tl.where(valid, x, _NEG_FLT_MAX)
+            valid = in_bounds & (x > _NEG_INF)
+            x_safe = tl.where(valid, x, _NEG_INF)
 
             c_max = tl.max(x_safe, axis=0)
             c_rel = tl.argmax(x_safe, axis=0)
             c_idx = start + c_rel.to(tl.int32)
-            has_valid = c_max > _NEG_FINITE_GUARD
+            has_valid = c_max > _NEG_INF
 
             if MODE == 1:
                 not_cidx = valid & (offs != c_idx)
-                c_max2 = tl.max(tl.where(not_cidx, x, _NEG_FLT_MAX), axis=0)
+                c_max2 = tl.max(tl.where(not_cidx, x, _NEG_INF), axis=0)
             else:
-                c_max2 = _NEG_FLT_MAX
+                c_max2 = _NEG_INF
 
             take_new = has_valid & ((c_max > m1) | ((c_max == m1) & (c_idx < i1)))
             if MODE == 1:
@@ -68,7 +67,7 @@ if HAS_TRITON:
                 m2 = tl.where(has_valid, m2_cand, m2)
 
             new_m1 = tl.where(has_valid & (c_max > m1), c_max, m1)
-            need_rescale = has_valid & (c_max > m1) & (m1 > _NEG_FINITE_GUARD)
+            need_rescale = has_valid & (c_max > m1) & (m1 > _NEG_INF)
             scale = tl.where(
                 need_rescale,
                 tl.exp(tl.where(need_rescale, m1 - new_m1, 0.0)),
@@ -77,16 +76,20 @@ if HAS_TRITON:
             acc = acc * scale
             m1 = new_m1
             i1 = tl.where(take_new, c_idx, i1)
-            diff = tl.where(valid, x_safe - m1, 0.0)
+            diff = tl.where(valid & (x_safe != m1), x_safe - m1, 0.0)
             acc = acc + tl.sum(tl.where(valid, tl.exp(diff), 0.0), axis=0)
 
-        is_valid_row = (m1 > _NEG_FINITE_GUARD) & (acc > 0.0)
+        is_valid_row = (m1 > _NEG_INF) & (acc > 0.0)
         final_idx = tl.where(is_valid_row, i1, 0).to(tl.int64)
         if MODE == 0:
             conf = tl.where(is_valid_row, 1.0 / acc, 0.0)
         else:
-            has_m2 = is_valid_row & (m2 > _NEG_FINITE_GUARD)
-            p2_rel = tl.where(has_m2, tl.exp(tl.where(has_m2, m2 - m1, 0.0)), 0.0)
+            has_m2 = is_valid_row & (m2 > _NEG_INF)
+            p2_rel = tl.where(
+                has_m2,
+                tl.exp(tl.where(has_m2 & (m2 != m1), m2 - m1, 0.0)),
+                0.0,
+            )
             conf = tl.where(is_valid_row, (1.0 - p2_rel) / acc, 0.0)
 
         tl.store(argmax_ptr + row, final_idx)
@@ -190,30 +193,30 @@ if HAS_TRITON:
         row_i64 = row.to(tl.int64)
         base_ptr = logits_ptr + row_i64 * vocab_size.to(tl.int64)
 
-        m1 = tl.full((), _NEG_FLT_MAX, dtype=tl.float32)
-        m2 = tl.full((), _NEG_FLT_MAX, dtype=tl.float32)
+        m1 = tl.full((), _NEG_INF, dtype=tl.float32)
+        m2 = tl.full((), _NEG_INF, dtype=tl.float32)
         i1 = tl.full((), 0, dtype=tl.int32)
         acc = tl.full((), 0.0, dtype=tl.float32)
 
         for start in range(0, vocab_size, BLOCK):
             offs = start + tl.arange(0, BLOCK)
             in_bounds = offs < vocab_size
-            x = tl.load(base_ptr + offs, mask=in_bounds, other=_NEG_FLT_MAX).to(
+            x = tl.load(base_ptr + offs, mask=in_bounds, other=_NEG_INF).to(
                 tl.float32
             )
-            valid = in_bounds & (x > _NEG_FINITE_GUARD)
-            x_safe = tl.where(valid, x, _NEG_FLT_MAX)
+            valid = in_bounds & (x > _NEG_INF)
+            x_safe = tl.where(valid, x, _NEG_INF)
 
             c_max = tl.max(x_safe, axis=0)
             c_rel = tl.argmax(x_safe, axis=0)
             c_idx = start + c_rel.to(tl.int32)
-            has_valid = c_max > _NEG_FINITE_GUARD
+            has_valid = c_max > _NEG_INF
 
             if MODE == 1:
                 not_cidx = valid & (offs != c_idx)
-                c_max2 = tl.max(tl.where(not_cidx, x, _NEG_FLT_MAX), axis=0)
+                c_max2 = tl.max(tl.where(not_cidx, x, _NEG_INF), axis=0)
             else:
-                c_max2 = _NEG_FLT_MAX
+                c_max2 = _NEG_INF
 
             take_new = has_valid & ((c_max > m1) | ((c_max == m1) & (c_idx < i1)))
             if MODE == 1:
@@ -225,7 +228,7 @@ if HAS_TRITON:
                 m2 = tl.where(has_valid, m2_cand, m2)
 
             new_m1 = tl.where(has_valid & (c_max > m1), c_max, m1)
-            need_rescale = has_valid & (c_max > m1) & (m1 > _NEG_FINITE_GUARD)
+            need_rescale = has_valid & (c_max > m1) & (m1 > _NEG_INF)
             scale = tl.where(
                 need_rescale,
                 tl.exp(tl.where(need_rescale, m1 - new_m1, 0.0)),
@@ -234,16 +237,20 @@ if HAS_TRITON:
             acc = acc * scale
             m1 = new_m1
             i1 = tl.where(take_new, c_idx, i1)
-            diff = tl.where(valid, x_safe - m1, 0.0)
+            diff = tl.where(valid & (x_safe != m1), x_safe - m1, 0.0)
             acc = acc + tl.sum(tl.where(valid, tl.exp(diff), 0.0), axis=0)
 
-        is_valid_row = (m1 > _NEG_FINITE_GUARD) & (acc > 0.0)
+        is_valid_row = (m1 > _NEG_INF) & (acc > 0.0)
         final_idx = tl.where(is_valid_row, i1, 0).to(tl.int64)
         if MODE == 0:
             conf = tl.where(is_valid_row, 1.0 / acc, 0.0)
         else:
-            has_m2 = is_valid_row & (m2 > _NEG_FINITE_GUARD)
-            p2_rel = tl.where(has_m2, tl.exp(tl.where(has_m2, m2 - m1, 0.0)), 0.0)
+            has_m2 = is_valid_row & (m2 > _NEG_INF)
+            p2_rel = tl.where(
+                has_m2,
+                tl.exp(tl.where(has_m2 & (m2 != m1), m2 - m1, 0.0)),
+                0.0,
+            )
             conf = tl.where(is_valid_row, (1.0 - p2_rel) / acc, 0.0)
 
         dst = tl.load(compact_flat_ptr + row_i64).to(tl.int64)
@@ -254,13 +261,14 @@ if HAS_TRITON:
 def _argmax_conf_torch(
     logits: torch.Tensor, mode: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    logits_f32 = logits if logits.dtype == torch.float32 else logits.float()
     if mode == 0:
-        max_logit, x0 = logits.max(dim=-1)
-        lse = torch.logsumexp(logits, dim=-1)
+        max_logit, x0 = logits_f32.max(dim=-1)
+        lse = torch.logsumexp(logits_f32, dim=-1)
         confidence = torch.exp(max_logit - lse)
         return x0, confidence
-    top2_vals, top2_idx = torch.topk(logits, 2, dim=-1)
-    lse = torch.logsumexp(logits, dim=-1)
+    top2_vals, top2_idx = torch.topk(logits_f32, 2, dim=-1)
+    lse = torch.logsumexp(logits_f32, dim=-1)
     x0 = top2_idx[:, 0]
     confidence = torch.exp(top2_vals[:, 0] - lse) - torch.exp(top2_vals[:, 1] - lse)
     return x0, confidence
@@ -310,23 +318,35 @@ def dlm_argmax_conf(
 
 def _get_triton_lm_scratch(
     device: torch.device, dtype: torch.dtype, n: int, k: int, v_org: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    entry = _TRITON_LM_SCRATCH.get(idx)
+    stream_id = int(torch.cuda.current_stream(idx).cuda_stream)
+    key = (idx, stream_id)
     need_h = n * k
     need_l = n * v_org
-    if (
-        entry is None
-        or entry[0].dtype != dtype
-        or entry[0].numel() < need_h
-        or entry[1].numel() < n
-        or entry[2].numel() < need_l
-    ):
-        h_buf = torch.empty(need_h, dtype=dtype, device=device)
-        flat_buf = torch.empty(n, dtype=torch.int64, device=device)
-        l_buf = torch.empty(need_l, dtype=torch.float32, device=device)
-        entry = (h_buf, flat_buf, l_buf)
-        _TRITON_LM_SCRATCH[idx] = entry
+
+    def _fits(e: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None) -> bool:
+        return (
+            e is not None
+            and e[0].dtype == dtype
+            and e[0].numel() >= need_h
+            and e[1].numel() >= n
+            and e[2].numel() >= need_l
+        )
+
+    entry = _TRITON_LM_SCRATCH.get(key)
+    if _fits(entry):
+        return entry
+    if torch.cuda.is_current_stream_capturing():
+        fb = _TRITON_LM_SCRATCH.get((idx, 0))
+        return fb if _fits(fb) else None
+    h_buf = torch.empty(need_h, dtype=dtype, device=device)
+    flat_buf = torch.empty(n, dtype=torch.int64, device=device)
+    l_buf = torch.empty(need_l, dtype=torch.float32, device=device)
+    entry = (h_buf, flat_buf, l_buf)
+    _TRITON_LM_SCRATCH[key] = entry
+    if not _fits(_TRITON_LM_SCRATCH.get((idx, 0))):
+        _TRITON_LM_SCRATCH[(idx, 0)] = entry
     return entry
 
 
@@ -407,9 +427,12 @@ def dlm_masked_lm_head_argmax_conf(
     out_pos = torch.cumsum(mask_i32, dim=0) - 1
     d_num = mask_i32.sum(dtype=torch.int32).view(1)
 
-    h_buf, flat_buf, l_buf = _get_triton_lm_scratch(
+    scratch = _get_triton_lm_scratch(
         hidden_states.device, hidden_states.dtype, n, k, org_vocab_size
     )
+    if scratch is None:
+        return False
+    h_buf, flat_buf, l_buf = scratch
     _dlm_compact_gather_triton_kernel[(n,)](
         hidden_states,
         hidden_rows,

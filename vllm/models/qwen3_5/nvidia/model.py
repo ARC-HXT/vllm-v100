@@ -314,32 +314,60 @@ class Qwen3_5RMSNorm(nn.Module):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if self._use_sm70_cuda and x.dtype == torch.float16:
+        if (
+            self._use_sm70_cuda
+            and x.is_cuda
+            and x.dtype == torch.float16
+            and self.weight.device == x.device
+            and self.weight.dtype == torch.float16
+            and self.weight.is_contiguous()
+            and (self.weight.data_ptr() & 15) == 0
+        ):
             orig_shape = x.shape
             n = orig_shape[-1]
-            x2 = x.reshape(-1, n)
-            if x2.stride(-1) == 1 and (x2.stride(0) % 8 == 0):
-                if residual is None:
+            if residual is None:
+                x2 = x.reshape(-1, n)
+                if (
+                    x2.stride(-1) == 1
+                    and (x2.stride(0) & 7) == 0
+                    and (x2.data_ptr() & 15) == 0
+                ):
                     out = torch.ops._attpatt_v100_ops.rmsnorm_fp16(
                         x2, self.weight, self.variance_epsilon, True
                     )
                     return out.reshape(orig_shape)
-                r2 = residual.reshape(-1, n)
-                if (
-                    residual.dtype == torch.float16
-                    and r2.stride(-1) == 1
-                    and (r2.stride(0) % 8 == 0)
-                ):
+            elif (
+                residual.is_cuda
+                and residual.device == x.device
+                and residual.dtype == torch.float16
+                and residual.shape == orig_shape
+                and x.is_contiguous()
+                and residual.is_contiguous()
+                and (x.data_ptr() & 15) == 0
+                and (residual.data_ptr() & 15) == 0
+            ):
+                x2 = x.view(-1, n)
+                r2 = residual.view(-1, n)
+                if (x2.stride(0) & 7) == 0 and (r2.stride(0) & 7) == 0:
                     torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
                         x2, r2, self.weight, self.variance_epsilon, True
                     )
                     return x, residual
-        if self._use_sm70_triton:
+        if self._use_sm70_triton and x.is_cuda:
             if residual is None:
                 return _triton_gemma_rmsnorm(x, self.weight, self.variance_epsilon)
+            if x.is_contiguous() and residual.is_contiguous():
+                _triton_gemma_fused_add_rmsnorm_inplace(
+                    x, residual, self.weight, self.variance_epsilon
+                )
+                return x, residual
+            x_c = x.contiguous()
+            r_c = residual.contiguous()
             _triton_gemma_fused_add_rmsnorm_inplace(
-                x, residual, self.weight, self.variance_epsilon
+                x_c, r_c, self.weight, self.variance_epsilon
             )
+            x.copy_(x_c)
+            residual.copy_(r_c)
             return x, residual
 
         from flashinfer.norm import gemma_fused_add_rmsnorm, gemma_rmsnorm

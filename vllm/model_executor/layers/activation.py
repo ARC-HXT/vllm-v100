@@ -150,12 +150,16 @@ class SiluAndMul(CustomOp):
             x.dtype == torch.float16
             and x.is_cuda
             and (x.shape[-1] % 16 == 0)
+            and (x.data_ptr() & 15) == 0
             and (
                 (x.ndim == 2 and x.stride(-1) == 1 and (x.stride(0) % 8 == 0))
                 or x.is_contiguous()
             )
         ):
-            return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(x, 0)
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            if _v100_ops.is_sm70(x.device):
+                return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(x, 0)
         return self._sm70_fallback_forward(x)
 
     @staticmethod
@@ -170,12 +174,16 @@ class SiluAndMul(CustomOp):
             and x.dtype == torch.float16
             and x.is_cuda
             and (x.shape[-1] % 16 == 0)
+            and (x.data_ptr() & 15) == 0
             and (
                 (x.ndim == 2 and x.stride(-1) == 1 and (x.stride(0) % 8 == 0))
                 or x.is_contiguous()
             )
         ):
-            return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(x, 0)
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            if _v100_ops.is_sm70(x.device):
+                return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(x, 0)
         d = x.shape[-1] // 2
         output_shape = x.shape[:-1] + (d,)
         out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
@@ -490,14 +498,18 @@ class GeluAndMul(CustomOp):
             x.dtype == torch.float16
             and x.is_cuda
             and (x.shape[-1] % 16 == 0)
+            and (x.data_ptr() & 15) == 0
             and (
                 (x.ndim == 2 and x.stride(-1) == 1 and (x.stride(0) % 8 == 0))
                 or x.is_contiguous()
             )
         ):
-            return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(
-                x, self._sm70_act_type
-            )
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            if _v100_ops.is_sm70(x.device):
+                return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(
+                    x, self._sm70_act_type
+                )
         return self._sm70_fallback_forward(x)
 
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
@@ -515,14 +527,18 @@ class GeluAndMul(CustomOp):
             and x.dtype == torch.float16
             and x.is_cuda
             and (x.shape[-1] % 16 == 0)
+            and (x.data_ptr() & 15) == 0
             and (
                 (x.ndim == 2 and x.stride(-1) == 1 and (x.stride(0) % 8 == 0))
                 or x.is_contiguous()
             )
         ):
-            return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(
-                x, self._sm70_act_type
-            )
+            from vllm.attpatt_v100 import ops as _v100_ops
+
+            if _v100_ops.is_sm70(x.device):
+                return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(
+                    x, self._sm70_act_type
+                )
         d = x.shape[-1] // 2
         output_shape = x.shape[:-1] + (d,)
         out = torch.empty(output_shape, dtype=x.dtype, device=x.device)

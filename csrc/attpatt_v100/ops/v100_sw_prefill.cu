@@ -14,6 +14,7 @@
 //     when max is unchanged + 2-barrier sK/sV loop + fast interior page=16 uniform block_table loads.
 //   - Strict FP32 accumulation & normalization, 0 bytes stack frame / 0 bytes spill across ALL kernels!
 #include <torch/all.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -2061,12 +2062,19 @@ void sw_prefill_fp16(
     int64_t window,
     double softcap) {
   TORCH_CHECK(q.is_cuda() && q.dtype() == torch::kFloat16 && q.dim() == 3 && q.stride(2) == 1);
-  TORCH_CHECK(k_cache.is_cuda() && k_cache.dtype() == torch::kFloat16 && k_cache.dim() == 4 && k_cache.stride(3) == 1);
-  TORCH_CHECK(v_cache.is_cuda() && v_cache.dtype() == torch::kFloat16 && v_cache.dim() == 4 && v_cache.stride(3) == 1);
-  TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kFloat16 && out.dim() == 3 && out.stride(2) == 1);
-  TORCH_CHECK(block_table.is_cuda() && block_table.dtype() == torch::kInt32 && block_table.stride(1) == 1);
-  TORCH_CHECK(cu_seqlens_q.is_cuda() && cu_seqlens_q.dtype() == torch::kInt32 && cu_seqlens_q.is_contiguous());
-  TORCH_CHECK(seqused_k.is_cuda() && seqused_k.dtype() == torch::kInt32 && seqused_k.is_contiguous());
+  const auto dev = q.device();
+  TORCH_CHECK(k_cache.is_cuda() && k_cache.device() == dev && k_cache.dtype() == torch::kFloat16 &&
+              k_cache.dim() == 4 && k_cache.stride(3) == 1);
+  TORCH_CHECK(v_cache.is_cuda() && v_cache.device() == dev && v_cache.dtype() == torch::kFloat16 &&
+              v_cache.dim() == 4 && v_cache.stride(3) == 1);
+  TORCH_CHECK(out.is_cuda() && out.device() == dev && out.dtype() == torch::kFloat16 &&
+              out.dim() == 3 && out.stride(2) == 1);
+  TORCH_CHECK(block_table.is_cuda() && block_table.device() == dev && block_table.dtype() == torch::kInt32 &&
+              block_table.dim() == 2 && block_table.stride(1) == 1);
+  TORCH_CHECK(cu_seqlens_q.is_cuda() && cu_seqlens_q.device() == dev && cu_seqlens_q.dtype() == torch::kInt32 &&
+              cu_seqlens_q.dim() == 1 && cu_seqlens_q.is_contiguous());
+  TORCH_CHECK(seqused_k.is_cuda() && seqused_k.device() == dev && seqused_k.dtype() == torch::kInt32 &&
+              seqused_k.dim() == 1 && seqused_k.is_contiguous());
 
   const int32_t Hq = static_cast<int32_t>(q.size(1));
   const int32_t D = static_cast<int32_t>(q.size(2));
@@ -2074,7 +2082,15 @@ void sw_prefill_fp16(
   const int32_t Hkv = static_cast<int32_t>(k_cache.size(2));
   const int32_t num_reqs = static_cast<int32_t>(seqused_k.size(0));
   TORCH_CHECK(D == 128 || D == 256 || D == 512, "sw_prefill_fp16 supports D in {128, 256, 512}");
+  TORCH_CHECK(page > 0, "sw_prefill_fp16 requires page > 0");
   TORCH_CHECK(Hkv > 0 && Hq % Hkv == 0, "Hq must be divisible by Hkv");
+  TORCH_CHECK(out.size(0) == q.size(0) && out.size(1) == Hq && out.size(2) == D,
+              "sw_prefill_fp16 out shape must match q");
+  TORCH_CHECK(k_cache.size(3) == D && v_cache.size(0) == k_cache.size(0) &&
+              v_cache.size(1) == page && v_cache.size(2) == Hkv && v_cache.size(3) == D,
+              "sw_prefill_fp16 k_cache/v_cache shapes must match");
+  TORCH_CHECK(cu_seqlens_q.size(0) == num_reqs + 1 && block_table.size(0) >= num_reqs,
+              "sw_prefill_fp16 cu_seqlens_q/block_table length mismatch");
   TORCH_CHECK((out.stride(0) & 1) == 0 && (out.stride(1) & 1) == 0, "out strides must be even");
   if (num_reqs == 0 || max_seqlen_q <= 0 || q.size(0) == 0) return;
 
@@ -2100,7 +2116,8 @@ void sw_prefill_fp16(
   const int32_t* cu_ptr = cu_seqlens_q.data_ptr<int32_t>();
   const int32_t* sk_ptr = seqused_k.data_ptr<int32_t>();
 
-  const int dev_idx = q.device().index();
+  c10::DeviceGuard device_guard(dev);
+  const int dev_idx = dev.index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
 
   constexpr int D128_1M_SMEM = 32768;  // 32 KiB -> 3 CTAs/SM on Volta 96 KiB SMEM!

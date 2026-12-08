@@ -24,10 +24,12 @@
 //                                      - >=448 (LLaDA / Llama / Qwen3): 128x256x32 k5 (1 CTA/SM, 85.7 TF)
 
 #include <torch/all.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <atomic>
+#include <climits>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -492,17 +494,17 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  float m1 = -FLT_MAX;
-  float m2 = -FLT_MAX;
+  float m1 = -INFINITY;
+  float m2 = -INFINITY;
   int32_t i1 = INT32_MAX;
   float sum = 0.0f;
 
   auto push_val = [&](float x, int32_t idx) {
-    if (x <= -FLT_MAX * 0.5f) return;
+    if (!(x > -INFINITY)) return;
     if (x > m1 || (x == m1 && idx < i1)) {
       if constexpr (MODE == 1) m2 = m1;
       if (x > m1) {
-        if (m1 > -FLT_MAX * 0.5f) sum *= expf(m1 - x);
+        if (m1 > -INFINITY) sum *= expf(m1 - x);
         m1 = x;
       }
       i1 = idx;
@@ -511,7 +513,7 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
       if constexpr (MODE == 1) {
         if (x > m2) m2 = x;
       }
-      sum += expf(x - m1);
+      sum += (x == m1) ? 1.0f : expf(x - m1);
     }
   };
 
@@ -524,13 +526,13 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
       const float4 v = __ldg(rvec + vc);
       const int32_t base = vc << 2;
       const float vals[4] = {v.x, v.y, v.z, v.w};
-      float cmax = -FLT_MAX;
+      float cmax = -INFINITY;
       int32_t cidx = base;
-      float cmax2 = -FLT_MAX;
+      float cmax2 = -INFINITY;
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
         const float x = vals[e];
-        if (x > -FLT_MAX * 0.5f) {
+        if (x > -INFINITY) {
           if (x > cmax) {
             if constexpr (MODE == 1) cmax2 = cmax;
             cmax = x;
@@ -540,11 +542,11 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
           }
         }
       }
-      if (cmax > -FLT_MAX * 0.5f) {
+      if (cmax > -INFINITY) {
         if (cmax > m1 || (cmax == m1 && cidx < i1)) {
           if constexpr (MODE == 1) m2 = fmaxf(m1, cmax2);
           if (cmax > m1) {
-            if (m1 > -FLT_MAX * 0.5f) sum *= expf(m1 - cmax);
+            if (m1 > -INFINITY) sum *= expf(m1 - cmax);
             m1 = cmax;
           }
           i1 = cidx;
@@ -553,7 +555,7 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
         }
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
-          if (vals[e] > -FLT_MAX * 0.5f) sum += expf(vals[e] - m1);
+          if (vals[e] > -INFINITY) sum += (vals[e] == m1) ? 1.0f : expf(vals[e] - m1);
         }
       }
     }
@@ -570,15 +572,15 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
       const half2* h2 = reinterpret_cast<const half2*>(&v);
       float vals[8];
       const int32_t base = vc << 3;
-      float cmax = -FLT_MAX;
+      float cmax = -INFINITY;
       int32_t cidx = base;
-      float cmax2 = -FLT_MAX;
+      float cmax2 = -INFINITY;
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
         const float2 f = __half22float2(h2[e]);
         vals[2 * e] = f.x;
         vals[2 * e + 1] = f.y;
-        if (f.x > -FLT_MAX * 0.5f) {
+        if (f.x > -INFINITY) {
           if (f.x > cmax) {
             if constexpr (MODE == 1) cmax2 = cmax;
             cmax = f.x;
@@ -587,7 +589,7 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
             if (f.x > cmax2) cmax2 = f.x;
           }
         }
-        if (f.y > -FLT_MAX * 0.5f) {
+        if (f.y > -INFINITY) {
           if (f.y > cmax) {
             if constexpr (MODE == 1) cmax2 = cmax;
             cmax = f.y;
@@ -597,11 +599,11 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
           }
         }
       }
-      if (cmax > -FLT_MAX * 0.5f) {
+      if (cmax > -INFINITY) {
         if (cmax > m1 || (cmax == m1 && cidx < i1)) {
           if constexpr (MODE == 1) m2 = fmaxf(m1, cmax2);
           if (cmax > m1) {
-            if (m1 > -FLT_MAX * 0.5f) sum *= expf(m1 - cmax);
+            if (m1 > -INFINITY) sum *= expf(m1 - cmax);
             m1 = cmax;
           }
           i1 = cidx;
@@ -610,7 +612,7 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
         }
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-          if (vals[e] > -FLT_MAX * 0.5f) sum += expf(vals[e] - m1);
+          if (vals[e] > -INFINITY) sum += (vals[e] == m1) ? 1.0f : expf(vals[e] - m1);
         }
       }
     }
@@ -625,7 +627,7 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
   for (int o = 16; o > 0; o >>= 1) {
     const float om1 = __shfl_xor_sync(0xffffffffu, wm1, o);
     const int32_t oi1 = __shfl_xor_sync(0xffffffffu, wi1, o);
-    const float om2 = (MODE == 1) ? __shfl_xor_sync(0xffffffffu, wm2, o) : -FLT_MAX;
+    const float om2 = (MODE == 1) ? __shfl_xor_sync(0xffffffffu, wm2, o) : -INFINITY;
     if (om1 > wm1 || (om1 == wm1 && oi1 < wi1)) {
       if constexpr (MODE == 1) wm2 = fmaxf(om2, wm1);
       wm1 = om1;
@@ -647,14 +649,14 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
   __syncthreads();
 
   if (warp == 0) {
-    float bm1 = (lane < 8) ? s_m1[lane] : -FLT_MAX;
+    float bm1 = (lane < 8) ? s_m1[lane] : -INFINITY;
     int32_t bi1 = (lane < 8) ? s_i1[lane] : INT32_MAX;
-    float bm2 = (MODE == 1 && lane < 8) ? s_m2[lane] : -FLT_MAX;
+    float bm2 = (MODE == 1 && lane < 8) ? s_m2[lane] : -INFINITY;
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) {
       const float om1 = __shfl_xor_sync(0xffffffffu, bm1, o);
       const int32_t oi1 = __shfl_xor_sync(0xffffffffu, bi1, o);
-      const float om2 = (MODE == 1) ? __shfl_xor_sync(0xffffffffu, bm2, o) : -FLT_MAX;
+      const float om2 = (MODE == 1) ? __shfl_xor_sync(0xffffffffu, bm2, o) : -INFINITY;
       if (om1 > bm1 || (om1 == bm1 && oi1 < bi1)) {
         if constexpr (MODE == 1) bm2 = fmaxf(om2, bm1);
         bm1 = om1;
@@ -665,15 +667,15 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
     }
     if (lane == 0) {
       s_m1[0] = bm1;
-      s_i1[0] = (bm1 > -FLT_MAX * 0.5f) ? bi1 : 0;
+      s_i1[0] = (bm1 > -INFINITY) ? bi1 : 0;
       if constexpr (MODE == 1) s_m2[0] = bm2;
     }
   }
   __syncthreads();
 
   const float row_m1 = s_m1[0];
-  float scaled = (m1 > -FLT_MAX * 0.5f && row_m1 > -FLT_MAX * 0.5f)
-                     ? (sum * expf(m1 - row_m1))
+  float scaled = (m1 > -INFINITY && row_m1 > -INFINITY)
+                     ? (sum * ((m1 == row_m1) ? 1.0f : expf(m1 - row_m1)))
                      : 0.0f;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) scaled += __shfl_xor_sync(0xffffffffu, scaled, o);
@@ -687,13 +689,13 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
     if (lane == 0) {
       const int64_t dst = MASKED_SCATTER ? __ldg(compact_flat + row) : static_cast<int64_t>(row);
       argmax_out[dst] = static_cast<int64_t>(s_i1[0]);
-      if (row_m1 <= -FLT_MAX * 0.5f || tot <= 0.0f) {
+      if (!(row_m1 > -INFINITY) || tot <= 0.0f) {
         conf_out[dst] = 0.0f;
       } else if constexpr (MODE == 0) {
         conf_out[dst] = 1.0f / tot;
       } else {
         const float row_m2 = s_m2[0];
-        const float p2_rel = (row_m2 > -FLT_MAX * 0.5f) ? expf(row_m2 - row_m1) : 0.0f;
+        const float p2_rel = (row_m2 > -INFINITY) ? ((row_m2 == row_m1) ? 1.0f : expf(row_m2 - row_m1)) : 0.0f;
         conf_out[dst] = (1.0f - p2_rel) / tot;
       }
     }
@@ -1905,13 +1907,23 @@ void bidir_attn_d128_fp16(
     int64_t max_seqlen,
     double scale) {
   TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() && out.is_cuda() && cu_seqlens.is_cuda());
+  const auto dev = q.device();
+  TORCH_CHECK(k.device() == dev && v.device() == dev && out.device() == dev && cu_seqlens.device() == dev,
+              "bidir_attn_d128_fp16 requires all tensors on the same CUDA device");
   TORCH_CHECK(q.dtype() == torch::kFloat16 && k.dtype() == torch::kFloat16 &&
               v.dtype() == torch::kFloat16 && out.dtype() == torch::kFloat16);
   TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3 && out.dim() == 3);
+  TORCH_CHECK(q.size(0) == k.size(0) && q.size(0) == v.size(0) && q.size(0) == out.size(0) &&
+              q.size(1) == out.size(1) && k.size(1) == v.size(1));
   TORCH_CHECK(q.size(2) == 128 && k.size(2) == 128 && v.size(2) == 128 && out.size(2) == 128);
   TORCH_CHECK(q.stride(2) == 1 && k.stride(2) == 1 && v.stride(2) == 1 && out.stride(2) == 1);
   TORCH_CHECK(((q.stride(0) | q.stride(1) | k.stride(0) | k.stride(1) |
                 v.stride(0) | v.stride(1) | out.stride(0) | out.stride(1)) & 7) == 0);
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(q.data_ptr()) |
+                reinterpret_cast<uintptr_t>(k.data_ptr()) |
+                reinterpret_cast<uintptr_t>(v.data_ptr()) |
+                reinterpret_cast<uintptr_t>(out.data_ptr())) & 15u) == 0u,
+              "bidir_attn_d128_fp16 requires 16-byte aligned q/k/v/out pointers");
   TORCH_CHECK(cu_seqlens.dtype() == torch::kInt32 && cu_seqlens.dim() == 1 && cu_seqlens.is_contiguous());
 
   const int32_t num_seqs = static_cast<int32_t>(cu_seqlens.size(0)) - 1;
@@ -1921,7 +1933,8 @@ void bidir_attn_d128_fp16(
   if (num_seqs <= 0 || max_seqlen <= 0 || q.size(0) == 0) return;
 
   const int32_t gq = nh / nkv;
-  const int dev_idx = q.device().index();
+  c10::DeviceGuard device_guard(dev);
+  const int dev_idx = dev.index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
 
   static std::atomic<uint32_t> cfg_mask{0};
@@ -1977,6 +1990,7 @@ std::tuple<at::Tensor, at::Tensor> dlm_argmax_conf(
     return {argmax_out, conf_out};
   }
 
+  c10::DeviceGuard device_guard(logits.device());
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(logits.device().index()).stream();
   const int64_t row_stride = logits.stride(0);
   const void* lptr = logits.data_ptr();
@@ -2039,9 +2053,25 @@ void dlm_masked_lm_head_argmax_conf(
   TORCH_CHECK(compact_hidden.numel() >= static_cast<int64_t>(N) * K &&
               compact_src.numel() >= N && compact_flat.numel() >= N &&
               logits_ws.numel() >= static_cast<int64_t>(N) * V && d_num_masked.numel() >= 1);
+  const auto dev = hidden_states.device();
+  TORCH_CHECK(lm_head_weight.device() == dev && hidden_rows.device() == dev &&
+              flat_idx.device() == dev && is_masked_flat.device() == dev &&
+              x0_flat.device() == dev && conf_flat.device() == dev &&
+              compact_hidden.is_cuda() && compact_hidden.device() == dev &&
+              compact_src.is_cuda() && compact_src.device() == dev &&
+              compact_flat.is_cuda() && compact_flat.device() == dev &&
+              logits_ws.is_cuda() && logits_ws.device() == dev &&
+              d_num_masked.is_cuda() && d_num_masked.device() == dev,
+              "dlm_masked_lm_head_argmax_conf requires all tensors on the same CUDA device");
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(hidden_states.data_ptr()) |
+                reinterpret_cast<uintptr_t>(lm_head_weight.data_ptr()) |
+                reinterpret_cast<uintptr_t>(compact_hidden.data_ptr()) |
+                reinterpret_cast<uintptr_t>(logits_ws.data_ptr())) & 15u) == 0u,
+              "dlm_masked_lm_head_argmax_conf requires 16-byte aligned pointers");
   if (N == 0) return;
 
-  const int dev_idx = hidden_states.device().index();
+  c10::DeviceGuard device_guard(dev);
+  const int dev_idx = dev.index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
   static std::atomic<uint32_t> cfg_mask{0};
   const uint32_t bit = (dev_idx >= 0 && dev_idx < 32) ? (1u << dev_idx) : 0u;
@@ -2111,13 +2141,20 @@ void qkv_rope_inplace_fp16(
   TORCH_CHECK(q_size > 0 && q_size % 128 == 0 && kv_size >= 0 && kv_size % 128 == 0);
   TORCH_CHECK((qkv.stride(0) & 7) == 0 && qkv.size(1) >= q_size + kv_size);
 
+  const auto dev = qkv.device();
+  TORCH_CHECK(positions.device() == dev && cos_sin_cache.device() == dev,
+              "qkv_rope_inplace_fp16 requires all tensors on the same CUDA device");
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(qkv.data_ptr()) & 15u) == 0u),
+              "qkv_rope_inplace_fp16 requires 16-byte aligned qkv pointer");
   const int32_t T = static_cast<int32_t>(qkv.size(0));
+  TORCH_CHECK(positions.numel() >= T, "positions length must be >= T");
   if (T == 0) return;
 
+  c10::DeviceGuard device_guard(dev);
   const int32_t Hq = static_cast<int32_t>(q_size / 128);
   const int32_t Hk = static_cast<int32_t>(kv_size / 128);
   const dim3 grid(static_cast<uint32_t>((Hq + Hk + 7) / 8), static_cast<uint32_t>(T), 1u);
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(qkv.device().index()).stream();
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
   half* qkv_ptr = reinterpret_cast<half*>(qkv.data_ptr<at::Half>());
   const int64_t* pos_ptr = positions.data_ptr<int64_t>();
   const void* cs_ptr = cos_sin_cache.data_ptr();
@@ -2136,10 +2173,17 @@ bool hmma_bm64_gemm_fp16(
     const at::Tensor& w,
     const c10::optional<at::Tensor>& bias,
     at::Tensor& y) {
+  if (!x.is_cuda() || !w.is_cuda() || !y.is_cuda()) return false;
+  if (x.device() != w.device() || x.device() != y.device()) return false;
+  if (x.dtype() != torch::kFloat16 || w.dtype() != torch::kFloat16 || y.dtype() != torch::kFloat16) return false;
+  if (!x.is_contiguous() || !w.is_contiguous() || !y.is_contiguous()) return false;
+  if (x.dim() != 2 || w.dim() != 2 || y.dim() != 2) return false;
   const int64_t M = x.size(0);
   const int64_t K = x.size(1);
   const int64_t N = w.size(0);
-  if (M <= 0 || N <= 0 || K <= 0 || (N & 127) != 0 || (K & 63) != 0) return false;
+  if (w.size(1) != K || y.size(0) != M || y.size(1) != N) return false;
+  if (M <= 0 || N <= 0 || K <= 0 || M > INT32_MAX || N > INT32_MAX || K > INT32_MAX ||
+      (N & 127) != 0 || (K & 63) != 0) return false;
   if ((reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) != 0 ||
       (reinterpret_cast<uintptr_t>(w.data_ptr()) & 15) != 0 ||
       (reinterpret_cast<uintptr_t>(y.data_ptr()) & 15) != 0) {
@@ -2149,11 +2193,13 @@ bool hmma_bm64_gemm_fp16(
   const half* b_ptr = nullptr;
   if (has_bias) {
     const auto& b = bias.value();
-    if (!b.is_cuda() || b.dtype() != torch::kFloat16 || !b.is_contiguous() || b.numel() != N) return false;
+    if (!b.is_cuda() || b.device() != x.device() || b.dtype() != torch::kFloat16 ||
+        !b.is_contiguous() || b.numel() != N) return false;
     if ((reinterpret_cast<uintptr_t>(b.data_ptr()) & 15) != 0) return false;
     b_ptr = reinterpret_cast<const half*>(b.data_ptr<at::Half>());
   }
 
+  c10::DeviceGuard device_guard(x.device());
   const int dev_idx = x.device().index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
   static std::atomic<uint32_t> cfg_mask{0};
@@ -2184,16 +2230,25 @@ bool hmma_bm64_gu_silu_fp16(
     const at::Tensor& x,
     const at::Tensor& w,
     at::Tensor& y) {
+  if (!x.is_cuda() || !w.is_cuda() || !y.is_cuda()) return false;
+  if (x.device() != w.device() || x.device() != y.device()) return false;
+  if (x.dtype() != torch::kFloat16 || w.dtype() != torch::kFloat16 || y.dtype() != torch::kFloat16) return false;
+  if (!x.is_contiguous() || !w.is_contiguous() || !y.is_contiguous()) return false;
+  if (x.dim() != 2 || w.dim() != 2 || y.dim() != 2) return false;
   const int64_t M = x.size(0);
   const int64_t K = x.size(1);
+  if ((w.size(0) & 1) != 0) return false;
   const int64_t D = w.size(0) >> 1;
-  if (M <= 0 || D <= 0 || K <= 0 || (D & 63) != 0 || (K & 31) != 0) return false;
+  if (w.size(1) != K || y.size(0) != M || y.size(1) != D) return false;
+  if (M <= 0 || D <= 0 || K <= 0 || M > INT32_MAX || D > INT32_MAX || K > INT32_MAX ||
+      (D & 63) != 0 || (K & 31) != 0) return false;
   if ((reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) != 0 ||
       (reinterpret_cast<uintptr_t>(w.data_ptr()) & 15) != 0 ||
       (reinterpret_cast<uintptr_t>(y.data_ptr()) & 15) != 0) {
     return false;
   }
 
+  c10::DeviceGuard device_guard(x.device());
   const int dev_idx = x.device().index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
   static std::atomic<uint32_t> cfg_mask{0};

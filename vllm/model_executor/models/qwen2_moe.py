@@ -122,8 +122,12 @@ class Qwen2MoeMLP(nn.Module):
         if (
             self._use_sm70_fused_mlp
             and type(self.gate_up_proj) is MergedColumnParallelLinear
+            and x.is_cuda
             and x.dtype == torch.float16
             and x.ndim >= 2
+            and self.gate_up_proj.weight.device == x.device
+            and self.gate_up_proj.weight.dtype == torch.float16
+            and self.gate_up_proj.weight.is_contiguous()
         ):
             out = torch.ops._attpatt_v100_ops.fused_gate_up_act_mul_fp16(
                 x, self.gate_up_proj.weight, 0

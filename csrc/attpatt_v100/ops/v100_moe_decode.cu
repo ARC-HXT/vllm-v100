@@ -19,10 +19,12 @@
 //      (eliminating random DRAM/TLB scatter/gather on inter).
 //   4. Streaming 2x-unrolled moe_sum_vec8 (plus per-token SMEM-compacted EP reduction).
 #include <torch/all.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <atomic>
+#include <climits>
 #include <stdint.h>
 
 namespace attpatt_v100 {
@@ -1625,12 +1627,27 @@ at::Tensor moe_decode_fp16(
     at::Tensor& cache3,
     at::Tensor& scratch_i32,
     at::Tensor& out) {
-  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.is_contiguous());
-  TORCH_CHECK(w1.is_cuda() && w1.dtype() == torch::kFloat16 && w1.is_contiguous());
-  TORCH_CHECK(w2.is_cuda() && w2.dtype() == torch::kFloat16 && w2.is_contiguous());
-  TORCH_CHECK(topk_weights.is_cuda() && topk_weights.dtype() == torch::kFloat32 && topk_weights.is_contiguous());
-  TORCH_CHECK(topk_ids.is_cuda() && topk_ids.dtype() == torch::kInt32 && topk_ids.is_contiguous());
+  TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kFloat16 && x.is_contiguous() && x.dim() == 2);
+  TORCH_CHECK(w1.is_cuda() && w1.dtype() == torch::kFloat16 && w1.is_contiguous() && w1.dim() == 3);
+  TORCH_CHECK(w2.is_cuda() && w2.dtype() == torch::kFloat16 && w2.is_contiguous() && w2.dim() == 3);
+  TORCH_CHECK(topk_weights.is_cuda() && topk_weights.dtype() == torch::kFloat32 &&
+              topk_weights.is_contiguous() && topk_weights.dim() == 2);
+  TORCH_CHECK(topk_ids.is_cuda() && topk_ids.dtype() == torch::kInt32 &&
+              topk_ids.is_contiguous() && topk_ids.dim() == 2);
+  TORCH_CHECK(inter.is_cuda() && inter.dtype() == torch::kFloat16 && inter.is_contiguous());
+  TORCH_CHECK(cache3.is_cuda() && cache3.dtype() == torch::kFloat16 && cache3.is_contiguous());
+  TORCH_CHECK(scratch_i32.is_cuda() && scratch_i32.dtype() == torch::kInt32 && scratch_i32.is_contiguous());
+  TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kFloat16 && out.is_contiguous() && out.dim() == 2);
+  const auto dev = x.device();
+  TORCH_CHECK(w1.device() == dev && w2.device() == dev && topk_weights.device() == dev &&
+              topk_ids.device() == dev && inter.device() == dev && cache3.device() == dev &&
+              scratch_i32.device() == dev && out.device() == dev,
+              "moe_decode_fp16 requires all tensors on the same CUDA device");
 
+  TORCH_CHECK(x.size(0) >= 0 && x.size(0) <= INT32_MAX &&
+              x.size(1) > 0 && x.size(1) <= INT32_MAX &&
+              w2.size(2) > 0 && w2.size(2) <= INT32_MAX &&
+              topk_ids.size(1) > 0 && topk_ids.size(1) <= INT32_MAX);
   const int32_t M = static_cast<int32_t>(x.size(0));
   const int32_t K = static_cast<int32_t>(x.size(1));
   const int32_t E_local = static_cast<int32_t>(w1.size(0));
@@ -1638,16 +1655,37 @@ at::Tensor moe_decode_fp16(
   const int32_t topk = static_cast<int32_t>(topk_ids.size(1));
   TORCH_CHECK(E_local >= 1 && E_local <= 512, "moe_decode_fp16 supports 1 <= E_local <= 512");
   TORCH_CHECK(K % 8 == 0 && N % 8 == 0, "K and N must be multiples of 8");
+  TORCH_CHECK(w1.size(1) == 2 * static_cast<int64_t>(N) && w1.size(2) == K,
+              "w1 must have shape [E_local, 2*N, K]");
+  TORCH_CHECK(w2.size(0) == E_local && w2.size(1) == K,
+              "w2 must have shape [E_local, K, N]");
+  TORCH_CHECK(topk_ids.size(0) == M && topk_weights.size(0) == M && topk_weights.size(1) == topk,
+              "topk_ids and topk_weights must have shape [M, topk]");
+  TORCH_CHECK(out.size(0) == M && out.size(1) == K, "out must have shape [M, K]");
+  const int64_t total_pairs_i64 = static_cast<int64_t>(M) * topk;
+  TORCH_CHECK(total_pairs_i64 <= INT32_MAX, "M * topk exceeds INT32_MAX");
+  TORCH_CHECK(inter.numel() >= total_pairs_i64 * N, "inter workspace too small");
+  const bool regime1 = (M == 1 || (M <= 4 && E_local >= 32));
+  if (!regime1) {
+    TORCH_CHECK(cache3.numel() >= total_pairs_i64 * K, "cache3 workspace too small");
+    const int64_t max_tiles = total_pairs_i64 / 32 + 2 * static_cast<int64_t>(E_local) + 4;
+    const int64_t need_i32 = 3 * static_cast<int64_t>(E_local) + 8 + total_pairs_i64 + 3 * max_tiles;
+    TORCH_CHECK(scratch_i32.numel() >= need_i32, "scratch_i32 workspace too small");
+  }
+  if (M == 0) return out;
 
   const bool has_emap = expert_map.has_value() && expert_map->defined();
   const int32_t* emap_ptr = nullptr;
   int32_t E_global = E_local;
   if (has_emap) {
-    TORCH_CHECK(expert_map->is_cuda() && expert_map->dtype() == torch::kInt32 && expert_map->is_contiguous());
+    TORCH_CHECK(expert_map->is_cuda() && expert_map->device() == dev &&
+                expert_map->dtype() == torch::kInt32 && expert_map->is_contiguous() &&
+                expert_map->dim() == 1 && expert_map->size(0) > 0 && expert_map->size(0) <= INT32_MAX);
     emap_ptr = expert_map->data_ptr<int32_t>();
     E_global = static_cast<int32_t>(expert_map->size(0));
   }
 
+  c10::DeviceGuard device_guard(dev);
   const half* x_ptr = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
   const half* w1_ptr = reinterpret_cast<const half*>(w1.data_ptr<at::Half>());
   const half* w2_ptr = reinterpret_cast<const half*>(w2.data_ptr<at::Half>());
@@ -1656,7 +1694,7 @@ at::Tensor moe_decode_fp16(
   half* out_ptr = reinterpret_cast<half*>(out.data_ptr<at::Half>());
   const int32_t* ids_ptr = topk_ids.data_ptr<int32_t>();
   const float* tw_ptr = topk_weights.data_ptr<float>();
-  const int dev_idx = x.device().index();
+  const int dev_idx = dev.index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
 
   // Regime 1: M = 1..4 double-warp fused 2-kernel path (zero grouping, zero cache3, zero moe_sum!)

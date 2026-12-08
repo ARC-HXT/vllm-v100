@@ -7,9 +7,12 @@
 // (device, M, N, K, has_bias). Strictly CUBLAS_COMPUTE_32F (FP32 accum), zero offline tables,
 // zero workspace (splitK=1), and safe fallback (returns false) if AlgoCheck does not accept.
 #include <torch/all.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cublasLt.h>
+#include <climits>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -54,7 +57,7 @@ struct CachedPlan {
 };
 
 static std::mutex g_plan_mu;
-static std::unordered_map<PrefillKey, CachedPlan, PrefillKeyHash> g_plans;
+static std::unordered_map<PrefillKey, std::unique_ptr<CachedPlan>, PrefillKeyHash> g_plans;
 static cublasLtHandle_t g_lt_handles[32] = {};
 
 static cublasLtHandle_t get_lt_handle(int32_t dev, bool capturing) {
@@ -119,25 +122,27 @@ static const CachedPlan* get_or_build_plan(
   const PrefillKey key{dev, M, N, K, has_bias};
   std::lock_guard<std::mutex> lock(g_plan_mu);
   auto it = g_plans.find(key);
-  if (it != g_plans.end()) return &it->second;
+  if (it != g_plans.end()) return it->second.get();
   if (capturing) return nullptr;
 
-  CachedPlan plan;
-  if (cublasLtMatmulDescCreate(&plan.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
-    return &g_plans.emplace(key, plan).first->second;
+  auto plan = std::make_unique<CachedPlan>();
+  if (cublasLtMatmulDescCreate(&plan->op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
+    CachedPlan* raw = plan.get();
+    g_plans.emplace(key, std::move(plan));
+    return raw;
   }
   cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
-  cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
-  cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
+  cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
+  cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
   if (has_bias) {
     cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
     cudaDataType_t bt = CUDA_R_16F;
-    cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
-    cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof(bt));
+    cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
+    cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof(bt));
   }
-  cublasLtMatrixLayoutCreate(&plan.a, CUDA_R_16F, K, N, K);
-  cublasLtMatrixLayoutCreate(&plan.b, CUDA_R_16F, K, M, K);
-  cublasLtMatrixLayoutCreate(&plan.c, CUDA_R_16F, N, M, N);
+  cublasLtMatrixLayoutCreate(&plan->a, CUDA_R_16F, K, N, K);
+  cublasLtMatrixLayoutCreate(&plan->b, CUDA_R_16F, K, M, K);
+  cublasLtMatrixLayoutCreate(&plan->c, CUDA_R_16F, N, M, N);
 
   // V8.2 Strictly-Winning Zero-Workspace Analytical Rules (300W TDP random-data sweep vs cublasGemmEx,
   // ALL sk=1, red=0, strict FP32 accum, 100% bitwise deterministic, zero workspace!).
@@ -249,20 +254,22 @@ static const CachedPlan* get_or_build_plan(
   // All other shapes fall back cleanly to cublasGemmEx with zero overhead!
 
   for (int i = 0; i < nspec; ++i) {
-    if (try_init_algo(lt, plan.op, plan.a, plan.b, plan.c, specs[i], plan.algo)) {
-      plan.valid = true;
+    if (try_init_algo(lt, plan->op, plan->a, plan->b, plan->c, specs[i], plan->algo)) {
+      plan->valid = true;
       break;
     }
   }
-  if (!plan.valid) {
-    cublasLtMatrixLayoutDestroy(plan.a);
-    cublasLtMatrixLayoutDestroy(plan.b);
-    cublasLtMatrixLayoutDestroy(plan.c);
-    cublasLtMatmulDescDestroy(plan.op);
-    plan.op = nullptr;
-    plan.a = plan.b = plan.c = nullptr;
+  if (!plan->valid) {
+    cublasLtMatrixLayoutDestroy(plan->a);
+    cublasLtMatrixLayoutDestroy(plan->b);
+    cublasLtMatrixLayoutDestroy(plan->c);
+    cublasLtMatmulDescDestroy(plan->op);
+    plan->op = nullptr;
+    plan->a = plan->b = plan->c = nullptr;
   }
-  return &g_plans.emplace(key, plan).first->second;
+  CachedPlan* raw = plan.get();
+  g_plans.emplace(key, std::move(plan));
+  return raw;
 }
 
 }  // namespace
@@ -273,11 +280,15 @@ bool prefill_gemm_fp16(
     const c10::optional<at::Tensor>& bias,
     at::Tensor& y) {
   if (!x.is_cuda() || !w.is_cuda() || !y.is_cuda()) return false;
+  if (x.device() != w.device() || x.device() != y.device()) return false;
   if (x.dtype() != torch::kFloat16 || w.dtype() != torch::kFloat16 || y.dtype() != torch::kFloat16) return false;
   if (!x.is_contiguous() || !w.is_contiguous() || !y.is_contiguous()) return false;
+  if (x.dim() != 2 || w.dim() != 2 || y.dim() != 2) return false;
   const int64_t M = x.size(0);
   const int64_t K = x.size(1);
   const int64_t N = w.size(0);
+  if (w.size(1) != K || y.size(0) != M || y.size(1) != N) return false;
+  if (M <= 0 || N <= 0 || K <= 0 || M > INT32_MAX || N > INT32_MAX || K > INT32_MAX) return false;
   // Hand-written BM=64 BN=128 BK=64 Volta HMMA.884 GEMM for non-128-multiple M
   // (beats F.linear 1.06x-1.45x across LLaDA-8B / Dream-7B B=1 shapes, zero Memset/split-K!).
   if ((N & 127) == 0 && (K & 63) == 0) {
@@ -307,11 +318,15 @@ bool prefill_gemm_fp16(
   const void* bias_ptr = nullptr;
   if (has_bias) {
     const auto& b = bias.value();
-    if (!b.is_cuda() || b.dtype() != torch::kFloat16 || !b.is_contiguous() || b.numel() != N) return false;
+    if (!b.is_cuda() || b.device() != x.device() || b.dtype() != torch::kFloat16 ||
+        !b.is_contiguous() || b.numel() != N) {
+      return false;
+    }
     bias_ptr = b.data_ptr();
     if ((reinterpret_cast<uintptr_t>(bias_ptr) & 15) != 0) return false;
   }
 
+  c10::DeviceGuard device_guard(x.device());
   const int32_t dev = x.device().index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
   cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;

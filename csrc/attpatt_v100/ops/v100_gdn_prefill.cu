@@ -14,6 +14,7 @@
 //      HBM prefetch, lower-tri -37.5% skip on both Ai@rhs and Aqk@V, and 100% coalesced uint4 out stores!
 // Strict IEEE math (expf, 1.0f/sqrtf, FP32 accum, RTNE downcasts), 0 register spills.
 #include <torch/all.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1247,13 +1248,10 @@ __global__ void __launch_bounds__(256, 2) gdn_recurrence_v9_bv32_kernel(
 //   - 53 regs, 0/0 spills, 16 B SMEM -> -0.66 ms at L=512!
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ float gdn_conv_silu_f32(float x) {
-  float e;
-  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(x * (-1.4426950408889634074f)));
-  const float denom = 1.0f + e;
-  float inv;
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(denom));
-  inv = inv * (2.0f - denom * inv);
-  return x * inv;
+  if (x < -104.0f) return 0.0f;
+  if (x < -20.0f) return x * expf(x);
+  if (x > 20.0f) return x;
+  return x / (1.0f + expf(-x));
 }
 
 template <bool HAS_BIAS, bool DT_BIAS_FP16, bool CS_DIM_CONTIG>
@@ -1562,6 +1560,7 @@ void gdn_chunk_prefill_fp16(
                       ? final_state.value().data_ptr<float>()
                       : nullptr;
 
+  c10::DeviceGuard device_guard(q.device());
   const int dev_idx = q.device().index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
 
@@ -1654,6 +1653,7 @@ void fused_conv1d_post_conv_prefill_fp16(
   const bool dt_fp16 = (dt_bias.dtype() == torch::kFloat16);
   const bool cs_contig = (conv_state.stride(1) == 1) && ((conv_state.stride(0) & 3) == 0) &&
                          ((conv_state.stride(2) & 3) == 0);
+  c10::DeviceGuard device_guard(mixed_qkv.device());
   const dim3 grid(2 * H + HV, num_chunks);
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(mixed_qkv.device().index()).stream();
 
@@ -1776,6 +1776,7 @@ void gdn_prefill_full_fp16(
   float* go_ptr = scratch_f32.data_ptr<float>();
   float* bo_ptr = go_ptr + g_stride;
 
+  c10::DeviceGuard device_guard(mixed_qkv.device());
   const int dev_idx = mixed_qkv.device().index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
 

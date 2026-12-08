@@ -117,8 +117,12 @@ class Qwen2MLP(nn.Module):
         if (
             self._use_sm70_fused_mlp
             and type(self.gate_up_proj) is MergedColumnParallelLinear
+            and x.is_cuda
             and x.dtype == torch.float16
             and x.ndim >= 2
+            and self.gate_up_proj.weight.device == x.device
+            and self.gate_up_proj.weight.dtype == torch.float16
+            and self.gate_up_proj.weight.is_contiguous()
         ):
             x = torch.ops._attpatt_v100_ops.fused_gate_up_act_mul_fp16(
                 x, self.gate_up_proj.weight, 0
@@ -258,11 +262,19 @@ class Qwen2Attention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         if (
             self._use_sm70_qkv_rope
+            and qkv.is_cuda
             and qkv.dtype == torch.float16
             and qkv.ndim == 2
+            and qkv.stride(1) == 1
+            and (qkv.stride(0) & 7) == 0
+            and (qkv.data_ptr() & 15) == 0
+            and positions.is_cuda
+            and positions.device == qkv.device
             and positions.ndim == 1
             and positions.dtype == torch.int64
+            and positions.is_contiguous()
             and self.rotary_emb.cos_sin_cache.device == qkv.device
+            and self.rotary_emb.cos_sin_cache.is_contiguous()
             and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, torch.float16)
         ):
             torch.ops._attpatt_v100_ops.qkv_rope_inplace_fp16(
@@ -281,11 +293,25 @@ class Qwen2Attention(nn.Module):
             return output
         if (
             self._use_sm70_fused_qk_rope
+            and qkv.is_cuda
             and qkv.dtype == torch.float16
             and qkv.ndim == 2
+            and qkv.stride(1) == 1
+            and (qkv.stride(0) & 7) == 0
+            and (qkv.data_ptr() & 15) == 0
+            and positions.is_cuda
+            and positions.device == qkv.device
             and positions.ndim == 1
             and positions.dtype == torch.int64
+            and positions.is_contiguous()
+            and self.q_norm.weight.device == qkv.device
+            and self.q_norm.weight.dtype == torch.float16
+            and self.q_norm.weight.is_contiguous()
+            and self.k_norm.weight.device == qkv.device
+            and self.k_norm.weight.dtype == torch.float16
+            and self.k_norm.weight.is_contiguous()
             and self.rotary_emb.cos_sin_cache.device == qkv.device
+            and self.rotary_emb.cos_sin_cache.is_contiguous()
             and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, torch.float16)
         ):
             torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(

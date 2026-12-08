@@ -1080,6 +1080,7 @@ class TritonAttentionImpl(AttentionImpl):
                 if (
                     self._attpatt_bidir_d128
                     and query.is_cuda
+                    and _attpatt_ops_mod.is_sm70(query.device)
                     and query.stride(2) == 1
                     and key.stride(2) == 1
                     and value.stride(2) == 1
@@ -1096,6 +1097,16 @@ class TritonAttentionImpl(AttentionImpl):
                             | output.stride(1)
                         )
                         & 7
+                    )
+                    == 0
+                    and (
+                        (
+                            query.data_ptr()
+                            | key.data_ptr()
+                            | value.data_ptr()
+                            | output.data_ptr()
+                        )
+                        & 15
                     )
                     == 0
                 ):
@@ -1180,9 +1191,13 @@ class TritonAttentionImpl(AttentionImpl):
         # Fast SM70 native CUDA FP16 KV-cache scatter (zero transpose/split/Triton overhead!)
         if (
             self._use_sm70_kv_cache_update
+            and key.is_cuda
+            and _attpatt_ops_mod.is_sm70(key.device)
             and key.dtype == torch.float16
             and value.dtype == torch.float16
             and kv_cache.dtype == torch.float16
+            and slot_mapping.is_cuda
+            and slot_mapping.is_contiguous()
         ):
             ks0, ks1, ks2 = key.stride()
             vs0, vs1, vs2 = value.stride()

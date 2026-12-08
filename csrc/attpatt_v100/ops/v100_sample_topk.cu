@@ -6,6 +6,7 @@
 // torch.topk + 2-pass log_softmax + ranks) with ONE vectorized uint4 FP16 streaming pass
 // (~15-25x faster on V=128k..262k, 0 CPU syncs, 100% CUDA-graph safe, 0 register spills).
 #include <torch/all.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -13,6 +14,7 @@
 #include <climits>
 #include <cmath>
 #include <stdint.h>
+#include <type_traits>
 
 namespace attpatt_v100 {
 
@@ -101,9 +103,9 @@ __device__ __forceinline__ double m3_uniform64(int64_t seed, int64_t pos, uint32
   return u;
 }
 
-// IEEE exact float log even under --use_fast_math (called only on <=64 elements in Stage 2!)
+// Pure FP32 IEEE logf (compiled without --use_fast_math; zero FP64 instructions).
 __device__ __forceinline__ float ieee_logf(float x) {
-  return static_cast<float>(log(static_cast<double>(x)));
+  return logf(x);
 }
 
 __device__ __forceinline__ float m3_log1p_neg_stable(float v) {
@@ -589,9 +591,10 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
   const int b = blockIdx.x;
   const int tid = threadIdx.x;
 
+  using AccT = typename std::conditional<USE_FP64, double, float>::type;
   __shared__ float s_val[256];
   __shared__ int32_t s_id[256];
-  __shared__ double s_w[K_CAP];
+  __shared__ AccT s_w[K_CAP];
 
   // Helper: merge S arrays of length K_CAP into exact global top-K_CAP in s_val[0..K_CAP-1]
   auto merge_splits = [&](const float* src_v, const int32_t* src_i) {
@@ -636,41 +639,51 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
       if (k_eff < 1) k_eff = 1;
       // Trim invalid sentinels
       while (k_eff > 1 && s_id[k_eff - 1] >= V) --k_eff;
+      // Preserve boundary ties (matching vLLM's logit >= k-th value mask) up to K_CAP
+      const float kth_val = s_val[k_eff - 1];
+      while (k_eff < K_CAP && s_id[k_eff] < V && s_val[k_eff] == kth_val) ++k_eff;
 
       const float max_p = s_val[0];
       const float mp_thresh = (mp > 0.0f) ? (max_p + ieee_logf(mp)) : -INFINITY;
 
-      // Compute exact softmax probs over min_p-surviving top-k candidates (in SMEM -> 0 stack frame!)
-      double sum_w = 0.0;
+      // Compute exact softmax probs over min_p-surviving top-k candidates (pure FP32 unless USE_FP64)
+      AccT sum_w = static_cast<AccT>(0);
       int n_valid = 0;
       for (int i = 0; i < k_eff; ++i) {
         if (i == 0 || (s_val[i] >= mp_thresh && s_val[i] > -INFINITY)) {
-          const double wi = exp(static_cast<double>(s_val[i]) - static_cast<double>(max_p));
+          AccT wi;
+          if constexpr (USE_FP64) {
+            wi = exp(static_cast<double>(s_val[i]) - static_cast<double>(max_p));
+          } else {
+            wi = expf(s_val[i] - max_p);
+          }
           s_w[i] = wi;
           sum_w += wi;
           n_valid = i + 1;
         } else {
-          s_w[i] = 0.0;
+          s_w[i] = static_cast<AccT>(0);
         }
       }
 
       // Apply top-p in descending order: keep i iff i == 0 || prefix_prob_before_i < tp
       const int64_t seed = __ldg(seeds + req);
       const int64_t pos = __ldg(positions + b);
-      const double inv_sum_w = (sum_w > 0.0) ? (1.0 / sum_w) : 0.0;
-      const double tp_d = static_cast<double>(tp);
+      const AccT inv_sum_w = (sum_w > static_cast<AccT>(0))
+                                 ? (static_cast<AccT>(1) / sum_w)
+                                 : static_cast<AccT>(0);
+      const AccT tp_a = static_cast<AccT>(tp);
 
-      double prefix = 0.0;
-      double best_score = -INFINITY;
+      AccT prefix = static_cast<AccT>(0);
+      AccT best_score = static_cast<AccT>(-INFINITY);
       best_id = s_id[0];
 
       for (int i = 0; i < n_valid; ++i) {
-        if (s_w[i] <= 0.0) continue;
-        if (i > 0 && tp < 1.0f && prefix >= tp_d) break;
+        if (s_w[i] <= static_cast<AccT>(0)) continue;
+        if (i > 0 && tp < 1.0f && prefix >= tp_a) break;
         prefix += s_w[i] * inv_sum_w;
 
         const uint32_t tok = static_cast<uint32_t>(s_id[i]);
-        double score;
+        AccT score;
         if constexpr (USE_FP64) {
           const double u = m3_uniform64(seed, pos, tok);
           const double g = -log(-log(u));
@@ -678,7 +691,7 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
         } else {
           const float u = m3_uniform32(seed, pos, tok);
           const float g = -ieee_logf(-m3_log1p_neg_stable(u));
-          score = static_cast<double>(__fadd_rn(s_val[i], g));
+          score = __fadd_rn(s_val[i], g);
         }
         if (score > best_score || (score == best_score && s_id[i] < best_id)) {
           best_score = score;
@@ -697,22 +710,32 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
       merge_splits(part_rval, part_rid);
     }
     if (tid == 0) {
-      double lse = 0.0;
+      AccT lse = static_cast<AccT>(0);
       if constexpr (COMPUTE_LSE) {
         const int64_t m_base = static_cast<int64_t>(b) * S;
-        double mg = -INFINITY;
+        AccT mg = static_cast<AccT>(-INFINITY);
         for (int s = 0; s < S; ++s) {
-          const double pm = static_cast<double>(__ldg(part_m + m_base + s));
+          const AccT pm = static_cast<AccT>(__ldg(part_m + m_base + s));
           if (pm > mg) mg = pm;
         }
-        double lg = 0.0;
-        if (mg > -INFINITY) {
+        AccT lg = static_cast<AccT>(0);
+        if (mg > static_cast<AccT>(-INFINITY)) {
           for (int s = 0; s < S; ++s) {
-            const double pm = static_cast<double>(__ldg(part_m + m_base + s));
-            const double pl = static_cast<double>(__ldg(part_l + m_base + s));
-            if (pm > -INFINITY) lg += pl * exp(pm - mg);
+            const AccT pm = static_cast<AccT>(__ldg(part_m + m_base + s));
+            const AccT pl = static_cast<AccT>(__ldg(part_l + m_base + s));
+            if (pm > static_cast<AccT>(-INFINITY)) {
+              if constexpr (USE_FP64) {
+                lg += pl * exp(pm - mg);
+              } else {
+                lg += pl * expf(pm - mg);
+              }
+            }
           }
-          lse = mg + log(lg);
+          if constexpr (USE_FP64) {
+            lse = mg + log(lg);
+          } else {
+            lse = mg + ieee_logf(lg);
+          }
         }
       }
 
@@ -722,14 +745,14 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
       const int64_t lp_row = static_cast<int64_t>(b) * (1 + num_logprobs);
 
       lp_ids_out[lp_row] = static_cast<int64_t>(sid);
-      lp_vals_out[lp_row] = COMPUTE_LSE ? static_cast<float>(static_cast<double>(sampled_raw) - lse) : sampled_raw;
+      lp_vals_out[lp_row] = COMPUTE_LSE ? static_cast<float>(static_cast<AccT>(sampled_raw) - lse) : sampled_raw;
 
       // Top-num_logprobs raw entries (from s_val/s_id when TRACK_RAW_TOPK, else raw values of proc top-K!)
       for (int j = 0; j < num_logprobs; ++j) {
         const int32_t rid = s_id[j];
         const float rval = TRACK_RAW_TOPK ? s_val[j] : __half2float(__ldg(row_ptr + rid));
         lp_ids_out[lp_row + 1 + j] = static_cast<int64_t>(rid);
-        lp_vals_out[lp_row + 1 + j] = COMPUTE_LSE ? static_cast<float>(static_cast<double>(rval) - lse) : rval;
+        lp_vals_out[lp_row + 1 + j] = COMPUTE_LSE ? static_cast<float>(static_cast<AccT>(rval) - lse) : rval;
       }
 
       // Exact rank check: if sampled_raw > K_CAP-th raw value, ALL tokens >= sampled_raw are inside [0..K_CAP-1]!
@@ -883,14 +906,37 @@ void fused_sample_topk_fp16(
     bool raw_logits_mode,
     bool has_penalties,
     bool use_fp64) {
-  TORCH_CHECK(logits.is_cuda() && logits.dtype() == torch::kFloat16 && logits.stride(1) == 1);
-  TORCH_CHECK(idx_map.is_cuda() && idx_map.dtype() == torch::kInt32 && idx_map.is_contiguous());
-  TORCH_CHECK(positions.is_cuda() && positions.dtype() == torch::kInt64 && positions.is_contiguous());
+  TORCH_CHECK(logits.is_cuda() && logits.dtype() == torch::kFloat16 && logits.dim() == 2 && logits.stride(1) == 1);
+  const auto dev = logits.device();
+  TORCH_CHECK(idx_map.is_cuda() && idx_map.device() == dev && idx_map.dtype() == torch::kInt32 && idx_map.is_contiguous());
+  TORCH_CHECK(positions.is_cuda() && positions.device() == dev && positions.dtype() == torch::kInt64 && positions.is_contiguous());
+  TORCH_CHECK(temperature.is_cuda() && temperature.device() == dev && temperature.dtype() == torch::kFloat32 && temperature.is_contiguous());
+  TORCH_CHECK(top_k.is_cuda() && top_k.device() == dev && top_k.dtype() == torch::kInt32 && top_k.is_contiguous());
+  TORCH_CHECK(top_p.is_cuda() && top_p.device() == dev && top_p.dtype() == torch::kFloat32 && top_p.is_contiguous());
+  TORCH_CHECK(min_p.is_cuda() && min_p.device() == dev && min_p.dtype() == torch::kFloat32 && min_p.is_contiguous());
+  TORCH_CHECK(seeds.is_cuda() && seeds.device() == dev && seeds.dtype() == torch::kInt64 && seeds.is_contiguous());
+  TORCH_CHECK(rep_penalty.is_cuda() && rep_penalty.device() == dev && rep_penalty.dtype() == torch::kFloat32 && rep_penalty.is_contiguous());
+  TORCH_CHECK(pres_penalty.is_cuda() && pres_penalty.device() == dev && pres_penalty.dtype() == torch::kFloat32 && pres_penalty.is_contiguous());
+  TORCH_CHECK(prompt_bin_mask.is_cuda() && prompt_bin_mask.device() == dev && prompt_bin_mask.dtype() == torch::kInt32 && prompt_bin_mask.stride(-1) == 1);
+  TORCH_CHECK(output_bin_mask.is_cuda() && output_bin_mask.device() == dev && output_bin_mask.dtype() == torch::kInt32 && output_bin_mask.stride(-1) == 1);
+  TORCH_CHECK(scratch_i32.is_cuda() && scratch_i32.device() == dev && scratch_i32.is_contiguous());
+  TORCH_CHECK(sampled_out.is_cuda() && sampled_out.device() == dev && sampled_out.dtype() == torch::kInt64 && sampled_out.is_contiguous());
   TORCH_CHECK(max_k >= 1 && max_k <= 64, "fused_sample_topk_fp16 supports 1 <= max_k <= 64");
   TORCH_CHECK(!want_logprobs || (num_logprobs >= 0 && num_logprobs <= 64));
 
   const int32_t B = static_cast<int32_t>(logits.size(0));
   const int32_t V = static_cast<int32_t>(logits.size(1));
+  TORCH_CHECK(idx_map.numel() >= B && positions.numel() >= B && sampled_out.numel() >= B,
+              "fused_sample_topk_fp16 batch buffer length too small");
+  if (want_logprobs) {
+    const int64_t lp_need = static_cast<int64_t>(B) * (1 + num_logprobs);
+    TORCH_CHECK(lp_ids_out.is_cuda() && lp_ids_out.device() == dev && lp_ids_out.dtype() == torch::kInt64 &&
+                lp_ids_out.is_contiguous() && lp_ids_out.numel() >= lp_need);
+    TORCH_CHECK(lp_vals_out.is_cuda() && lp_vals_out.device() == dev && lp_vals_out.dtype() == torch::kFloat32 &&
+                lp_vals_out.is_contiguous() && lp_vals_out.numel() >= lp_need);
+    TORCH_CHECK(ranks_out.is_cuda() && ranks_out.device() == dev && ranks_out.dtype() == torch::kInt64 &&
+                ranks_out.is_contiguous() && ranks_out.numel() >= B);
+  }
   if (B == 0) return;
 
   const int32_t K_CAP = (max_k <= 32 && (!want_logprobs || num_logprobs <= 32)) ? 32 : 64;
@@ -943,7 +989,8 @@ void fused_sample_topk_fp16(
   float* lp_vals_ptr = want_logprobs ? lp_vals_out.data_ptr<float>() : nullptr;
   int64_t* ranks_ptr = want_logprobs ? ranks_out.data_ptr<int64_t>() : nullptr;
 
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(logits.device().index()).stream();
+  c10::DeviceGuard device_guard(dev);
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
 
   // Ultra-fast pure-register greedy path (0 SMEM sorts, 80-90% HBM2!)
   if (max_k == 1 && !want_logprobs) {

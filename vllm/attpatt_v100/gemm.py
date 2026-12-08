@@ -460,7 +460,7 @@ def gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
             return F.linear(x, weight, bias)
         prepare(x.device)
     if (x.dtype != torch.float16 or weight.dtype != torch.float16 or not x.is_contiguous()
-            or not weight.is_contiguous() or x.shape[-1] != K):
+            or not weight.is_contiguous() or x.shape[-1] != K or K <= 0 or N <= 0 or x.numel() == 0):
         return F.linear(x, weight, bias)
     if bias is not None and (bias.dtype != torch.float16 or bias.dim() != 1 or bias.shape[0] != N
                              or not bias.is_contiguous()):
