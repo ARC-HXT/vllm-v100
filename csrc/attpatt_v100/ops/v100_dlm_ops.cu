@@ -15,9 +15,9 @@
 //   2. dlm_argmax_conf               : Single-pass pure-FP32 online softmax + lowest-index argmax
 //                                      (mode=0: p1, mode=1: topk_margin p1 - p2; FP32 & FP16 logits).
 //   3. dlm_masked_lm_head_argmax_conf: Zero-host-sync GPU masked-row compaction + 2-regime
-//                                      FP16->FP32 fused lm_head (64x128x64 for M<=64, 128x128x32
-//                                      for M>64, both __ldg & 2 CTA/SM) with fused tile-epilogue
-//                                      online argmax+softmax (zero [M,V] logits) + partial combine.
+//                                      FP16->FP32 fused lm_head (64x128x64 for M<=128 or K%1024!=0,
+//                                      128x128x32 for M>128 & K%1024==0, both __ldg & 2 CTA/SM)
+//                                      with fused online argmax+softmax (zero [M,V] logits) + combine.
 //   4. qkv_rope_inplace_fp16         : Zero-SMEM 2D-grid register-shuffle in-place NeoX RoPE on Q & K.
 //   5. hmma_bm64_gemm_fp16           : Upgraded V13 4-warp BM=64 BN=128 BK=64 Volta HMMA.884 GEMM
 //                                      (snake2x4 double-buffered + k6 STS -> BAR -> k7 LDS).
@@ -994,11 +994,13 @@ __global__ void __launch_bounds__(256, 4) dlm_gather_hidden_masked_kernel(
   }
 }
 
-// Regime 3a (1 <= M <= 64): FP16->FP32 BM=64 BN=128 BK=64 fused lm_head + argmax/softmax partial
-//   - 128t (2x2 warps), 48 KiB dyn SMEM -> 2 CTAs/SM, 184 regs (0/0 spills!)
-//   - Full 128B L1/L2 cache-line __ldg reads on BK=64 -> 720-765 GB/s (89-95% of real V100 roof!).
+// Regime 3a (CAP_128=true: 1 <= M <= 128; CAP_128=false: all M >= 1):
+//   FP16->FP32 BM=64 BN=128 BK=64 fused lm_head + argmax/softmax partial.
+//   - 128t (2x2 warps), 48 KiB dyn SMEM -> 2 CTAs/SM, 186 regs (0/0 spills!)
+//   - Full 128B L1/L2 cache-line __ldg reads on BK=64 -> 720-765 GB/s at M<=64,
+//     60 TF at LLaDA M=128, and avoids BK=32 K=3584 slowdown on Dream/DiffuCoder (-1.4 ms!).
 //   - Writes ONE 16B partial (m1, m2, sum, i1) per row per 128-col vocab tile (zero [M,V] logits!).
-template <int MODE>
+template <int MODE, bool CAP_128>
 __global__ void __launch_bounds__(128, 2) dlm_lmh_fused_64x128_bk64_kernel(
     const half* __restrict__ X,
     const half* __restrict__ W,
@@ -1008,9 +1010,31 @@ __global__ void __launch_bounds__(128, 2) dlm_lmh_fused_64x128_bk64_kernel(
     int32_t K,
     int32_t n_tiles) {
   const int32_t M = __ldg(d_num_rows);
-  if (M <= 0 || M > 64) return;
-  const int32_t tn = static_cast<int32_t>(blockIdx.x);
-  if (tn >= n_tiles) return;
+  if (M <= 0) return;
+  if constexpr (CAP_128) {
+    if (M > 128) return;
+  }
+  const int32_t m_tiles = static_cast<int32_t>((static_cast<int64_t>(M) + 63) >> 6);
+  const int64_t bid = static_cast<int64_t>(blockIdx.x);
+  const int64_t total_tiles = static_cast<int64_t>(m_tiles) * n_tiles;
+  if (bid >= total_tiles) return;
+
+  int32_t tm = 0;
+  int32_t tn = 0;
+  if (m_tiles <= 8) {
+    tm = static_cast<int32_t>(bid % m_tiles);
+    tn = static_cast<int32_t>(bid / m_tiles);
+  } else {
+    constexpr int32_t SWZ = 8;
+    const int64_t grp = static_cast<int64_t>(SWZ) * m_tiles;
+    const int32_t g_id = static_cast<int32_t>(bid / grp);
+    const int32_t rem = static_cast<int32_t>(bid % grp);
+    const int32_t n0 = g_id * SWZ;
+    const int32_t cur_w = min(SWZ, n_tiles - n0);
+    tn = n0 + (rem % cur_w);
+    tm = rem / cur_w;
+  }
+  const int32_t m_base = tm << 6;
   const int32_t n_base = tn << 7;
 
   extern __shared__ uint4 smem[];
@@ -1024,14 +1048,14 @@ __global__ void __launch_bounds__(128, 2) dlm_lmh_fused_64x128_bk64_kernel(
   const int64_t k_u4 = K >> 3, s16 = 16 * k_u4;
 
   const uint4* wp = reinterpret_cast<const uint4*>(W + static_cast<int64_t>(n_base + ld_r) * K) + ld_c;
-  const bool ok0 = (ld_r < M);
-  const bool ok1 = (ld_r + 16 < M);
-  const bool ok2 = (ld_r + 32 < M);
-  const bool ok3 = (ld_r + 48 < M);
-  const uint4* xp0 = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(ok0 ? ld_r : 0) * K) + ld_c;
-  const uint4* xp1 = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(ok1 ? (ld_r + 16) : 0) * K) + ld_c;
-  const uint4* xp2 = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(ok2 ? (ld_r + 32) : 0) * K) + ld_c;
-  const uint4* xp3 = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(ok3 ? (ld_r + 48) : 0) * K) + ld_c;
+  const bool ok0 = (m_base + ld_r < M);
+  const bool ok1 = (m_base + ld_r + 16 < M);
+  const bool ok2 = (m_base + ld_r + 32 < M);
+  const bool ok3 = (m_base + ld_r + 48 < M);
+  const uint4* xp0 = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(ok0 ? (m_base + ld_r) : 0) * K) + ld_c;
+  const uint4* xp1 = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(ok1 ? (m_base + ld_r + 16) : 0) * K) + ld_c;
+  const uint4* xp2 = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(ok2 ? (m_base + ld_r + 32) : 0) * K) + ld_c;
+  const uint4* xp3 = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(ok3 ? (m_base + ld_r + 48) : 0) * K) + ld_c;
 
   sA[0][ld_r     ][swz] = ok0 ? __ldg(xp0) : make_uint4(0, 0, 0, 0);
   sA[0][ld_r + 16][swz] = ok1 ? __ldg(xp1) : make_uint4(0, 0, 0, 0);
@@ -1159,25 +1183,27 @@ __global__ void __launch_bounds__(128, 2) dlm_lmh_fused_64x128_bk64_kernel(
   }
   __syncthreads();
 
-  if (tid < M) {
-    const uint4 p0 = sP[0][tid];
-    const uint4 p1 = sP[1][tid];
-    float m1 = __uint_as_float(p0.x);
-    float m2 = __uint_as_float(p0.y);
-    float sum = __uint_as_float(p0.z);
-    int32_t i1 = static_cast<int32_t>(p0.w);
-    dlm_merge_stat<MODE>(
-        m1, i1, m2, sum,
-        __uint_as_float(p1.x), static_cast<int32_t>(p1.w),
-        __uint_as_float(p1.y), __uint_as_float(p1.z));
-    partials[static_cast<int64_t>(tid) * n_tiles + tn] = dlm_pack_stat(m1, m2, sum, i1);
+  if (tid < 64) {
+    const int32_t gr = m_base + tid;
+    if (gr < M) {
+      const uint4 p0 = sP[0][tid];
+      const uint4 p1 = sP[1][tid];
+      float m1 = __uint_as_float(p0.x);
+      float m2 = __uint_as_float(p0.y);
+      float sum = __uint_as_float(p0.z);
+      int32_t i1 = static_cast<int32_t>(p0.w);
+      dlm_merge_stat<MODE>(
+          m1, i1, m2, sum,
+          __uint_as_float(p1.x), static_cast<int32_t>(p1.w),
+          __uint_as_float(p1.y), __uint_as_float(p1.z));
+      partials[static_cast<int64_t>(gr) * n_tiles + tn] = dlm_pack_stat(m1, m2, sum, i1);
+    }
   }
 }
 
-// Regime 3b (M > 64): FP16->FP32 BM=128 BN=128 BK=32 fused lm_head + argmax/softmax partial
+// Regime 3b (M > 128 & K % 1024 == 0): FP16->FP32 BM=128 BN=128 BK=32 fused lm_head
 //   - 128t (2x2 warps, 4x4 snake), 33280 B dyn SMEM -> 2 CTAs/SM, 230 regs (0/0 spills!)
-//   - Uses __ldg (preserves 128B L1/L2 cache lines across BK=32 K-steps & shares W in L2!)
-//     -> ~65 TF at M=128 (~2.05 ms) and ~80 TF at M=256 (~3.33 ms, 88% of real V100 roof!).
+//   - Higher arithmetic intensity at large M (beats 64x128x64 by -300 us at LLaDA M=256).
 template <int MODE>
 __global__ void __launch_bounds__(128, 2) dlm_lmh_fused_128x128_bk32_kernel(
     const half* __restrict__ X,
@@ -1188,7 +1214,7 @@ __global__ void __launch_bounds__(128, 2) dlm_lmh_fused_128x128_bk32_kernel(
     int32_t K,
     int32_t n_tiles) {
   const int32_t M = __ldg(d_num_rows);
-  if (M <= 64) return;
+  if (M <= 128) return;
   const int32_t m_tiles = static_cast<int32_t>((static_cast<int64_t>(M) + 127) >> 7);
   const int64_t bid = static_cast<int64_t>(blockIdx.x);
   const int64_t total_tiles = static_cast<int64_t>(m_tiles) * n_tiles;
@@ -2499,8 +2525,11 @@ void dlm_masked_lm_head_argmax_conf(
               "dlm_masked_lm_head_argmax_conf requires 16-byte aligned pointers");
   if (N == 0) return;
 
+  const bool use_128_regime = (N > 128) && ((K & 1023) == 0);
+  const int64_t g64_i64 = ((static_cast<int64_t>(N) + 63) >> 6) * n_tiles;
   const int64_t g128_i64 = ((static_cast<int64_t>(N) + 127) >> 7) * n_tiles;
-  TORCH_CHECK(g128_i64 <= INT32_MAX, "dlm_masked_lm_head_argmax_conf grid exceeds int32");
+  TORCH_CHECK(g64_i64 <= INT32_MAX && g128_i64 <= INT32_MAX,
+              "dlm_masked_lm_head_argmax_conf grid exceeds int32");
 
   c10::DeviceGuard device_guard(dev);
   const int dev_idx = dev.index();
@@ -2508,10 +2537,14 @@ void dlm_masked_lm_head_argmax_conf(
   static std::atomic<uint32_t> cfg_mask{0};
   const uint32_t bit = (dev_idx >= 0 && dev_idx < 32) ? (1u << dev_idx) : 0u;
   if (!bit || !(cfg_mask.load(std::memory_order_acquire) & bit)) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_64x128_bk64_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_64x128_bk64_kernel<0>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_64x128_bk64_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_64x128_bk64_kernel<1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_64x128_bk64_kernel<0, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_64x128_bk64_kernel<0, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_64x128_bk64_kernel<1, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_64x128_bk64_kernel<1, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_64x128_bk64_kernel<0, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_64x128_bk64_kernel<0, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_64x128_bk64_kernel<1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_64x128_bk64_kernel<1, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_128x128_bk32_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, 33280));
     C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_128x128_bk32_kernel<0>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     C10_CUDA_CHECK(cudaFuncSetAttribute(dlm_lmh_fused_128x128_bk32_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 33280));
@@ -2541,23 +2574,31 @@ void dlm_masked_lm_head_argmax_conf(
   dlm_gather_hidden_masked_kernel<<<static_cast<uint32_t>(N), 256, 0, stream>>>(
       h_ptr, csrc_ptr, dnum_ptr, ch_ptr, hidden_states.stride(0), K);
 
-  // 3. 2-regime device-gated fused lm_head (64x128x64 for M<=64; 128x128x32 for M>64)
+  // 3. Fused lm_head: 64x128x64 for M<=128 or K%1024!=0; 128x128x32 for M>128 & K%1024==0
   // 4. Tiny partial combine + direct scatter to canvas buffers (< 10 us)
+  const uint32_t g64 = static_cast<uint32_t>(g64_i64);
+  const uint32_t g64_cap128 = static_cast<uint32_t>(2 * static_cast<int64_t>(n_tiles));
   const uint32_t g128 = static_cast<uint32_t>(g128_i64);
   if (mode == 0) {
-    dlm_lmh_fused_64x128_bk64_kernel<0><<<static_cast<uint32_t>(n_tiles), 128, 49152, stream>>>(
-        ch_ptr, w_ptr, p_ptr, dnum_ptr, V_org, K, n_tiles);
-    if (N > 64) {
+    if (use_128_regime) {
+      dlm_lmh_fused_64x128_bk64_kernel<0, true><<<g64_cap128, 128, 49152, stream>>>(
+          ch_ptr, w_ptr, p_ptr, dnum_ptr, V_org, K, n_tiles);
       dlm_lmh_fused_128x128_bk32_kernel<0><<<g128, 128, 33280, stream>>>(
+          ch_ptr, w_ptr, p_ptr, dnum_ptr, V_org, K, n_tiles);
+    } else {
+      dlm_lmh_fused_64x128_bk64_kernel<0, false><<<g64, 128, 49152, stream>>>(
           ch_ptr, w_ptr, p_ptr, dnum_ptr, V_org, K, n_tiles);
     }
     dlm_combine_partials_kernel<0><<<static_cast<uint32_t>(N), 256, 0, stream>>>(
         p_ptr, x0_flat.data_ptr<int64_t>(), conf_flat.data_ptr<float>(), cflat_ptr, dnum_ptr, n_tiles);
   } else {
-    dlm_lmh_fused_64x128_bk64_kernel<1><<<static_cast<uint32_t>(n_tiles), 128, 49152, stream>>>(
-        ch_ptr, w_ptr, p_ptr, dnum_ptr, V_org, K, n_tiles);
-    if (N > 64) {
+    if (use_128_regime) {
+      dlm_lmh_fused_64x128_bk64_kernel<1, true><<<g64_cap128, 128, 49152, stream>>>(
+          ch_ptr, w_ptr, p_ptr, dnum_ptr, V_org, K, n_tiles);
       dlm_lmh_fused_128x128_bk32_kernel<1><<<g128, 128, 33280, stream>>>(
+          ch_ptr, w_ptr, p_ptr, dnum_ptr, V_org, K, n_tiles);
+    } else {
+      dlm_lmh_fused_64x128_bk64_kernel<1, false><<<g64, 128, 49152, stream>>>(
           ch_ptr, w_ptr, p_ptr, dnum_ptr, V_org, K, n_tiles);
     }
     dlm_combine_partials_kernel<1><<<static_cast<uint32_t>(N), 256, 0, stream>>>(

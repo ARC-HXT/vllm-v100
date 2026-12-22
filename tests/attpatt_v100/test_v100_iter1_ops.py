@@ -1798,11 +1798,12 @@ def test_v100_11_dlm_fused_lmh_and_bidir_v3_gpu():
                         f"M={m_masked},mode={mode}"
                     )
 
-    # 1b) Exercise 128x128x32 m_tiles=8->9 transition (M=1024/1025) & SWZ=8 (K=128)
-    #     with both n_tiles < 8 (cur_w < SWZ) and n_tiles > 8 (non-multiple-of-8).
+    # 1b) Exercise SWZ=8 transitions in both regimes:
+    #     64x128x64 (K%1024!=0, M=512/513) and 128x128x32 (K=1024, M=1024/1025)
     for K_swz, V_swz, V_org_swz, m_list in (
-        (128, 512, 500, (1024, 1025)),
-        (128, 1280, 1200, (1050,)),
+        (128, 512, 500, (512, 513)),
+        (1024, 512, 500, (128, 129, 1024, 1025)),
+        (1024, 1280, 1200, (1050,)),
     ):
         N_swz = max(m_list) + 64
         h_swz = torch.randn(N_swz, K_swz, dtype=torch.float16, device=dev) * 0.25
@@ -1859,7 +1860,7 @@ def test_v100_11_dlm_fused_lmh_and_bidir_v3_gpu():
                     exp_p1 = 1.0 / (n_tie + (v_org - n_tie) * math.exp(-4.0))
                     assert (cf[:m_cnt] - exp_p1).abs().max().item() < 1e-5
 
-    # Tile-boundary V_org in {1, 128, 129} across both regimes (M=1 & M=70)
+    # Tile-boundary V_org in {1, 128, 129} across single- and multi-tile M
     lm_w = torch.zeros(V, K, dtype=torch.float16, device=dev)
     lm_w[0, 0] = 2.0
     lm_w[127, 0] = 3.0
@@ -1878,11 +1879,11 @@ def test_v100_11_dlm_fused_lmh_and_bidir_v3_gpu():
                 if v_org == 1:
                     assert (cf[:m_cnt] - 1.0).abs().max().item() < 1e-6
 
-    # 3) CUDA Graph capture + dynamic M<=64<->M>64 switching + scratch growth
+    # 3) CUDA Graph capture + dynamic M<=128<->M>128 switching + scratch growth
     ops._reset_for_tests()
-    N_cg, K_cg, V_cg, V_org_cg = 160, 128, 1024, 1000
-    h_cg = torch.randn(N_cg, K_cg, dtype=torch.float16, device=dev) * 0.25
-    w_cg = torch.randn(V_cg, K_cg, dtype=torch.float16, device=dev) * 0.1
+    N_cg, K_cg, V_cg, V_org_cg = 160, 1024, 1024, 1000
+    h_cg = torch.randn(N_cg, K_cg, dtype=torch.float16, device=dev) * 0.1
+    w_cg = torch.randn(V_cg, K_cg, dtype=torch.float16, device=dev) * 0.05
     hr_cg = torch.arange(N_cg, dtype=torch.int64, device=dev)
     fi_cg = torch.arange(N_cg, dtype=torch.int64, device=dev)
     im_cg = torch.zeros(N_cg, dtype=torch.bool, device=dev)
@@ -1902,7 +1903,7 @@ def test_v100_11_dlm_fused_lmh_and_bidir_v3_gpu():
             h_cg, hr_cg, fi_cg, im_cg, w_cg, x0_cg, cf_cg, V_org_cg, 1
         )
     # Trigger scratch growth after capture (guards _retired retention against UAF)
-    h_big = torch.randn(256, K_cg, dtype=torch.float16, device=dev) * 0.25
+    h_big = torch.randn(256, K_cg, dtype=torch.float16, device=dev) * 0.1
     hr_big = torch.arange(256, dtype=torch.int64, device=dev)
     im_big = torch.ones(256, dtype=torch.bool, device=dev)
     x0_big = torch.empty(256, dtype=torch.int64, device=dev)
@@ -1912,7 +1913,7 @@ def test_v100_11_dlm_fused_lmh_and_bidir_v3_gpu():
     )
     _decoy = torch.full((256 * 1024,), 123.0, dtype=torch.float32, device=dev)
     assert _decoy.numel() > 0
-    for m_dyn in (0, 12, 64, 65, 130, 33):
+    for m_dyn in (0, 12, 64, 128, 129, 155, 33):
         im_cg.zero_()
         if m_dyn > 0:
             im_cg[:m_dyn] = True
