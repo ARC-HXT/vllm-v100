@@ -321,38 +321,40 @@ class Qwen3_5RMSNorm(nn.Module):
             and self.weight.device == x.device
             and self.weight.dtype == torch.float16
             and self.weight.is_contiguous()
-            and (self.weight.data_ptr() & 15) == 0
         ):
-            orig_shape = x.shape
-            n = orig_shape[-1]
-            if residual is None:
-                x2 = x.reshape(-1, n)
-                if (
-                    x2.stride(-1) == 1
-                    and (x2.stride(0) & 7) == 0
-                    and (x2.data_ptr() & 15) == 0
+            from vllm.attpatt_v100.ops import is_16b_aligned as _is_16b_aligned
+
+            if _is_16b_aligned(self.weight):
+                orig_shape = x.shape
+                n = orig_shape[-1]
+                if residual is None:
+                    x2 = x.reshape(-1, n)
+                    if (
+                        x2.stride(-1) == 1
+                        and x2.stride(0) % 8 == 0
+                        and _is_16b_aligned(x2)
+                    ):
+                        out = torch.ops._attpatt_v100_ops.rmsnorm_fp16(
+                            x2, self.weight, self.variance_epsilon, True
+                        )
+                        return out.reshape(orig_shape)
+                elif (
+                    residual.is_cuda
+                    and residual.device == x.device
+                    and residual.dtype == torch.float16
+                    and residual.shape == orig_shape
+                    and x.is_contiguous()
+                    and residual.is_contiguous()
+                    and _is_16b_aligned(x)
+                    and _is_16b_aligned(residual)
                 ):
-                    out = torch.ops._attpatt_v100_ops.rmsnorm_fp16(
-                        x2, self.weight, self.variance_epsilon, True
-                    )
-                    return out.reshape(orig_shape)
-            elif (
-                residual.is_cuda
-                and residual.device == x.device
-                and residual.dtype == torch.float16
-                and residual.shape == orig_shape
-                and x.is_contiguous()
-                and residual.is_contiguous()
-                and (x.data_ptr() & 15) == 0
-                and (residual.data_ptr() & 15) == 0
-            ):
-                x2 = x.view(-1, n)
-                r2 = residual.view(-1, n)
-                if (x2.stride(0) & 7) == 0 and (r2.stride(0) & 7) == 0:
-                    torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
-                        x2, r2, self.weight, self.variance_epsilon, True
-                    )
-                    return x, residual
+                    x2 = x.view(-1, n)
+                    r2 = residual.view(-1, n)
+                    if x2.stride(0) % 8 == 0 and r2.stride(0) % 8 == 0:
+                        torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
+                            x2, r2, self.weight, self.variance_epsilon, True
+                        )
+                        return x, residual
         if self._use_sm70_triton and x.is_cuda:
             if residual is None:
                 return _triton_gemma_rmsnorm(x, self.weight, self.variance_epsilon)

@@ -101,14 +101,16 @@ class RMSNorm(CustomOp):
             and self.weight.dtype == torch.float16
             and x.is_cuda
             and x.is_contiguous()
-            and (x.data_ptr() & 15) == 0
             and self.weight.device == x.device
             and self.weight.is_contiguous()
-            and (self.weight.data_ptr() & 15) == 0
         ):
             from vllm.attpatt_v100 import ops as _v100_ops
 
-            if _v100_ops.is_sm70(x.device):
+            if (
+                _v100_ops.is_sm70(x.device)
+                and _v100_ops.is_16b_aligned(x)
+                and _v100_ops.is_16b_aligned(self.weight)
+            ):
                 if residual is None:
                     if x.ndim == 2:
                         return torch.ops._attpatt_v100_ops.rmsnorm_fp16(
@@ -126,7 +128,7 @@ class RMSNorm(CustomOp):
                     and residual.is_cuda
                     and residual.device == x.device
                     and residual.is_contiguous()
-                    and (residual.data_ptr() & 15) == 0
+                    and _v100_ops.is_16b_aligned(residual)
                     and residual.shape == x.shape
                 ):
                     if x.ndim == 2:
@@ -243,14 +245,16 @@ class GemmaRMSNorm(CustomOp):
             and self.weight.dtype == torch.float16
             and x.is_cuda
             and x.is_contiguous()
-            and (x.data_ptr() & 15) == 0
             and self.weight.device == x.device
             and self.weight.is_contiguous()
-            and (self.weight.data_ptr() & 15) == 0
         ):
             from vllm.attpatt_v100 import ops as _v100_ops
 
-            if _v100_ops.is_sm70(x.device):
+            if (
+                _v100_ops.is_sm70(x.device)
+                and _v100_ops.is_16b_aligned(x)
+                and _v100_ops.is_16b_aligned(self.weight)
+            ):
                 if residual is None:
                     if x.ndim == 2:
                         return torch.ops._attpatt_v100_ops.rmsnorm_fp16(
@@ -268,7 +272,7 @@ class GemmaRMSNorm(CustomOp):
                     and residual.is_cuda
                     and residual.device == x.device
                     and residual.is_contiguous()
-                    and (residual.data_ptr() & 15) == 0
+                    and _v100_ops.is_16b_aligned(residual)
                     and residual.shape == x.shape
                 ):
                     if x.ndim == 2:
@@ -569,15 +573,19 @@ def _fla_rms_norm_gated(
         if x.ndim == 3:
             num_v_heads = x.shape[1]
             x_ok = x.is_contiguous()
-            z_ok = z.is_contiguous() or (z.stride(2) == 1 and z.stride(1) == 128 and (z.stride(0) & 7) == 0)
+            z_ok = z.is_contiguous() or (z.stride(2) == 1 and z.stride(1) == 128 and z.stride(0) % 8 == 0)
         else:
             num_v_heads = 1
-            x_ok = x.stride(1) == 1 and (x.stride(0) & 7) == 0
-            z_ok = z.stride(1) == 1 and (z.stride(0) & 7) == 0
-        if x_ok and z_ok and (x.data_ptr() & 15) == 0 and (z.data_ptr() & 15) == 0:
+            x_ok = x.stride(1) == 1 and x.stride(0) % 8 == 0
+            z_ok = z.stride(1) == 1 and z.stride(0) % 8 == 0
+        if x_ok and z_ok:
             from vllm.attpatt_v100 import ops as _v100_ops
 
-            if _v100_ops.gdn_gated_rmsnorm_enabled(x.device):
+            if (
+                _v100_ops.gdn_gated_rmsnorm_enabled(x.device)
+                and _v100_ops.is_16b_aligned(x)
+                and _v100_ops.is_16b_aligned(z)
+            ):
                 out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
                 x2 = x.view(x.shape[0], -1) if x.ndim == 3 else x
                 z2 = z.as_strided((z.shape[0], num_v_heads * 128), (z.stride(0), 1)) if x.ndim == 3 else z

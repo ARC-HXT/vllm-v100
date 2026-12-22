@@ -386,11 +386,11 @@ def dlm_masked_lm_head_argmax_conf(
             _v100_ops.dlm_masked_lm_head_enabled(hidden_states.device)
             and hidden_states.dtype == torch.float16
             and lm_head_weight.dtype == torch.float16
-            and (v & 255) == 0
-            and (k & 63) == 0
-            and (hidden_states.stride(0) & 7) == 0
-            and (hidden_states.data_ptr() & 15) == 0
-            and (lm_head_weight.data_ptr() & 15) == 0
+            and v % 256 == 0
+            and k % 64 == 0
+            and hidden_states.stride(0) % 8 == 0
+            and _v100_ops.is_16b_aligned(hidden_states)
+            and _v100_ops.is_16b_aligned(lm_head_weight)
         ):
             _v100_ops.dlm_masked_lm_head_argmax_conf(
                 hidden_states,

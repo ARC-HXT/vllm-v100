@@ -202,12 +202,8 @@ def fused_qk_rmsnorm_rope_gate(
         and q_gate.device == cos_sin_cache.device == positions.device
         and q_gate.stride(1) == 1
         and k.stride(1) == 1
-        and (q_gate.stride(0) & 7) == 0
-        and (k.stride(0) & 7) == 0
-        and (q_gate.data_ptr() & 15) == 0
-        and (k.data_ptr() & 15) == 0
-        and (q_weight.data_ptr() & 15) == 0
-        and (k_weight.data_ptr() & 15) == 0
+        and q_gate.stride(0) % 8 == 0
+        and k.stride(0) % 8 == 0
         and q_weight.is_contiguous()
         and k_weight.is_contiguous()
         and cos_sin_cache.stride(-1) == 1
@@ -223,24 +219,40 @@ def fused_qk_rmsnorm_rope_gate(
         )
         and _sm70_qkrg_available(q_gate.device)
     ):
-        mh = mrope_section[1] if (positions.ndim == 2 and mrope_section is not None) else 0
-        mw = mrope_section[2] if (positions.ndim == 2 and mrope_section is not None) else 0
-        return torch.ops._attpatt_v100_ops.fused_qk_rmsnorm_rope_gate_fp16(
-            q_gate,
-            k,
-            q_weight,
-            k_weight,
-            cos_sin_cache,
-            positions,
-            float(eps),
-            int(num_q_heads),
-            int(num_kv_heads),
-            int(head_dim),
-            int(rotary_dim),
-            float(norm_beta),
-            int(mh),
-            int(mw),
-        )
+        from vllm.attpatt_v100.ops import is_16b_aligned as _is_16b_aligned
+
+        if (
+            _is_16b_aligned(q_gate)
+            and _is_16b_aligned(k)
+            and _is_16b_aligned(q_weight)
+            and _is_16b_aligned(k_weight)
+        ):
+            mh = (
+                mrope_section[1]
+                if (positions.ndim == 2 and mrope_section is not None)
+                else 0
+            )
+            mw = (
+                mrope_section[2]
+                if (positions.ndim == 2 and mrope_section is not None)
+                else 0
+            )
+            return torch.ops._attpatt_v100_ops.fused_qk_rmsnorm_rope_gate_fp16(
+                q_gate,
+                k,
+                q_weight,
+                k_weight,
+                cos_sin_cache,
+                positions,
+                float(eps),
+                int(num_q_heads),
+                int(num_kv_heads),
+                int(head_dim),
+                int(rotary_dim),
+                float(norm_beta),
+                int(mh),
+                int(mw),
+            )
     if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
         raise ValueError(
             f"rotary_dim must be a positive even integer <= head_dim, "

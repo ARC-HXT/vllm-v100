@@ -121,14 +121,20 @@ def fused_gdn_gated_rms_norm(
         and z.dtype == torch.float16
         and out.dtype == torch.float16
         and weight.dtype in (torch.float16, torch.float32)
-        and (x.stride(0) & 7) == 0
-        and (z.stride(0) & 7) == 0
-        and (out.stride(0) & 7) == 0
+        and x.stride(0) % 8 == 0
+        and z.stride(0) % 8 == 0
+        and out.stride(0) % 8 == 0
         and activation in ("silu", "swish", "sigmoid")
     ):
         from vllm.attpatt_v100 import ops as _v100_ops
 
-        if _v100_ops.fused_norm_rope_enabled(x.device):
+        if (
+            _v100_ops.fused_norm_rope_enabled(x.device)
+            and _v100_ops.is_16b_aligned(x)
+            and _v100_ops.is_16b_aligned(z)
+            and _v100_ops.is_16b_aligned(out)
+            and _v100_ops.is_16b_aligned(weight)
+        ):
             torch.ops._attpatt_v100_ops.fused_gdn_gated_rmsnorm_fp16(
                 x,
                 z,

@@ -79,12 +79,15 @@ def fused_sigmoid_gate_mul(
         and x.shape == gate.shape
         and x.stride(1) == 1
         and gate.stride(1) == 1
-        and (x.shape[1] & 7) == 0
-        and (x.stride(0) & 7) == 0
-        and (gate.stride(0) & 7) == 0
+        and x.shape[1] % 8 == 0
+        and x.stride(0) % 8 == 0
+        and gate.stride(0) % 8 == 0
         and _sm70_sgm_available(x.device)
     ):
-        return torch.ops._attpatt_v100_ops.fused_sigmoid_gate_mul_fp16(x, gate)
+        from vllm.attpatt_v100.ops import is_16b_aligned as _is_16b_aligned
+
+        if _is_16b_aligned(x) and _is_16b_aligned(gate):
+            return torch.ops._attpatt_v100_ops.fused_sigmoid_gate_mul_fp16(x, gate)
     if (
         x.ndim != 2
         or x.shape != gate.shape

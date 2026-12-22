@@ -150,7 +150,6 @@ class SiluAndMul(CustomOp):
             x.dtype == torch.float16
             and x.is_cuda
             and (x.shape[-1] % 16 == 0)
-            and (x.data_ptr() & 15) == 0
             and (
                 (x.ndim == 2 and x.stride(-1) == 1 and (x.stride(0) % 8 == 0))
                 or x.is_contiguous()
@@ -158,7 +157,7 @@ class SiluAndMul(CustomOp):
         ):
             from vllm.attpatt_v100 import ops as _v100_ops
 
-            if _v100_ops.is_sm70(x.device):
+            if _v100_ops.is_sm70(x.device) and _v100_ops.is_16b_aligned(x):
                 return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(x, 0)
         return self._sm70_fallback_forward(x)
 
@@ -174,7 +173,6 @@ class SiluAndMul(CustomOp):
             and x.dtype == torch.float16
             and x.is_cuda
             and (x.shape[-1] % 16 == 0)
-            and (x.data_ptr() & 15) == 0
             and (
                 (x.ndim == 2 and x.stride(-1) == 1 and (x.stride(0) % 8 == 0))
                 or x.is_contiguous()
@@ -182,7 +180,7 @@ class SiluAndMul(CustomOp):
         ):
             from vllm.attpatt_v100 import ops as _v100_ops
 
-            if _v100_ops.is_sm70(x.device):
+            if _v100_ops.is_sm70(x.device) and _v100_ops.is_16b_aligned(x):
                 return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(x, 0)
         d = x.shape[-1] // 2
         output_shape = x.shape[:-1] + (d,)
@@ -498,7 +496,6 @@ class GeluAndMul(CustomOp):
             x.dtype == torch.float16
             and x.is_cuda
             and (x.shape[-1] % 16 == 0)
-            and (x.data_ptr() & 15) == 0
             and (
                 (x.ndim == 2 and x.stride(-1) == 1 and (x.stride(0) % 8 == 0))
                 or x.is_contiguous()
@@ -506,7 +503,7 @@ class GeluAndMul(CustomOp):
         ):
             from vllm.attpatt_v100 import ops as _v100_ops
 
-            if _v100_ops.is_sm70(x.device):
+            if _v100_ops.is_sm70(x.device) and _v100_ops.is_16b_aligned(x):
                 return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(
                     x, self._sm70_act_type
                 )
@@ -527,7 +524,6 @@ class GeluAndMul(CustomOp):
             and x.dtype == torch.float16
             and x.is_cuda
             and (x.shape[-1] % 16 == 0)
-            and (x.data_ptr() & 15) == 0
             and (
                 (x.ndim == 2 and x.stride(-1) == 1 and (x.stride(0) % 8 == 0))
                 or x.is_contiguous()
@@ -535,7 +531,7 @@ class GeluAndMul(CustomOp):
         ):
             from vllm.attpatt_v100 import ops as _v100_ops
 
-            if _v100_ops.is_sm70(x.device):
+            if _v100_ops.is_sm70(x.device) and _v100_ops.is_16b_aligned(x):
                 return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(
                     x, self._sm70_act_type
                 )

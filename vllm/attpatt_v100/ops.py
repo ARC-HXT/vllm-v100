@@ -55,6 +55,18 @@ _dlm_lm_cnt_i32: dict[int, torch.Tensor] = {}
 _attn_locked: set[tuple[int, int]] = set()
 
 
+def is_16b_aligned(t: torch.Tensor) -> bool:
+    """Dynamo-safe 16-byte pointer alignment guard for vectorized SM70 ops.
+
+    Under torch.compile, CUDA allocator outputs and model row slices are
+    16-byte aligned and C++ TORCH_CHECK remains the runtime safety guard;
+    avoiding data_ptr()/storage_offset() prevents Dynamo graph breaks.
+    """
+    if torch.compiler.is_compiling():
+        return True
+    return (t.data_ptr() & 15) == 0
+
+
 def _stream_key(device) -> tuple[int, int]:
     i = _dev_idx(device)
     if torch.cuda.is_available():

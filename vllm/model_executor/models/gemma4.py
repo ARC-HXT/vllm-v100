@@ -25,6 +25,7 @@ from itertools import islice
 import torch
 from torch import nn
 
+from vllm.attpatt_v100.ops import is_16b_aligned as _v100_is_16b_aligned
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.utils import getattr_iter
@@ -629,8 +630,7 @@ class Gemma4Attention(nn.Module):
                 and qkv.dtype == torch.float16
                 and qkv.ndim == 2
                 and qkv.stride(1) == 1
-                and (qkv.stride(0) & 7) == 0
-                and (qkv.data_ptr() & 15) == 0
+                and qkv.stride(0) % 8 == 0
                 and positions.is_cuda
                 and positions.device == qkv.device
                 and positions.ndim == 1
@@ -645,6 +645,7 @@ class Gemma4Attention(nn.Module):
                 and self.rotary_emb.cos_sin_cache.device == qkv.device
                 and self.rotary_emb.cos_sin_cache.is_contiguous()
                 and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, torch.float16)
+                and _v100_is_16b_aligned(qkv)
             ):
                 torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
                     qkv,

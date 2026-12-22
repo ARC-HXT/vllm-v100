@@ -2008,8 +2008,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and conv_state.dtype == torch.float16
             and conv_state.size(2) == 3
             and mixed_qkv_non_spec.stride(-1) == 1
-            and (mixed_qkv_non_spec.stride(0) & 7) == 0
-            and (mixed_qkv_non_spec.data_ptr() & 15) == 0
+            and mixed_qkv_non_spec.stride(0) % 8 == 0
             and a.dtype == torch.float16
             and b.dtype == torch.float16
             and a.stride(-1) == 1
@@ -2023,7 +2022,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             prefill_qsl = attn_metadata.prefill_query_start_loc
             prefill_out_slice = core_attn_out[:num_actual_tokens]
             if (
-                ssm_state.dtype == torch.float32
+                _v100_ops.is_16b_aligned(mixed_qkv_non_spec)
+                and ssm_state.dtype in (torch.float32, torch.float16)
                 and ssm_state.dim() == 4
                 and ssm_state.stride(3) == 1
                 and ssm_state.stride(2) == 128
@@ -2059,8 +2059,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
                 return
 
-            if _v100_ops.fused_conv1d_post_conv_prefill_enabled(
-                mixed_qkv_non_spec.device
+            if (
+                _v100_ops.is_16b_aligned(mixed_qkv_non_spec)
+                and _v100_ops.fused_conv1d_post_conv_prefill_enabled(
+                    mixed_qkv_non_spec.device
+                )
             ):
                 (
                     query_non_spec,
@@ -2703,11 +2706,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and out.is_contiguous()
             and output_gate.stride(2) == 1
             and output_gate.stride(1) == 128
-            and (output_gate.stride(0) & 7) == 0
+            and output_gate.stride(0) % 8 == 0
         ):
             from vllm.attpatt_v100 import ops as _v100_ops
 
-            if _v100_ops.gdn_gated_rmsnorm_enabled(x.device):
+            if (
+                _v100_ops.gdn_gated_rmsnorm_enabled(x.device)
+                and _v100_ops.is_16b_aligned(x)
+                and _v100_ops.is_16b_aligned(output_gate)
+                and _v100_ops.is_16b_aligned(out)
+                and _v100_ops.is_16b_aligned(self.norm.weight)
+            ):
                 num_tokens = x.shape[0]
                 num_v_heads = x.shape[1]
                 z2 = output_gate.as_strided(
@@ -2859,17 +2868,30 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             if (
                 conv_state.dtype == torch.float16
                 and conv_state.size(2) == 3
-                and ssm_state.dtype == torch.float32
+                and ssm_state.dtype in (torch.float32, torch.float16)
                 and ssm_state.dim() == 4
                 and ssm_state.stride(3) == 1
                 and ssm_state.stride(2) == 128
                 and ssm_state.stride(1) == 16384
+                and ssm_state.stride(0) % 2 == 0
+                and a.dtype == torch.float16
+                and b.dtype == torch.float16
+                and a.dim() == 2
+                and b.dim() == 2
+                and a.stride(-1) == 1
+                and b.stride(-1) == 1
+                and self.norm.weight.numel() == 128
+                and self.norm.weight.dtype in (torch.float16, torch.float32)
                 and mq.stride(-1) == 1
-                and (mq.stride(0) & 7) == 0
+                and mq.stride(0) % 8 == 0
                 and og.stride(2) == 1
                 and og.stride(1) == 128
-                and (og.stride(0) & 7) == 0
+                and og.stride(0) % 8 == 0
                 and out_slice.is_contiguous()
+                and self._sm70_ops.is_16b_aligned(mq)
+                and self._sm70_ops.is_16b_aligned(og)
+                and self._sm70_ops.is_16b_aligned(out_slice)
+                and self._sm70_ops.is_16b_aligned(self.norm.weight)
                 and prefill_state_indices is not None
                 and prefill_has_initial_state is not None
                 and prefill_qsl is not None

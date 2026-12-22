@@ -1621,3 +1621,125 @@ def test_wave3_v100_9_pillars_parity_and_determinism_gpu():
             )
 
 
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and ops.is_sm70() and ops.available()),
+    reason="Requires V100 SM70 with compiled attpatt_v100_ops",
+)
+def test_v100_10_p0_bimodal_attn_and_fp16_gdn_prefill_gpu():
+    """Verify V18 bimodal decode_attn (B=32/56, uniform & skewed) and FP16 ssm_state GDN prefill."""
+    import math
+
+    torch.manual_seed(20261222)
+    dev = torch.device("cuda")
+
+    # 1) V18 decode_attn: bimodal B=56 (p=576, D=256), bimodal B=32 (D=128), uniform B=56 all_single
+    for slens, hq, hkv, d, page in (
+        ([4096] * 10 + [128] * 46, 16, 4, 256, 576),
+        ([4096] * 4 + [128] * 28, 32, 8, 128, 16),
+        ([1024] * 56, 16, 4, 256, 576),
+        ([2048] * 8 + [128] * 56, 8, 2, 512, 16),
+    ):
+        ops._reset_for_tests()
+        B = len(slens)
+        max_blks = max((s + page - 1) // page for s in slens)
+        tot_blks = sum((s + page - 1) // page for s in slens) + 2
+        q = torch.randn(B, hq, d, dtype=torch.float16, device=dev) * 0.2
+        kc = torch.randn(tot_blks, page, hkv, d, dtype=torch.float16, device=dev) * 0.2
+        vc = torch.randn(tot_blks, page, hkv, d, dtype=torch.float16, device=dev) * 0.2
+        bt = torch.zeros(B, max_blks, dtype=torch.int32, device=dev)
+        cur = 0
+        for i_req, s in enumerate(slens):
+            nb = (s + page - 1) // page
+            bt[i_req, :nb] = torch.arange(cur, cur + nb, dtype=torch.int32, device=dev)
+            cur += nb
+        seq_t = torch.tensor(slens, dtype=torch.int32, device=dev)
+        scale = 1.0 / math.sqrt(d)
+        ops.reserve(dev, max(B, 64), hq, head_dim=d, num_kv_heads=hkv)
+
+        o1 = torch.empty_like(q)
+        o2 = torch.empty_like(q)
+        ops.decode_attention(q, kc, vc, o1, bt, seq_t, scale)
+        ops.decode_attention(q, kc, vc, o2, bt, seq_t, scale)
+        assert torch.equal(o1, o2), "Non-deterministic decode_attention output"
+
+        # Spot-check first long + last short sequence against exact FP32 reference
+        gq = hq // hkv
+        for i_chk in (0, B - 1):
+            s = slens[i_chk]
+            nb = (s + page - 1) // page
+            blks = bt[i_chk, :nb]
+            k_ref = kc[blks].reshape(nb * page, hkv, d)[:s].float().repeat_interleave(gq, dim=1)
+            v_ref = vc[blks].reshape(nb * page, hkv, d)[:s].float().repeat_interleave(gq, dim=1)
+            qf = q[i_chk].float()
+            scores = torch.einsum("hd,shd->hs", qf, k_ref) * scale
+            probs = torch.softmax(scores, dim=-1)
+            ref = torch.einsum("hs,shd->hd", probs, v_ref)
+            err = (o1[i_chk].float() - ref).abs().max().item()
+            assert err < 5e-3, f"decode_attn mismatch (B={B},D={d},i={i_chk}): {err}"
+
+        # CUDA Graph capture & replay on warmed capture stream (exercises FUSE_COMBINE=true)
+        og = torch.empty_like(q)
+        cap_stream = torch.cuda.Stream()
+        torch.cuda.synchronize()
+        with torch.cuda.stream(cap_stream):
+            ops.decode_attention(q, kc, vc, og, bt, seq_t, scale)
+        cap_stream.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=cap_stream):
+            ops.decode_attention(q, kc, vc, og, bt, seq_t, scale)
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(og, o1)
+        ops._reset_for_tests()
+
+    # 2) GDN prefill_full_norm with FP16 ssm_state (BV64 L=256 and BV32 L=1024, non-zero slot=1)
+    Hg, HV = 16, 32
+    conv_dim = (2 * Hg + HV) * 128
+    sc_gdn = 1.0 / math.sqrt(128.0)
+    for L in (256, 1024):
+        for has_init_val in (False, True):
+            mixed = torch.randn(L, conv_dim, dtype=torch.float16, device=dev) * 0.15
+            cw = torch.randn(conv_dim, 4, dtype=torch.float16, device=dev) * 0.1
+            cs_f32 = torch.randn(2, conv_dim, 3, dtype=torch.float16, device=dev) * 0.1
+            cs_f16 = cs_f32.clone()
+            cs_slot0_ref = cs_f16[0].clone()
+            ss_init_f16 = torch.randn(2, HV, 128, 128, dtype=torch.float16, device=dev) * 0.05
+            if not has_init_val:
+                ss_init_f16[1].zero_()
+            ss_slot0_ref = ss_init_f16[0].clone()
+            ss_f32 = ss_init_f16.float().clone()
+            ss_f16 = ss_init_f16.clone()
+            has_init = torch.tensor([has_init_val], dtype=torch.bool, device=dev)
+            sidx = torch.tensor([1], dtype=torch.int32, device=dev)
+            qsl = torch.tensor([0, L], dtype=torch.int32, device=dev)
+            n_ch = (L + 63) // 64
+            cidx = torch.stack(
+                [torch.zeros(n_ch, dtype=torch.int32), torch.arange(n_ch, dtype=torch.int32)],
+                dim=1,
+            ).to(dev)
+            a = torch.randn(L, HV, dtype=torch.float16, device=dev) * 0.1
+            b = torch.randn(L, HV, dtype=torch.float16, device=dev) * 0.1
+            a_log = torch.zeros(HV, dtype=torch.float32, device=dev)
+            dt_bias = torch.zeros(HV, dtype=torch.float16, device=dev)
+            z_flat = torch.randn(L, HV * 128, dtype=torch.float16, device=dev) * 0.2
+            nw = torch.ones(128, dtype=torch.float16, device=dev)
+            o_f32 = torch.empty(L, HV * 128, dtype=torch.float16, device=dev)
+            o_f16 = torch.empty(L, HV * 128, dtype=torch.float16, device=dev)
+
+            ops.gdn_prefill_full_norm(
+                mixed, cw, None, cs_f32, ss_f32, has_init, sidx, sidx, has_init,
+                qsl, cidx, a, b, a_log, dt_bias, z_flat, nw, o_f32,
+                Hg, sc_gdn, 1e-6, True, True,
+            )
+            ops.gdn_prefill_full_norm(
+                mixed, cw, None, cs_f16, ss_f16, has_init, sidx, sidx, has_init,
+                qsl, cidx, a, b, a_log, dt_bias, z_flat, nw, o_f16,
+                Hg, sc_gdn, 1e-6, True, True,
+            )
+            assert torch.equal(o_f16, o_f32), f"FP16-state GDN output diverged (L={L}, init={has_init_val})"
+            assert torch.equal(ss_f16[1], ss_f32[1].half()), f"FP16-state GDN final_state diverged (L={L}, init={has_init_val})"
+            assert torch.equal(ss_f16[0], ss_slot0_ref), "Slot 0 ssm_state corrupted!"
+            assert torch.equal(cs_f16[0], cs_slot0_ref), "Slot 0 conv_state corrupted!"
+
+
+

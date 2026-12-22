@@ -16,6 +16,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <atomic>
 #include <cfloat>
 #include <climits>
@@ -185,9 +186,13 @@ __device__ __forceinline__ bool attn_inline_uniform_check_le32(
     out_len = 0;
     return true;
   }
-  const int32_t budget = max(1, target / hkv);
+  const int32_t bh = B * hkv;
+  const bool balanced_direct =
+      (bh >= 160) || (bh >= 128 && bh < 1120 && target <= bh + 160);
+  const int32_t uni_target = (bh >= 128 && target > 256) ? 256 : target;
+  const int32_t budget = max(1, uni_target / hkv);
   const int32_t max_ns = max(1, (mx + min_seg - 1) / min_seg);
-  int32_t ns = (B >= budget) ? 1 : min(max_ns, max(1, budget / B));
+  int32_t ns = (balanced_direct || B >= budget) ? 1 : min(max_ns, max(1, budget / B));
   const int32_t len = (mx + ns - 1) / ns;
   ns = (mx + len - 1) / len;
   out_nseg = ns;
@@ -211,16 +216,23 @@ __device__ __forceinline__ void attn_inline_plan_le64(
     if (warp == 0) {
       int32_t span = (lane < B) ? attn_span_of(__ldg(lens + lane), window) : 0;
       int32_t any_split = (span > min_seg) ? 1 : 0;
+      int32_t max_span = span;
       long long sum_span = static_cast<long long>(span);
       int32_t sum_act = (span > 0) ? 1 : 0;
 #pragma unroll
       for (int o = 16; o > 0; o >>= 1) {
         any_split |= __shfl_xor_sync(0xffffffffu, any_split, o);
+        max_span = max(max_span, __shfl_xor_sync(0xffffffffu, max_span, o));
         sum_span += __shfl_xor_sync(0xffffffffu, sum_span, o);
         sum_act += __shfl_xor_sync(0xffffffffu, sum_act, o);
       }
       const int32_t budget = max(1, target / hkv);
-      if (!any_split || sum_act >= budget || sum_span <= 0) {
+      const int32_t act_bh = sum_act * hkv;
+      const int32_t bh_all = B * hkv;
+      const bool balanced_direct =
+          ((act_bh >= 160) || (act_bh >= 128 && bh_all < 1120 && target <= bh_all + 160)) &&
+          (static_cast<int64_t>(max_span) * sum_act <= 2LL * sum_span);
+      if (!any_split || sum_act >= budget || sum_span <= 0 || balanced_direct) {
         if (lane == 0) s_wtmp[0] = 1;
       } else {
         if (lane == 0) s_wtmp[0] = 0;
@@ -289,16 +301,23 @@ __device__ __forceinline__ void attn_inline_plan_le64(
     const int32_t sp0 = attn_span_of(__ldg(lens + lane), window);
     const int32_t sp1 = (lane + 32 < B) ? attn_span_of(__ldg(lens + lane + 32), window) : 0;
     int32_t any_split = (sp0 > min_seg || sp1 > min_seg) ? 1 : 0;
+    int32_t max_span = max(sp0, sp1);
     long long sum_span = static_cast<long long>(sp0) + static_cast<long long>(sp1);
     int32_t sum_act = (sp0 > 0 ? 1 : 0) + (sp1 > 0 ? 1 : 0);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
       any_split |= __shfl_xor_sync(0xffffffffu, any_split, o);
+      max_span = max(max_span, __shfl_xor_sync(0xffffffffu, max_span, o));
       sum_span += __shfl_xor_sync(0xffffffffu, sum_span, o);
       sum_act += __shfl_xor_sync(0xffffffffu, sum_act, o);
     }
     const int32_t budget = max(1, target / hkv);
-    if (!any_split || sum_act >= budget || sum_span <= 0) {
+    const int32_t act_bh = sum_act * hkv;
+    const int32_t bh_all = B * hkv;
+    const bool balanced_direct =
+        ((act_bh >= 160) || (act_bh >= 128 && bh_all < 1120 && target <= bh_all + 160)) &&
+        (static_cast<int64_t>(max_span) * sum_act <= 2LL * sum_span);
+    if (!any_split || sum_act >= budget || sum_span <= 0 || balanced_direct) {
       if (lane == 0) s_wtmp[0] = 1;
     } else {
       if (lane == 0) s_wtmp[0] = 0;
@@ -1841,12 +1860,28 @@ at::Tensor decode_attn_fp16(
   //   - Zero-sync warp-level uniform fast-path for B <= 32 cuts plan overhead 8.6-12.4 us -> 0.02 us!
   //   - ALL_G_EPI enabled for D <= 256 (2 syncs instead of 8 on D=256, 4 CTAs/SM with carveout=100!).
   //   - Finer min_seg (12-48 for bh<=64, 192 for bh=128 D=256) hits 1.3x-2.0x on L=144 AND >=1.0x on L=2K!
+  // Plan mode V18 (bimodal-safe inline minimax):
+  //   - For B <= 64 and !short_win, stay in plan_mode=3 with target = min(1280, bh + extra)
+  //     so skewed/bimodal batches (e.g. 10x16K + 46x384 at B=56) get 160-320 extra split CTAs
+  //     (preventing 3x straggler collapse), while balanced high-bh batches short-circuit to
+  //     all_single=true in ~25 cycles with ZERO tmp_out and ZERO combine!
   const int32_t plan_mode =
-      (bh >= 256 || (bh >= 128 && (D == 512 || short_win))) ? 2 : ((B == 1) ? 1 : ((B <= 64) ? 3 : 0));
-  int32_t target = (B == 1)
-                       ? ((D == 512) ? 160 : 320)
-                       : (short_win ? ((bh <= 32) ? 160 : 192)
-                                    : ((D == 512) ? 160 : ((bh <= 64) ? 320 : 256)));
+      ((short_win && bh >= 128) || (B > 64 && (bh >= 256 || (bh >= 128 && D == 512))))
+          ? 2
+          : ((B == 1) ? 1 : ((B <= 64) ? 3 : 0));
+  int32_t target;
+  if (B == 1) {
+    target = (D == 512) ? 160 : 320;
+  } else if (short_win) {
+    target = (bh <= 32) ? 160 : 192;
+  } else if (bh <= 64) {
+    target = (D == 512) ? 160 : 320;
+  } else if (B <= 64) {
+    const int32_t extra = (D == 512) ? 160 : 320;
+    target = static_cast<int32_t>(std::min<int64_t>(1280LL, bh + extra));
+  } else {
+    target = (D == 512) ? 160 : 256;
+  }
   const int32_t min_seg = (B == 1)
                               ? (short_win ? 24 : 64)
                               : (short_win ? ((bh <= 32) ? 24 : 48)

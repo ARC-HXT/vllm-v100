@@ -493,13 +493,13 @@ def gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
                 _v100_ops.reserve_gemm_workspace(x.device)
             if M <= 128:
                 if (
-                    M >= 1 and N > 0 and K > 0 and (K & 7) == 0
+                    M >= 1 and N > 0 and K > 0 and K % 8 == 0
                     and (M < 5 or (N >= 64 and K >= 256 and N * K >= 131_072))
-                    and (x.data_ptr() & 15) == 0 and (weight.data_ptr() & 15) == 0
+                    and _v100_ops.is_16b_aligned(x) and _v100_ops.is_16b_aligned(weight)
                 ):
                     return _v100_ops.skinny_gemm(x, weight, bias)
             elif (_v100_ops.prefill_gemm_eligible(M, N, K)
-                  and (x.data_ptr() & 15) == 0 and (weight.data_ptr() & 15) == 0):
+                  and _v100_ops.is_16b_aligned(x) and _v100_ops.is_16b_aligned(weight)):
                 out = _v100_ops.prefill_gemm(x, weight, bias)
                 if out is not None:
                     return out
@@ -529,12 +529,12 @@ def linear(layer, x, weight, bias=None):
     if x.dtype == torch.float16 and weight.dtype == torch.float16:
         N, K = weight.shape
         if not torch.compiler.is_compiling():
-            if (K & 7) == 0 or (K, N, bias is not None) in ON_SHAPES:
+            if K % 8 == 0 or (K, N, bias is not None) in ON_SHAPES:
                 return gemm(x, weight, bias)
         else:
             _v100_ops = _get_v100_ops()
             if ((K, N, bias is not None) in ON_SHAPES
-                    or ((K & 7) == 0 and _v100_ops.skinny_gemm_enabled())):
+                    or (K % 8 == 0 and _v100_ops.skinny_gemm_enabled())):
                 return (_op or gemm)(x, weight, bias)
     return F.linear(x, weight, bias)
 

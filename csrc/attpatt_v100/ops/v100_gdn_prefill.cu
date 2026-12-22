@@ -925,6 +925,7 @@ struct alignas(16) GdnRecV8Smem {
   float s_beta[64];             //    256 B
 };                              // Total = 90,880 B (88.75 KiB) <= 96 KiB
 
+template <bool SSM_FP16>
 __global__ void __launch_bounds__(256, 1) gdn_recurrence_v8_kernel(
     const half* __restrict__ q,
     const half* __restrict__ k,
@@ -933,9 +934,9 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_v8_kernel(
     const half* __restrict__ Aqk,
     const float* __restrict__ g,
     const float* __restrict__ beta,
-    const float* h0,
+    const void* h0,
     half* __restrict__ out,
-    float* ht,
+    void* ht,
     const int32_t* __restrict__ cu_seqlens,
     const int32_t* __restrict__ state_indices,
     const uint8_t* __restrict__ has_init_st,
@@ -1001,23 +1002,46 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_v8_kernel(
                            (state_slot >= 0 && has_init_st != nullptr && __ldg(has_init_st + i_n) != 0));
   float h_acc[4][8];
   if (do_load_h0) {
-    const float* h0_base = (state_indices != nullptr)
-                               ? (h0 + static_cast<int64_t>(state_slot) * state_stride0 +
-                                  (static_cast<int64_t>(i_h) * 128 + v0) * KDIM)
-                               : (h0 + (static_cast<int64_t>(i_nh) * 128 + v0) * KDIM);
-    const float* r0p = h0_base + static_cast<int64_t>(w_t * 16 + r_d) * KDIM;
-    const float* r1p = h0_base + static_cast<int64_t>(w_t * 16 + r_d + 2) * KDIM;
+    if constexpr (SSM_FP16) {
+      const half* h0_h = reinterpret_cast<const half*>(h0);
+      const half* h0_base = (state_indices != nullptr)
+                                ? (h0_h + static_cast<int64_t>(state_slot) * state_stride0 +
+                                   (static_cast<int64_t>(i_h) * 128 + v0) * KDIM)
+                                : (h0_h + (static_cast<int64_t>(i_nh) * 128 + v0) * KDIM);
+      const half* r0p = h0_base + static_cast<int64_t>(w_t * 16 + r_d) * KDIM;
+      const half* r1p = h0_base + static_cast<int64_t>(w_t * 16 + r_d + 2) * KDIM;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int cc = (w_c * 4 + j) * 16 + c_d;
-      const float2 v00 = __ldg(reinterpret_cast<const float2*>(r0p + cc));
-      const float2 v04 = __ldg(reinterpret_cast<const float2*>(r0p + cc + 4));
-      const float2 v10 = __ldg(reinterpret_cast<const float2*>(r1p + cc));
-      const float2 v14 = __ldg(reinterpret_cast<const float2*>(r1p + cc + 4));
-      h_acc[j][0] = v00.x; h_acc[j][1] = v00.y;
-      h_acc[j][2] = v10.x; h_acc[j][3] = v10.y;
-      h_acc[j][4] = v04.x; h_acc[j][5] = v04.y;
-      h_acc[j][6] = v14.x; h_acc[j][7] = v14.y;
+      for (int j = 0; j < 4; ++j) {
+        const int cc = (w_c * 4 + j) * 16 + c_d;
+        const float2 v00 = __half22float2(__ldg(reinterpret_cast<const half2*>(r0p + cc)));
+        const float2 v04 = __half22float2(__ldg(reinterpret_cast<const half2*>(r0p + cc + 4)));
+        const float2 v10 = __half22float2(__ldg(reinterpret_cast<const half2*>(r1p + cc)));
+        const float2 v14 = __half22float2(__ldg(reinterpret_cast<const half2*>(r1p + cc + 4)));
+        h_acc[j][0] = v00.x; h_acc[j][1] = v00.y;
+        h_acc[j][2] = v10.x; h_acc[j][3] = v10.y;
+        h_acc[j][4] = v04.x; h_acc[j][5] = v04.y;
+        h_acc[j][6] = v14.x; h_acc[j][7] = v14.y;
+      }
+    } else {
+      const float* h0_f = reinterpret_cast<const float*>(h0);
+      const float* h0_base = (state_indices != nullptr)
+                                 ? (h0_f + static_cast<int64_t>(state_slot) * state_stride0 +
+                                    (static_cast<int64_t>(i_h) * 128 + v0) * KDIM)
+                                 : (h0_f + (static_cast<int64_t>(i_nh) * 128 + v0) * KDIM);
+      const float* r0p = h0_base + static_cast<int64_t>(w_t * 16 + r_d) * KDIM;
+      const float* r1p = h0_base + static_cast<int64_t>(w_t * 16 + r_d + 2) * KDIM;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int cc = (w_c * 4 + j) * 16 + c_d;
+        const float2 v00 = __ldg(reinterpret_cast<const float2*>(r0p + cc));
+        const float2 v04 = __ldg(reinterpret_cast<const float2*>(r0p + cc + 4));
+        const float2 v10 = __ldg(reinterpret_cast<const float2*>(r1p + cc));
+        const float2 v14 = __ldg(reinterpret_cast<const float2*>(r1p + cc + 4));
+        h_acc[j][0] = v00.x; h_acc[j][1] = v00.y;
+        h_acc[j][2] = v10.x; h_acc[j][3] = v10.y;
+        h_acc[j][4] = v04.x; h_acc[j][5] = v04.y;
+        h_acc[j][6] = v14.x; h_acc[j][7] = v14.y;
+      }
     }
   } else {
 #pragma unroll
@@ -1262,19 +1286,38 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_v8_kernel(
   }
 
   if (ht != nullptr && (state_indices == nullptr || state_slot >= 0)) {
-    float* ht_base = (state_indices != nullptr)
-                         ? (ht + static_cast<int64_t>(state_slot) * state_stride0 +
-                            (static_cast<int64_t>(i_h) * 128 + v0) * KDIM)
-                         : (ht + (static_cast<int64_t>(i_nh) * 128 + v0) * KDIM);
-    float* r0p = ht_base + static_cast<int64_t>(w_t * 16 + r_d) * KDIM;
-    float* r1p = ht_base + static_cast<int64_t>(w_t * 16 + r_d + 2) * KDIM;
+    if constexpr (SSM_FP16) {
+      half* ht_h = reinterpret_cast<half*>(ht);
+      half* ht_base = (state_indices != nullptr)
+                          ? (ht_h + static_cast<int64_t>(state_slot) * state_stride0 +
+                             (static_cast<int64_t>(i_h) * 128 + v0) * KDIM)
+                          : (ht_h + (static_cast<int64_t>(i_nh) * 128 + v0) * KDIM);
+      half* r0p = ht_base + static_cast<int64_t>(w_t * 16 + r_d) * KDIM;
+      half* r1p = ht_base + static_cast<int64_t>(w_t * 16 + r_d + 2) * KDIM;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int cc = (w_c * 4 + j) * 16 + c_d;
-      *reinterpret_cast<float2*>(r0p + cc)     = make_float2(h_acc[j][0], h_acc[j][1]);
-      *reinterpret_cast<float2*>(r0p + cc + 4) = make_float2(h_acc[j][4], h_acc[j][5]);
-      *reinterpret_cast<float2*>(r1p + cc)     = make_float2(h_acc[j][2], h_acc[j][3]);
-      *reinterpret_cast<float2*>(r1p + cc + 4) = make_float2(h_acc[j][6], h_acc[j][7]);
+      for (int j = 0; j < 4; ++j) {
+        const int cc = (w_c * 4 + j) * 16 + c_d;
+        *reinterpret_cast<half2*>(r0p + cc)     = __float22half2_rn(make_float2(h_acc[j][0], h_acc[j][1]));
+        *reinterpret_cast<half2*>(r0p + cc + 4) = __float22half2_rn(make_float2(h_acc[j][4], h_acc[j][5]));
+        *reinterpret_cast<half2*>(r1p + cc)     = __float22half2_rn(make_float2(h_acc[j][2], h_acc[j][3]));
+        *reinterpret_cast<half2*>(r1p + cc + 4) = __float22half2_rn(make_float2(h_acc[j][6], h_acc[j][7]));
+      }
+    } else {
+      float* ht_f = reinterpret_cast<float*>(ht);
+      float* ht_base = (state_indices != nullptr)
+                           ? (ht_f + static_cast<int64_t>(state_slot) * state_stride0 +
+                              (static_cast<int64_t>(i_h) * 128 + v0) * KDIM)
+                           : (ht_f + (static_cast<int64_t>(i_nh) * 128 + v0) * KDIM);
+      float* r0p = ht_base + static_cast<int64_t>(w_t * 16 + r_d) * KDIM;
+      float* r1p = ht_base + static_cast<int64_t>(w_t * 16 + r_d + 2) * KDIM;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int cc = (w_c * 4 + j) * 16 + c_d;
+        *reinterpret_cast<float2*>(r0p + cc)     = make_float2(h_acc[j][0], h_acc[j][1]);
+        *reinterpret_cast<float2*>(r0p + cc + 4) = make_float2(h_acc[j][4], h_acc[j][5]);
+        *reinterpret_cast<float2*>(r1p + cc)     = make_float2(h_acc[j][2], h_acc[j][3]);
+        *reinterpret_cast<float2*>(r1p + cc + 4) = make_float2(h_acc[j][6], h_acc[j][7]);
+      }
     }
   }
 }
@@ -1305,6 +1348,7 @@ struct alignas(16) GdnRecV9Bv32Smem {
   float s_beta[64];             //    256 B
 };                              // Total = 45,824 B (44.75 KiB) <= 48 KiB -> 2 CTAs/SM!
 
+template <bool SSM_FP16>
 __global__ void __launch_bounds__(256, 2) gdn_recurrence_v9_bv32_kernel(
     const half* __restrict__ q,
     const half* __restrict__ k,
@@ -1313,9 +1357,9 @@ __global__ void __launch_bounds__(256, 2) gdn_recurrence_v9_bv32_kernel(
     const half* __restrict__ Aqk,
     const float* __restrict__ g,
     const float* __restrict__ beta,
-    const float* h0,
+    const void* h0,
     half* __restrict__ out,
-    float* ht,
+    void* ht,
     const int32_t* __restrict__ cu_seqlens,
     const int32_t* __restrict__ state_indices,
     const uint8_t* __restrict__ has_init_st,
@@ -1390,23 +1434,46 @@ __global__ void __launch_bounds__(256, 2) gdn_recurrence_v9_bv32_kernel(
                            (state_slot >= 0 && has_init_st != nullptr && __ldg(has_init_st + i_n) != 0));
   float h_acc[2][8];
   if (do_load_h0) {
-    const float* h0_base = (state_indices != nullptr)
-                               ? (h0 + static_cast<int64_t>(state_slot) * state_stride0 +
-                                  (static_cast<int64_t>(i_h) * 128 + v0) * KDIM)
-                               : (h0 + (static_cast<int64_t>(i_nh) * 128 + v0) * KDIM);
-    const float* r0p = h0_base + static_cast<int64_t>(hr0) * KDIM;
-    const float* r1p = h0_base + static_cast<int64_t>(hr1) * KDIM;
+    if constexpr (SSM_FP16) {
+      const half* h0_h = reinterpret_cast<const half*>(h0);
+      const half* h0_base = (state_indices != nullptr)
+                                ? (h0_h + static_cast<int64_t>(state_slot) * state_stride0 +
+                                   (static_cast<int64_t>(i_h) * 128 + v0) * KDIM)
+                                : (h0_h + (static_cast<int64_t>(i_nh) * 128 + v0) * KDIM);
+      const half* r0p = h0_base + static_cast<int64_t>(hr0) * KDIM;
+      const half* r1p = h0_base + static_cast<int64_t>(hr1) * KDIM;
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const int cc = (wh_k * 2 + j) * 16 + c_d;
-      const float2 v00 = __ldg(reinterpret_cast<const float2*>(r0p + cc));
-      const float2 v04 = __ldg(reinterpret_cast<const float2*>(r0p + cc + 4));
-      const float2 v10 = __ldg(reinterpret_cast<const float2*>(r1p + cc));
-      const float2 v14 = __ldg(reinterpret_cast<const float2*>(r1p + cc + 4));
-      h_acc[j][0] = v00.x; h_acc[j][1] = v00.y;
-      h_acc[j][2] = v10.x; h_acc[j][3] = v10.y;
-      h_acc[j][4] = v04.x; h_acc[j][5] = v04.y;
-      h_acc[j][6] = v14.x; h_acc[j][7] = v14.y;
+      for (int j = 0; j < 2; ++j) {
+        const int cc = (wh_k * 2 + j) * 16 + c_d;
+        const float2 v00 = __half22float2(__ldg(reinterpret_cast<const half2*>(r0p + cc)));
+        const float2 v04 = __half22float2(__ldg(reinterpret_cast<const half2*>(r0p + cc + 4)));
+        const float2 v10 = __half22float2(__ldg(reinterpret_cast<const half2*>(r1p + cc)));
+        const float2 v14 = __half22float2(__ldg(reinterpret_cast<const half2*>(r1p + cc + 4)));
+        h_acc[j][0] = v00.x; h_acc[j][1] = v00.y;
+        h_acc[j][2] = v10.x; h_acc[j][3] = v10.y;
+        h_acc[j][4] = v04.x; h_acc[j][5] = v04.y;
+        h_acc[j][6] = v14.x; h_acc[j][7] = v14.y;
+      }
+    } else {
+      const float* h0_f = reinterpret_cast<const float*>(h0);
+      const float* h0_base = (state_indices != nullptr)
+                                 ? (h0_f + static_cast<int64_t>(state_slot) * state_stride0 +
+                                    (static_cast<int64_t>(i_h) * 128 + v0) * KDIM)
+                                 : (h0_f + (static_cast<int64_t>(i_nh) * 128 + v0) * KDIM);
+      const float* r0p = h0_base + static_cast<int64_t>(hr0) * KDIM;
+      const float* r1p = h0_base + static_cast<int64_t>(hr1) * KDIM;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int cc = (wh_k * 2 + j) * 16 + c_d;
+        const float2 v00 = __ldg(reinterpret_cast<const float2*>(r0p + cc));
+        const float2 v04 = __ldg(reinterpret_cast<const float2*>(r0p + cc + 4));
+        const float2 v10 = __ldg(reinterpret_cast<const float2*>(r1p + cc));
+        const float2 v14 = __ldg(reinterpret_cast<const float2*>(r1p + cc + 4));
+        h_acc[j][0] = v00.x; h_acc[j][1] = v00.y;
+        h_acc[j][2] = v10.x; h_acc[j][3] = v10.y;
+        h_acc[j][4] = v04.x; h_acc[j][5] = v04.y;
+        h_acc[j][6] = v14.x; h_acc[j][7] = v14.y;
+      }
     }
   } else {
 #pragma unroll
@@ -1625,19 +1692,38 @@ __global__ void __launch_bounds__(256, 2) gdn_recurrence_v9_bv32_kernel(
   }
 
   if (ht != nullptr && (state_indices == nullptr || state_slot >= 0)) {
-    float* ht_base = (state_indices != nullptr)
-                         ? (ht + static_cast<int64_t>(state_slot) * state_stride0 +
-                            (static_cast<int64_t>(i_h) * 128 + v0) * KDIM)
-                         : (ht + (static_cast<int64_t>(i_nh) * 128 + v0) * KDIM);
-    float* r0p = ht_base + static_cast<int64_t>(hr0) * KDIM;
-    float* r1p = ht_base + static_cast<int64_t>(hr1) * KDIM;
+    if constexpr (SSM_FP16) {
+      half* ht_h = reinterpret_cast<half*>(ht);
+      half* ht_base = (state_indices != nullptr)
+                          ? (ht_h + static_cast<int64_t>(state_slot) * state_stride0 +
+                             (static_cast<int64_t>(i_h) * 128 + v0) * KDIM)
+                          : (ht_h + (static_cast<int64_t>(i_nh) * 128 + v0) * KDIM);
+      half* r0p = ht_base + static_cast<int64_t>(hr0) * KDIM;
+      half* r1p = ht_base + static_cast<int64_t>(hr1) * KDIM;
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const int cc = (wh_k * 2 + j) * 16 + c_d;
-      *reinterpret_cast<float2*>(r0p + cc)     = make_float2(h_acc[j][0], h_acc[j][1]);
-      *reinterpret_cast<float2*>(r0p + cc + 4) = make_float2(h_acc[j][4], h_acc[j][5]);
-      *reinterpret_cast<float2*>(r1p + cc)     = make_float2(h_acc[j][2], h_acc[j][3]);
-      *reinterpret_cast<float2*>(r1p + cc + 4) = make_float2(h_acc[j][6], h_acc[j][7]);
+      for (int j = 0; j < 2; ++j) {
+        const int cc = (wh_k * 2 + j) * 16 + c_d;
+        *reinterpret_cast<half2*>(r0p + cc)     = __float22half2_rn(make_float2(h_acc[j][0], h_acc[j][1]));
+        *reinterpret_cast<half2*>(r0p + cc + 4) = __float22half2_rn(make_float2(h_acc[j][4], h_acc[j][5]));
+        *reinterpret_cast<half2*>(r1p + cc)     = __float22half2_rn(make_float2(h_acc[j][2], h_acc[j][3]));
+        *reinterpret_cast<half2*>(r1p + cc + 4) = __float22half2_rn(make_float2(h_acc[j][6], h_acc[j][7]));
+      }
+    } else {
+      float* ht_f = reinterpret_cast<float*>(ht);
+      float* ht_base = (state_indices != nullptr)
+                           ? (ht_f + static_cast<int64_t>(state_slot) * state_stride0 +
+                              (static_cast<int64_t>(i_h) * 128 + v0) * KDIM)
+                           : (ht_f + (static_cast<int64_t>(i_nh) * 128 + v0) * KDIM);
+      float* r0p = ht_base + static_cast<int64_t>(hr0) * KDIM;
+      float* r1p = ht_base + static_cast<int64_t>(hr1) * KDIM;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int cc = (wh_k * 2 + j) * 16 + c_d;
+        *reinterpret_cast<float2*>(r0p + cc)     = make_float2(h_acc[j][0], h_acc[j][1]);
+        *reinterpret_cast<float2*>(r0p + cc + 4) = make_float2(h_acc[j][4], h_acc[j][5]);
+        *reinterpret_cast<float2*>(r1p + cc)     = make_float2(h_acc[j][2], h_acc[j][3]);
+        *reinterpret_cast<float2*>(r1p + cc + 4) = make_float2(h_acc[j][6], h_acc[j][7]);
+      }
     }
   }
 }
@@ -1955,12 +2041,27 @@ void gdn_chunk_prefill_fp16(
   half* ai_ptr = ws_base;
   half* aqk_ptr = ws_base + bth * 64;
 
-  const float* h0_ptr = (initial_state.has_value() && initial_state.value().defined())
-                            ? initial_state.value().data_ptr<float>()
-                            : nullptr;
-  float* ht_ptr = (final_state.has_value() && final_state.value().defined())
-                      ? final_state.value().data_ptr<float>()
-                      : nullptr;
+  const bool has_h0 = initial_state.has_value() && initial_state.value().defined();
+  const bool has_ht = final_state.has_value() && final_state.value().defined();
+  bool ssm_fp16 = false;
+  if (has_h0) {
+    const auto& h0_t = initial_state.value();
+    TORCH_CHECK(h0_t.is_cuda() && h0_t.device() == q.device() && h0_t.is_contiguous() &&
+                (h0_t.dtype() == torch::kFloat32 || h0_t.dtype() == torch::kFloat16));
+    ssm_fp16 = (h0_t.dtype() == torch::kFloat16);
+  }
+  if (has_ht) {
+    const auto& ht_t = final_state.value();
+    TORCH_CHECK(ht_t.is_cuda() && ht_t.device() == q.device() && ht_t.is_contiguous() &&
+                (ht_t.dtype() == torch::kFloat32 || ht_t.dtype() == torch::kFloat16));
+    if (has_h0) {
+      TORCH_CHECK(ht_t.dtype() == initial_state.value().dtype());
+    } else {
+      ssm_fp16 = (ht_t.dtype() == torch::kFloat16);
+    }
+  }
+  const void* h0_ptr = has_h0 ? initial_state.value().data_ptr() : nullptr;
+  void* ht_ptr = has_ht ? final_state.value().data_ptr() : nullptr;
 
   c10::DeviceGuard device_guard(q.device());
   const int dev_idx = q.device().index();
@@ -1971,10 +2072,14 @@ void gdn_chunk_prefill_fp16(
   if (bit && !(carveout_mask.load(std::memory_order_relaxed) & bit)) {
     cudaFuncSetAttribute(gdn_kkt_qkt_inv_v8_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gdn_kkt_qkt_inv_v10_gva2_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    cudaFuncSetAttribute(gdn_recurrence_v8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    cudaFuncSetAttribute(gdn_recurrence_v8_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                          static_cast<int>(sizeof(GdnRecV8Smem)));
-    cudaFuncSetAttribute(gdn_recurrence_v8_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    cudaFuncSetAttribute(gdn_recurrence_v9_bv32_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gdn_recurrence_v8_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gdn_recurrence_v8_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(GdnRecV8Smem)));
+    cudaFuncSetAttribute(gdn_recurrence_v8_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gdn_recurrence_v9_bv32_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gdn_recurrence_v9_bv32_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     carveout_mask.fetch_or(bit, std::memory_order_relaxed);
   }
 
@@ -1992,14 +2097,27 @@ void gdn_chunk_prefill_fp16(
     gdn_kkt_qkt_inv_v8_kernel<<<dim3(B * Hg, NT), 256, 0, stream>>>(
         q_ptr, k_ptr, b_ptr, g_ptr, ai_ptr, aqk_ptr, cu_ptr, ci_ptr, T, H, Hg);
   }
-  if (static_cast<int64_t>(N) * H <= 64 && static_cast<int64_t>(T) > 512LL * N) {
-    gdn_recurrence_v9_bv32_kernel<<<dim3(4, N * H), 256, 0, stream>>>(
-        q_ptr, k_ptr, v_ptr, ai_ptr, aqk_ptr, g_ptr, b_ptr, h0_ptr, o_ptr, ht_ptr, cu_ptr,
-        nullptr, nullptr, 0, static_cast<float>(scale), T, H, Hg);
+  const bool use_bv32 = (static_cast<int64_t>(N) * H <= 64 && static_cast<int64_t>(T) > 512LL * N);
+  if (use_bv32) {
+    if (ssm_fp16) {
+      gdn_recurrence_v9_bv32_kernel<true><<<dim3(4, N * H), 256, 0, stream>>>(
+          q_ptr, k_ptr, v_ptr, ai_ptr, aqk_ptr, g_ptr, b_ptr, h0_ptr, o_ptr, ht_ptr, cu_ptr,
+          nullptr, nullptr, 0, static_cast<float>(scale), T, H, Hg);
+    } else {
+      gdn_recurrence_v9_bv32_kernel<false><<<dim3(4, N * H), 256, 0, stream>>>(
+          q_ptr, k_ptr, v_ptr, ai_ptr, aqk_ptr, g_ptr, b_ptr, h0_ptr, o_ptr, ht_ptr, cu_ptr,
+          nullptr, nullptr, 0, static_cast<float>(scale), T, H, Hg);
+    }
   } else {
-    gdn_recurrence_v8_kernel<<<dim3(2, N * H), 256, sizeof(GdnRecV8Smem), stream>>>(
-        q_ptr, k_ptr, v_ptr, ai_ptr, aqk_ptr, g_ptr, b_ptr, h0_ptr, o_ptr, ht_ptr, cu_ptr,
-        nullptr, nullptr, 0, static_cast<float>(scale), T, H, Hg);
+    if (ssm_fp16) {
+      gdn_recurrence_v8_kernel<true><<<dim3(2, N * H), 256, sizeof(GdnRecV8Smem), stream>>>(
+          q_ptr, k_ptr, v_ptr, ai_ptr, aqk_ptr, g_ptr, b_ptr, h0_ptr, o_ptr, ht_ptr, cu_ptr,
+          nullptr, nullptr, 0, static_cast<float>(scale), T, H, Hg);
+    } else {
+      gdn_recurrence_v8_kernel<false><<<dim3(2, N * H), 256, sizeof(GdnRecV8Smem), stream>>>(
+          q_ptr, k_ptr, v_ptr, ai_ptr, aqk_ptr, g_ptr, b_ptr, h0_ptr, o_ptr, ht_ptr, cu_ptr,
+          nullptr, nullptr, 0, static_cast<float>(scale), T, H, Hg);
+    }
   }
 }
 
@@ -2137,9 +2255,11 @@ void gdn_prefill_full_fp16(
               conv_w.is_contiguous() && conv_w.dim() == 2 && conv_w.size(1) == 4);
   TORCH_CHECK(conv_state.is_cuda() && conv_state.dtype() == torch::kFloat16 &&
               conv_state.dim() == 3 && conv_state.size(2) == 3);
-  TORCH_CHECK(ssm_state.is_cuda() && ssm_state.dtype() == torch::kFloat32 &&
+  TORCH_CHECK(ssm_state.is_cuda() &&
+              (ssm_state.dtype() == torch::kFloat32 || ssm_state.dtype() == torch::kFloat16) &&
               ssm_state.dim() == 4 && ssm_state.size(2) == 128 && ssm_state.size(3) == 128 &&
-              ssm_state.stride(3) == 1 && ssm_state.stride(2) == 128 && ssm_state.stride(1) == 16384);
+              ssm_state.stride(3) == 1 && ssm_state.stride(2) == 128 && ssm_state.stride(1) == 16384 &&
+              (ssm_state.stride(0) & 1) == 0);
   TORCH_CHECK(ssm_state_indices.is_cuda() && ssm_state_indices.dtype() == torch::kInt32 &&
               ssm_state_indices.is_contiguous());
   TORCH_CHECK(ssm_has_initial_state.is_cuda() && ssm_has_initial_state.is_contiguous() &&
@@ -2193,10 +2313,14 @@ void gdn_prefill_full_fp16(
   if (bit && !(carveout_mask.load(std::memory_order_relaxed) & bit)) {
     cudaFuncSetAttribute(gdn_kkt_qkt_inv_v8_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gdn_kkt_qkt_inv_v10_gva2_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    cudaFuncSetAttribute(gdn_recurrence_v8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    cudaFuncSetAttribute(gdn_recurrence_v8_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                          static_cast<int>(sizeof(GdnRecV8Smem)));
-    cudaFuncSetAttribute(gdn_recurrence_v8_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    cudaFuncSetAttribute(gdn_recurrence_v9_bv32_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gdn_recurrence_v8_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gdn_recurrence_v8_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(sizeof(GdnRecV8Smem)));
+    cudaFuncSetAttribute(gdn_recurrence_v8_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gdn_recurrence_v9_bv32_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gdn_recurrence_v9_bv32_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     carveout_mask.fetch_or(bit, std::memory_order_relaxed);
   }
 
@@ -2248,7 +2372,8 @@ void gdn_prefill_full_fp16(
   }
 #undef LAUNCH_FCONV_CS
 
-  float* ss_ptr = ssm_state.data_ptr<float>();
+  const bool ssm_fp16 = (ssm_state.dtype() == torch::kFloat16);
+  void* ss_ptr = ssm_state.data_ptr();
   half* o_ptr = reinterpret_cast<half*>(out.data_ptr<at::Half>());
   if (HV == 2 * Hg) {
     gdn_kkt_qkt_inv_v10_gva2_kernel<<<dim3(Hg, NT), 256, 0, stream>>>(
@@ -2257,18 +2382,35 @@ void gdn_prefill_full_fp16(
     gdn_kkt_qkt_inv_v8_kernel<<<dim3(Hg, NT), 256, 0, stream>>>(
         qo_ptr, ko_ptr, bo_ptr, go_ptr, ai_ptr, aqk_ptr, cu_ptr, ci_ptr, L, HV, Hg);
   }
-  if (static_cast<int64_t>(N) * HV <= 64 && static_cast<int64_t>(L) > 512LL * N) {
-    gdn_recurrence_v9_bv32_kernel<<<dim3(4, N * HV), 256, 0, stream>>>(
-        qo_ptr, ko_ptr, vo_ptr, ai_ptr, aqk_ptr, go_ptr, bo_ptr, ss_ptr, o_ptr, ss_ptr, cu_ptr,
-        ssm_state_indices.data_ptr<int32_t>(),
-        reinterpret_cast<const uint8_t*>(ssm_has_initial_state.data_ptr()),
-        ssm_state.stride(0), static_cast<float>(scale), L, HV, Hg);
+  const bool use_bv32 = (static_cast<int64_t>(N) * HV <= 64 && static_cast<int64_t>(L) > 512LL * N);
+  if (use_bv32) {
+    if (ssm_fp16) {
+      gdn_recurrence_v9_bv32_kernel<true><<<dim3(4, N * HV), 256, 0, stream>>>(
+          qo_ptr, ko_ptr, vo_ptr, ai_ptr, aqk_ptr, go_ptr, bo_ptr, ss_ptr, o_ptr, ss_ptr, cu_ptr,
+          ssm_state_indices.data_ptr<int32_t>(),
+          reinterpret_cast<const uint8_t*>(ssm_has_initial_state.data_ptr()),
+          ssm_state.stride(0), static_cast<float>(scale), L, HV, Hg);
+    } else {
+      gdn_recurrence_v9_bv32_kernel<false><<<dim3(4, N * HV), 256, 0, stream>>>(
+          qo_ptr, ko_ptr, vo_ptr, ai_ptr, aqk_ptr, go_ptr, bo_ptr, ss_ptr, o_ptr, ss_ptr, cu_ptr,
+          ssm_state_indices.data_ptr<int32_t>(),
+          reinterpret_cast<const uint8_t*>(ssm_has_initial_state.data_ptr()),
+          ssm_state.stride(0), static_cast<float>(scale), L, HV, Hg);
+    }
   } else {
-    gdn_recurrence_v8_kernel<<<dim3(2, N * HV), 256, sizeof(GdnRecV8Smem), stream>>>(
-        qo_ptr, ko_ptr, vo_ptr, ai_ptr, aqk_ptr, go_ptr, bo_ptr, ss_ptr, o_ptr, ss_ptr, cu_ptr,
-        ssm_state_indices.data_ptr<int32_t>(),
-        reinterpret_cast<const uint8_t*>(ssm_has_initial_state.data_ptr()),
-        ssm_state.stride(0), static_cast<float>(scale), L, HV, Hg);
+    if (ssm_fp16) {
+      gdn_recurrence_v8_kernel<true><<<dim3(2, N * HV), 256, sizeof(GdnRecV8Smem), stream>>>(
+          qo_ptr, ko_ptr, vo_ptr, ai_ptr, aqk_ptr, go_ptr, bo_ptr, ss_ptr, o_ptr, ss_ptr, cu_ptr,
+          ssm_state_indices.data_ptr<int32_t>(),
+          reinterpret_cast<const uint8_t*>(ssm_has_initial_state.data_ptr()),
+          ssm_state.stride(0), static_cast<float>(scale), L, HV, Hg);
+    } else {
+      gdn_recurrence_v8_kernel<false><<<dim3(2, N * HV), 256, sizeof(GdnRecV8Smem), stream>>>(
+          qo_ptr, ko_ptr, vo_ptr, ai_ptr, aqk_ptr, go_ptr, bo_ptr, ss_ptr, o_ptr, ss_ptr, cu_ptr,
+          ssm_state_indices.data_ptr<int32_t>(),
+          reinterpret_cast<const uint8_t*>(ssm_has_initial_state.data_ptr()),
+          ssm_state.stride(0), static_cast<float>(scale), L, HV, Hg);
+    }
   }
 }
 
