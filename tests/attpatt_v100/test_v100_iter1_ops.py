@@ -1758,7 +1758,7 @@ def test_v100_11_dlm_fused_lmh_and_bidir_v3_gpu():
     dev = torch.device("cuda")
     ops._reset_for_tests()
 
-    # 1) Unified 64x128x64 fused dlm_masked_lm_head_argmax_conf (tm-fastest & SWZ=8)
+    # 1) 2-regime fused dlm_masked_lm_head_argmax_conf (64x128x64 & 128x128x32)
     for K, V, V_org in ((64, 512, 495), (256, 4096, 4079), (512, 2048, 2048)):
         lm_w = torch.randn(V, K, dtype=torch.float16, device=dev) * 0.08
         N = 300
@@ -1798,10 +1798,10 @@ def test_v100_11_dlm_fused_lmh_and_bidir_v3_gpu():
                         f"M={m_masked},mode={mode}"
                     )
 
-    # 1b) Exercise m_tiles=8->9 transition (M=512/513) and SWZ=8 with K=128 (num_k=2)
-    #     and both n_tiles < 8 (cur_w < SWZ) and n_tiles > 8 (non-multiple-of-8).
+    # 1b) Exercise 128x128x32 m_tiles=8->9 transition (M=1024/1025) & SWZ=8 (K=128)
+    #     with both n_tiles < 8 (cur_w < SWZ) and n_tiles > 8 (non-multiple-of-8).
     for K_swz, V_swz, V_org_swz, m_list in (
-        (128, 512, 500, (512, 513)),
+        (128, 512, 500, (1024, 1025)),
         (128, 1280, 1200, (1050,)),
     ):
         N_swz = max(m_list) + 64
@@ -1859,27 +1859,28 @@ def test_v100_11_dlm_fused_lmh_and_bidir_v3_gpu():
                     exp_p1 = 1.0 / (n_tie + (v_org - n_tie) * math.exp(-4.0))
                     assert (cf[:m_cnt] - exp_p1).abs().max().item() < 1e-5
 
-    # Tile-boundary V_org in {1, 128, 129} (covers all-invalid wn=1 partial path)
+    # Tile-boundary V_org in {1, 128, 129} across both regimes (M=1 & M=70)
     lm_w = torch.zeros(V, K, dtype=torch.float16, device=dev)
     lm_w[0, 0] = 2.0
     lm_w[127, 0] = 3.0
     lm_w[128, 0] = 5.0
-    im1 = torch.zeros(140, dtype=torch.bool, device=dev)
-    im1[0] = True
-    for v_org, exp_idx in ((1, 0), (128, 127), (129, 128)):
-        for mode in (0, 1):
-            x0 = torch.full((140,), -1, dtype=torch.int64, device=dev)
-            cf = torch.full((140,), -1.0, dtype=torch.float32, device=dev)
-            ops.dlm_masked_lm_head_argmax_conf(
-                hid, hr, fi, im1, lm_w, x0, cf, v_org, mode
-            )
-            assert x0[0].item() == exp_idx
-            if v_org == 1:
-                assert abs(cf[0].item() - 1.0) < 1e-6
+    for m_cnt in (1, 70):
+        im1 = torch.zeros(140, dtype=torch.bool, device=dev)
+        im1[:m_cnt] = True
+        for v_org, exp_idx in ((1, 0), (128, 127), (129, 128)):
+            for mode in (0, 1):
+                x0 = torch.full((140,), -1, dtype=torch.int64, device=dev)
+                cf = torch.full((140,), -1.0, dtype=torch.float32, device=dev)
+                ops.dlm_masked_lm_head_argmax_conf(
+                    hid, hr, fi, im1, lm_w, x0, cf, v_org, mode
+                )
+                assert (x0[:m_cnt] == exp_idx).all()
+                if v_org == 1:
+                    assert (cf[:m_cnt] - 1.0).abs().max().item() < 1e-6
 
-    # 3) CUDA Graph capture + dynamic mask switching + post-capture scratch resize
+    # 3) CUDA Graph capture + dynamic M<=64<->M>64 switching + scratch growth
     ops._reset_for_tests()
-    N_cg, K_cg, V_cg, V_org_cg = 64, 128, 1024, 1000
+    N_cg, K_cg, V_cg, V_org_cg = 160, 128, 1024, 1000
     h_cg = torch.randn(N_cg, K_cg, dtype=torch.float16, device=dev) * 0.25
     w_cg = torch.randn(V_cg, K_cg, dtype=torch.float16, device=dev) * 0.1
     hr_cg = torch.arange(N_cg, dtype=torch.int64, device=dev)
@@ -1911,7 +1912,7 @@ def test_v100_11_dlm_fused_lmh_and_bidir_v3_gpu():
     )
     _decoy = torch.full((256 * 1024,), 123.0, dtype=torch.float32, device=dev)
     assert _decoy.numel() > 0
-    for m_dyn in (0, 12, 33, 64):
+    for m_dyn in (0, 12, 64, 65, 130, 33):
         im_cg.zero_()
         if m_dyn > 0:
             im_cg[:m_dyn] = True
