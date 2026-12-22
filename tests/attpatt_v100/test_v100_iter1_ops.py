@@ -1742,4 +1742,242 @@ def test_v100_10_p0_bimodal_attn_and_fp16_gdn_prefill_gpu():
             assert torch.equal(cs_f16[0], cs_slot0_ref), "Slot 0 conv_state corrupted!"
 
 
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and ops.is_sm70() and ops.available()),
+    reason="Requires V100 SM70 with compiled attpatt_v100_ops",
+)
+def test_v100_11_dlm_fused_lmh_and_bidir_v3_gpu():
+    """Verify V11 fused dlm_masked_lm_head_argmax_conf (all M regimes, SWZ=8,
+    V_org<V, intra-lane/warp/tile ties, CUDA Graph _retired safety) and
+    bidir_attn_d128 V3 (MHA & GQA flat L*gq packing, BM=64 & BM=128, varlen)."""
+    import math
 
+    from vllm.v1.worker.gpu.dlm import score as dlm_score
+
+    torch.manual_seed(20261222)
+    dev = torch.device("cuda")
+    ops._reset_for_tests()
+
+    # 1) Fused dlm_masked_lm_head_argmax_conf across every device-gated regime
+    for K, V, V_org in ((64, 512, 495), (256, 4096, 4079), (512, 2048, 2048)):
+        lm_w = torch.randn(V, K, dtype=torch.float16, device=dev) * 0.08
+        N = 300
+        hidden = torch.randn(N + 8, K, dtype=torch.float16, device=dev) * 0.3
+        h_rows = torch.arange(4, 4 + N, dtype=torch.int64, device=dev)
+        f_idx = torch.arange(N, dtype=torch.int64, device=dev)
+        for mode in (0, 1):
+            for m_masked in (0, 1, 7, 32, 33, 64, 65, 128, 129, 257):
+                is_mask = torch.zeros(N, dtype=torch.bool, device=dev)
+                if m_masked > 0:
+                    perm = torch.randperm(N, device=dev)[:m_masked]
+                    is_mask[perm] = True
+                x0_init = torch.full((N,), -777, dtype=torch.int64, device=dev)
+                conf_init = torch.full((N,), -99.0, dtype=torch.float32, device=dev)
+                x0_1, conf_1 = x0_init.clone(), conf_init.clone()
+                x0_2, conf_2 = x0_init.clone(), conf_init.clone()
+                ops.dlm_masked_lm_head_argmax_conf(
+                    hidden, h_rows, f_idx, is_mask, lm_w, x0_1, conf_1, V_org, mode
+                )
+                ops.dlm_masked_lm_head_argmax_conf(
+                    hidden, h_rows, f_idx, is_mask, lm_w, x0_2, conf_2, V_org, mode
+                )
+                assert torch.equal(x0_1, x0_2) and torch.equal(conf_1, conf_2)
+                assert torch.equal(x0_1[~is_mask], x0_init[~is_mask])
+                assert torch.equal(conf_1[~is_mask], conf_init[~is_mask])
+                if m_masked > 0:
+                    m_pos = is_mask.nonzero(as_tuple=False).squeeze(-1)
+                    ref_logits = hidden[h_rows[m_pos]].float() @ lm_w[:V_org].float().T
+                    ref_x0, ref_conf = dlm_score._argmax_conf_torch(ref_logits, mode)
+                    assert torch.equal(x0_1[m_pos], ref_x0), (
+                        f"argmax mismatch K={K},V={V},V_org={V_org},"
+                        f"M={m_masked},mode={mode}"
+                    )
+                    err = (conf_1[m_pos] - ref_conf).abs().max().item()
+                    assert err < 2e-3, (
+                        f"conf err={err} at K={K},V={V},V_org={V_org},"
+                        f"M={m_masked},mode={mode}"
+                    )
+
+    # 1b) Exercise m_tiles > 8 (SWZ=8 CTA swizzle) with non-multiple-of-8 n_tiles
+    N_swz, M_swz, K_swz, V_swz, V_org_swz = 1152, 1050, 64, 1280, 1200
+    h_swz = torch.randn(N_swz, K_swz, dtype=torch.float16, device=dev) * 0.25
+    w_swz = torch.randn(V_swz, K_swz, dtype=torch.float16, device=dev) * 0.08
+    hr_swz = torch.arange(N_swz, dtype=torch.int64, device=dev)
+    fi_swz = torch.arange(N_swz, dtype=torch.int64, device=dev)
+    im_swz = torch.zeros(N_swz, dtype=torch.bool, device=dev)
+    im_swz[:M_swz] = True
+    for mode in (0, 1):
+        x0_s = torch.full((N_swz,), -1, dtype=torch.int64, device=dev)
+        cf_s = torch.full((N_swz,), -1.0, dtype=torch.float32, device=dev)
+        ops.dlm_masked_lm_head_argmax_conf(
+            h_swz, hr_swz, fi_swz, im_swz, w_swz, x0_s, cf_s, V_org_swz, mode
+        )
+        ref_l = h_swz[:M_swz].float() @ w_swz[:V_org_swz].float().T
+        rx0, rcf = dlm_score._argmax_conf_torch(ref_l, mode)
+        assert torch.equal(x0_s[:M_swz], rx0)
+        assert (cf_s[:M_swz] - rcf).abs().max().item() < 2e-3
+        assert (x0_s[M_swz:] == -1).all()
+
+    # 2) Adversarial tie-breaking: intra-lane, intra-warp, inter-warp, inter-tile,
+    #    padded V_org, all-invalid wn=1 tile boundary (V_org=128/129), and V_org=1.
+    K, V = 64, 512
+    hid = torch.zeros(140, K, dtype=torch.float16, device=dev)
+    hid[:, 0] = 1.0
+    hr = torch.arange(140, dtype=torch.int64, device=dev)
+    fi = torch.arange(140, dtype=torch.int64, device=dev)
+    tie_sets = (
+        ([0, 1], 450, 0),          # intra-lane tie
+        ([0, 2, 8], 450, 0),       # intra-warp shfl_xor(2/8) tie
+        ([0, 32, 64], 450, 0),     # inter-warp sP merge tie
+        ([37, 193, 400], 450, 37), # cross-tile combine tie
+    )
+    for idxs, v_org, exp_idx in tie_sets:
+        lm_w = torch.zeros(V, K, dtype=torch.float16, device=dev)
+        for ti in idxs:
+            lm_w[ti, 0] = 4.0
+        lm_w[500, 0] = 10.0  # padded >= v_org, must be ignored
+        for m_cnt in (1, 33, 70, 135):
+            im = torch.zeros(140, dtype=torch.bool, device=dev)
+            im[:m_cnt] = True
+            for mode in (0, 1):
+                x0 = torch.full((140,), -1, dtype=torch.int64, device=dev)
+                cf = torch.full((140,), -1.0, dtype=torch.float32, device=dev)
+                ops.dlm_masked_lm_head_argmax_conf(
+                    hid, hr, fi, im, lm_w, x0, cf, v_org, mode
+                )
+                assert (x0[:m_cnt] == exp_idx).all()
+                if mode == 1:
+                    assert cf[:m_cnt].abs().max().item() < 1e-6
+                else:
+                    n_tie = len(idxs)
+                    exp_p1 = 1.0 / (n_tie + (v_org - n_tie) * math.exp(-4.0))
+                    assert (cf[:m_cnt] - exp_p1).abs().max().item() < 1e-5
+
+    # Tile-boundary V_org in {1, 128, 129} (covers all-invalid wn=1 partial path)
+    lm_w = torch.zeros(V, K, dtype=torch.float16, device=dev)
+    lm_w[0, 0] = 2.0
+    lm_w[127, 0] = 3.0
+    lm_w[128, 0] = 5.0
+    im1 = torch.zeros(140, dtype=torch.bool, device=dev)
+    im1[0] = True
+    for v_org, exp_idx in ((1, 0), (128, 127), (129, 128)):
+        for mode in (0, 1):
+            x0 = torch.full((140,), -1, dtype=torch.int64, device=dev)
+            cf = torch.full((140,), -1.0, dtype=torch.float32, device=dev)
+            ops.dlm_masked_lm_head_argmax_conf(
+                hid, hr, fi, im1, lm_w, x0, cf, v_org, mode
+            )
+            assert x0[0].item() == exp_idx
+            if v_org == 1:
+                assert abs(cf[0].item() - 1.0) < 1e-6
+
+    # 3) CUDA Graph capture + dynamic mask switching + post-capture scratch resize
+    ops._reset_for_tests()
+    N_cg, K_cg, V_cg, V_org_cg = 64, 128, 1024, 1000
+    h_cg = torch.randn(N_cg, K_cg, dtype=torch.float16, device=dev) * 0.25
+    w_cg = torch.randn(V_cg, K_cg, dtype=torch.float16, device=dev) * 0.1
+    hr_cg = torch.arange(N_cg, dtype=torch.int64, device=dev)
+    fi_cg = torch.arange(N_cg, dtype=torch.int64, device=dev)
+    im_cg = torch.zeros(N_cg, dtype=torch.bool, device=dev)
+    im_cg[:16] = True
+    x0_cg = torch.zeros(N_cg, dtype=torch.int64, device=dev)
+    cf_cg = torch.zeros(N_cg, dtype=torch.float32, device=dev)
+    cap_stream = torch.cuda.Stream()
+    torch.cuda.synchronize()
+    with torch.cuda.stream(cap_stream):
+        ops.dlm_masked_lm_head_argmax_conf(
+            h_cg, hr_cg, fi_cg, im_cg, w_cg, x0_cg, cf_cg, V_org_cg, 1
+        )
+    cap_stream.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=cap_stream):
+        ops.dlm_masked_lm_head_argmax_conf(
+            h_cg, hr_cg, fi_cg, im_cg, w_cg, x0_cg, cf_cg, V_org_cg, 1
+        )
+    # Trigger scratch growth after capture (guards _retired retention against UAF)
+    h_big = torch.randn(256, K_cg, dtype=torch.float16, device=dev) * 0.25
+    hr_big = torch.arange(256, dtype=torch.int64, device=dev)
+    im_big = torch.ones(256, dtype=torch.bool, device=dev)
+    x0_big = torch.empty(256, dtype=torch.int64, device=dev)
+    cf_big = torch.empty(256, dtype=torch.float32, device=dev)
+    ops.dlm_masked_lm_head_argmax_conf(
+        h_big, hr_big, hr_big, im_big, w_cg, x0_big, cf_big, V_org_cg, 1
+    )
+    _decoy = torch.full((256 * 1024,), 123.0, dtype=torch.float32, device=dev)
+    assert _decoy.numel() > 0
+    for m_dyn in (0, 12, 33, 64):
+        im_cg.zero_()
+        if m_dyn > 0:
+            im_cg[:m_dyn] = True
+        x0_cg.fill_(-5)
+        cf_cg.fill_(-5.0)
+        g.replay()
+        torch.cuda.synchronize()
+        x0_e = torch.full((N_cg,), -5, dtype=torch.int64, device=dev)
+        cf_e = torch.full((N_cg,), -5.0, dtype=torch.float32, device=dev)
+        ops.dlm_masked_lm_head_argmax_conf(
+            h_cg, hr_cg, fi_cg, im_cg, w_cg, x0_e, cf_e, V_org_cg, 1
+        )
+        assert torch.equal(x0_cg, x0_e) and torch.equal(cf_cg, cf_e)
+
+    # 4) Bidirectional FlashAttention D=128 V3 (MHA & GQA, BM=64 & BM=128, varlen)
+    scale = 1.0 / math.sqrt(128.0)
+    for slens, hq, hkv in (
+        ([312], 32, 32),           # LLaDA BM=64 2-warp path
+        ([568], 32, 32),           # LLaDA BM=128 4-warp path (1.0 wave)
+        ([17, 50], 28, 4),         # Dream GQA-7 BM=64 2-warp path (max_m_eff=350)
+        ([0, 1, 15, 33], 28, 4),   # Dream GQA-7 mixed L=0/1/<=16/tail varlen
+        ([17, 129, 312], 28, 4),   # Dream GQA-7 BM=128 varlen flat L*gq packing
+        ([64, 568], 28, 4),        # Dream GQA-7 long varlen
+        ([45, 130], 16, 4),        # GQA-4 varlen
+    ):
+        tot = sum(slens)
+        qkv = (
+            torch.randn(tot, (hq + 2 * hkv) * 128, dtype=torch.float16, device=dev)
+            * 0.2
+        )
+        q_v = qkv[:, : hq * 128].view(tot, hq, 128)
+        k_v = qkv[:, hq * 128 : (hq + hkv) * 128].view(tot, hkv, 128)
+        v_v = qkv[:, (hq + hkv) * 128 :].view(tot, hkv, 128)
+        cu = torch.tensor([0] + list(np.cumsum(slens)), dtype=torch.int32, device=dev)
+        o1 = torch.empty(tot, hq, 128, dtype=torch.float16, device=dev)
+        o2 = torch.empty_like(o1)
+        ops.bidir_attn_d128(q_v, k_v, v_v, o1, cu, max(slens), scale)
+        ops.bidir_attn_d128(q_v, k_v, v_v, o2, cu, max(slens), scale)
+        assert torch.equal(o1, o2), (
+            f"bidir_attn V3 non-deterministic for {(slens, hq, hkv)}"
+        )
+        gq = hq // hkv
+        off = 0
+        for s in slens:
+            if s == 0:
+                continue
+            qf = q_v[off : off + s].float().transpose(0, 1)
+            kf = k_v[off : off + s].float().repeat_interleave(gq, dim=1).transpose(0, 1)
+            vf = v_v[off : off + s].float().repeat_interleave(gq, dim=1).transpose(0, 1)
+            scores = torch.matmul(qf, kf.transpose(-2, -1)) * scale
+            ref = torch.matmul(torch.softmax(scores, dim=-1), vf).transpose(0, 1)
+            err = (o1[off : off + s].float() - ref).abs().max().item()
+            assert err < 2.5e-3, f"bidir_attn V3 err={err} for {(slens, hq, hkv, s)}"
+            off += s
+
+    # CUDA Graph replay on bidir_attn_d128 V3 (Dream GQA-7)
+    tot = 568 * 2
+    qd = torch.randn(tot, 28, 128, dtype=torch.float16, device=dev) * 0.2
+    kd = torch.randn(tot, 4, 128, dtype=torch.float16, device=dev) * 0.2
+    vd = torch.randn(tot, 4, 128, dtype=torch.float16, device=dev) * 0.2
+    cud = torch.tensor([0, 568, tot], dtype=torch.int32, device=dev)
+    od_e = torch.empty_like(qd)
+    od_g = torch.empty_like(qd)
+    ops.bidir_attn_d128(qd, kd, vd, od_e, cud, 568, scale)
+    with torch.cuda.stream(cap_stream):
+        ops.bidir_attn_d128(qd, kd, vd, od_g, cud, 568, scale)
+    cap_stream.synchronize()
+    g2 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g2, stream=cap_stream):
+        ops.bidir_attn_d128(qd, kd, vd, od_g, cud, 568, scale)
+    od_g.zero_()
+    g2.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(od_g, od_e)
+    ops._reset_for_tests()

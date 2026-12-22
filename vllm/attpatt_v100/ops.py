@@ -1630,6 +1630,8 @@ def _reserve_dlm_lm_head_scratch(
     if h_buf is None or h_buf.numel() < need_h:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(cg_err)
+        if h_buf is not None:
+            _retired.append(h_buf)
         h_buf = torch.empty(need_h, dtype=torch.float16, device=dev)
         _dlm_lm_hidden_f16[i] = h_buf
 
@@ -1638,6 +1640,8 @@ def _reserve_dlm_lm_head_scratch(
     if src_buf is None or src_buf.numel() < need_r:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(cg_err)
+        if src_buf is not None:
+            _retired.append(src_buf)
         src_buf = torch.empty(need_r, dtype=torch.int64, device=dev)
         _dlm_lm_src_i64[i] = src_buf
 
@@ -1645,14 +1649,18 @@ def _reserve_dlm_lm_head_scratch(
     if flat_buf is None or flat_buf.numel() < need_r:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(cg_err)
+        if flat_buf is not None:
+            _retired.append(flat_buf)
         flat_buf = torch.empty(need_r, dtype=torch.int64, device=dev)
         _dlm_lm_flat_i64[i] = flat_buf
 
-    need_l = max(1, max_rows) * V
+    need_l = max(1, max_rows) * ((V + 127) >> 7) * 4
     l_buf = _dlm_lm_logits_f32.get(i)
     if l_buf is None or l_buf.numel() < need_l:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(cg_err)
+        if l_buf is not None:
+            _retired.append(l_buf)
         l_buf = torch.empty(need_l, dtype=torch.float32, device=dev)
         _dlm_lm_logits_f32[i] = l_buf
 

@@ -706,8 +706,10 @@ def _bench_dlm_ops(hw: HardwareCeiling) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     # 1) Bidirectional FlashAttention D=128 (LLaDA MHA & Dream GQA)
     for name, b, seq_len, hq, hkv in (
+        ("llada_bidir_B1_L312", 1, 312, 32, 32),
         ("llada_bidir_B1_L568", 1, 568, 32, 32),
         ("llada_bidir_B4_L568", 4, 568, 32, 32),
+        ("dream_bidir_B1_L568", 1, 568, 28, 4),
         ("dream_bidir_B4_L568", 4, 568, 28, 4),
     ):
         try:
@@ -733,13 +735,19 @@ def _bench_dlm_ops(hw: HardwareCeiling) -> list[dict[str, Any]]:
         except Exception as exc:
             results.append(_record_error("dlm_ops", name, exc))
 
-    # 2) Masked lm_head + argmax_conf (LLaDA V=126464, K=4096): no [M, V] logits written
+    # 2) Masked lm_head + argmax_conf (LLaDA V=126464 K=4096, Dream V=152064 K=3584)
     from benchmarks.attpatt_v100.roofline import roof_from_work
 
-    for m_total, m_masked in ((312, 32), (568, 128)):
-        name = f"llada_masked_lmh_T{m_total}_M{m_masked}"
+    for name, v_sz, k_sz, m_total, m_masked, mode in (
+        ("llada_masked_lmh_T312_M1", 126464, 4096, 312, 1, 0),
+        ("llada_masked_lmh_T312_M32", 126464, 4096, 312, 32, 0),
+        ("llada_masked_lmh_T312_M64", 126464, 4096, 312, 64, 0),
+        ("llada_masked_lmh_T568_M128", 126464, 4096, 568, 128, 0),
+        ("llada_masked_lmh_T568_M256", 126464, 4096, 568, 256, 0),
+        ("dream_masked_lmh_T568_M32_m1", 152064, 3584, 568, 32, 1),
+        ("dream_masked_lmh_T568_M128_m1", 152064, 3584, 568, 128, 1),
+    ):
         try:
-            v_sz, k_sz = 126464, 4096
             bytes_rw = (v_sz * k_sz + m_masked * k_sz) * 2 + m_masked * 12
             flops = 2.0 * m_masked * v_sz * k_sz
             roof = roof_from_work(
@@ -756,7 +764,7 @@ def _bench_dlm_ops(hw: HardwareCeiling) -> list[dict[str, Any]]:
 
             def fn():
                 ops.dlm_masked_lm_head_argmax_conf(
-                    hidden, h_rows, f_idx, is_mask, lm_w, x0, conf, v_sz, 0
+                    hidden, h_rows, f_idx, is_mask, lm_w, x0, conf, v_sz, mode
                 )
 
             fn()
