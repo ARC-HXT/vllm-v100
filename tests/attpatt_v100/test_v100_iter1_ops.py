@@ -1758,7 +1758,7 @@ def test_v100_11_dlm_fused_lmh_and_bidir_v3_gpu():
     dev = torch.device("cuda")
     ops._reset_for_tests()
 
-    # 1) Fused dlm_masked_lm_head_argmax_conf across every device-gated regime
+    # 1) Unified 64x128x64 fused dlm_masked_lm_head_argmax_conf (tm-fastest & SWZ=8)
     for K, V, V_org in ((64, 512, 495), (256, 4096, 4079), (512, 2048, 2048)):
         lm_w = torch.randn(V, K, dtype=torch.float16, device=dev) * 0.08
         N = 300
@@ -1798,25 +1798,31 @@ def test_v100_11_dlm_fused_lmh_and_bidir_v3_gpu():
                         f"M={m_masked},mode={mode}"
                     )
 
-    # 1b) Exercise m_tiles > 8 (SWZ=8 CTA swizzle) with non-multiple-of-8 n_tiles
-    N_swz, M_swz, K_swz, V_swz, V_org_swz = 1152, 1050, 64, 1280, 1200
-    h_swz = torch.randn(N_swz, K_swz, dtype=torch.float16, device=dev) * 0.25
-    w_swz = torch.randn(V_swz, K_swz, dtype=torch.float16, device=dev) * 0.08
-    hr_swz = torch.arange(N_swz, dtype=torch.int64, device=dev)
-    fi_swz = torch.arange(N_swz, dtype=torch.int64, device=dev)
-    im_swz = torch.zeros(N_swz, dtype=torch.bool, device=dev)
-    im_swz[:M_swz] = True
-    for mode in (0, 1):
-        x0_s = torch.full((N_swz,), -1, dtype=torch.int64, device=dev)
-        cf_s = torch.full((N_swz,), -1.0, dtype=torch.float32, device=dev)
-        ops.dlm_masked_lm_head_argmax_conf(
-            h_swz, hr_swz, fi_swz, im_swz, w_swz, x0_s, cf_s, V_org_swz, mode
-        )
-        ref_l = h_swz[:M_swz].float() @ w_swz[:V_org_swz].float().T
-        rx0, rcf = dlm_score._argmax_conf_torch(ref_l, mode)
-        assert torch.equal(x0_s[:M_swz], rx0)
-        assert (cf_s[:M_swz] - rcf).abs().max().item() < 2e-3
-        assert (x0_s[M_swz:] == -1).all()
+    # 1b) Exercise m_tiles=8->9 transition (M=512/513) and SWZ=8 with K=128 (num_k=2)
+    #     and both n_tiles < 8 (cur_w < SWZ) and n_tiles > 8 (non-multiple-of-8).
+    for K_swz, V_swz, V_org_swz, m_list in (
+        (128, 512, 500, (512, 513)),
+        (128, 1280, 1200, (1050,)),
+    ):
+        N_swz = max(m_list) + 64
+        h_swz = torch.randn(N_swz, K_swz, dtype=torch.float16, device=dev) * 0.25
+        w_swz = torch.randn(V_swz, K_swz, dtype=torch.float16, device=dev) * 0.08
+        hr_swz = torch.arange(N_swz, dtype=torch.int64, device=dev)
+        fi_swz = torch.arange(N_swz, dtype=torch.int64, device=dev)
+        for M_swz in m_list:
+            im_swz = torch.zeros(N_swz, dtype=torch.bool, device=dev)
+            im_swz[:M_swz] = True
+            for mode in (0, 1):
+                x0_s = torch.full((N_swz,), -1, dtype=torch.int64, device=dev)
+                cf_s = torch.full((N_swz,), -1.0, dtype=torch.float32, device=dev)
+                ops.dlm_masked_lm_head_argmax_conf(
+                    h_swz, hr_swz, fi_swz, im_swz, w_swz, x0_s, cf_s, V_org_swz, mode
+                )
+                ref_l = h_swz[:M_swz].float() @ w_swz[:V_org_swz].float().T
+                rx0, rcf = dlm_score._argmax_conf_torch(ref_l, mode)
+                assert torch.equal(x0_s[:M_swz], rx0)
+                assert (cf_s[:M_swz] - rcf).abs().max().item() < 2e-3
+                assert (x0_s[M_swz:] == -1).all()
 
     # 2) Adversarial tie-breaking: intra-lane, intra-warp, inter-warp, inter-tile,
     #    padded V_org, all-invalid wn=1 tile boundary (V_org=128/129), and V_org=1.
@@ -1920,16 +1926,21 @@ def test_v100_11_dlm_fused_lmh_and_bidir_v3_gpu():
         )
         assert torch.equal(x0_cg, x0_e) and torch.equal(cf_cg, cf_e)
 
-    # 4) Bidirectional FlashAttention D=128 V3 (MHA & GQA, BM=64 & BM=128, varlen)
+    # 4) Bidirectional FlashAttention D=128 V3 (all 3 regimes: 64x64, 128x32, 64x32)
     scale = 1.0 / math.sqrt(128.0)
     for slens, hq, hkv in (
-        ([312], 32, 32),           # LLaDA BM=64 2-warp path
-        ([568], 32, 32),           # LLaDA BM=128 4-warp path (1.0 wave)
-        ([17, 50], 28, 4),         # Dream GQA-7 BM=64 2-warp path (max_m_eff=350)
-        ([0, 1, 15, 33], 28, 4),   # Dream GQA-7 mixed L=0/1/<=16/tail varlen
-        ([17, 129, 312], 28, 4),   # Dream GQA-7 BM=128 varlen flat L*gq packing
-        ([64, 568], 28, 4),        # Dream GQA-7 long varlen
-        ([45, 130], 16, 4),        # GQA-4 varlen
+        ([312], 32, 32),           # LLaDA 64x64 2-CTA/SM (ctas64=160)
+        ([568], 32, 32),           # LLaDA 128x32 2M 2-CTA/SM (ctas128=160)
+        ([568], 28, 4),            # Dream GQA-7 128x32 2M 2-CTA/SM (ctas128=128)
+        ([0, 1, 31, 145], 28, 4),  # Dream GQA-7 128x32 varlen (ctas128=128, L=0/1)
+        ([17, 50], 28, 4),         # Dream GQA-7 64x64 2-CTA/SM (ctas64=48)
+        ([64, 65], 16, 4),         # GQA-4 64x64 exact BN=64 & 1-col tail
+        ([0, 1, 15, 31], 28, 4),   # Dream GQA-7 64x32 3-CTA/SM (L<=32, L=0/1)
+        ([0, 1, 15, 33], 28, 4),   # Dream GQA-7 64x64 2-CTA/SM (L>32, L=0/1)
+        ([0, 1, 64, 129], 32, 32), # LLaDA MHA 64x32 3-CTA/SM (ctas64=384)
+        ([17, 129, 312], 28, 4),   # Dream GQA-7 64x32 3-CTA/SM varlen
+        ([64, 568], 28, 4),        # Dream GQA-7 64x32 3-CTA/SM long varlen
+        ([45, 130], 16, 4),        # GQA-4 64x64 2-CTA/SM varlen
     ):
         tot = sum(slens)
         qkv = (
