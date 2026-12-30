@@ -8,6 +8,7 @@
 #include <torch/all.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cfloat>
@@ -20,6 +21,28 @@ namespace attpatt_v100 {
 
 constexpr int ST_NT = 256;
 constexpr int ST_NW = ST_NT / 32;
+
+template <bool IS_BF16>
+using StElemT = typename std::conditional<IS_BF16, __nv_bfloat16, half>::type;
+
+template <bool IS_BF16>
+__device__ __forceinline__ float st_elem_to_f32(StElemT<IS_BF16> x) {
+  if constexpr (IS_BF16) {
+    return __bfloat162float(x);
+  } else {
+    return __half2float(x);
+  }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ float2 st_u32_to_f2(uint32_t u) {
+  if constexpr (IS_BF16) {
+    return make_float2(__uint_as_float(u << 16), __uint_as_float(u & 0xFFFF0000u));
+  } else {
+    half2 h = *reinterpret_cast<const half2*>(&u);
+    return __half22float2(h);
+  }
+}
 
 __device__ __forceinline__ bool kv_better(float va, int32_t ia, float vb, int32_t ib) {
   return (va > vb) || (va == vb && ia < ib);
@@ -185,8 +208,9 @@ __device__ __forceinline__ void push_batch_8(
 // ---------------------------------------------------------------------------
 // Ultra-Fast Pure-Register Greedy Split-V Argmax (K_CAP == 1, !WANT_LOGPROBS)
 // ---------------------------------------------------------------------------
+template <bool IS_BF16 = false>
 __global__ void __launch_bounds__(ST_NT, 4) sample_greedy_split_kernel(
-    const half* __restrict__ logits,
+    const StElemT<IS_BF16>* __restrict__ logits,
     int64_t logits_stride,
     const int32_t* __restrict__ idx_map,
     const float* __restrict__ rep_penalty,
@@ -216,7 +240,7 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_greedy_split_kernel(
 
   const int v_start = s * chunk_size;
   const int v_end = min(v_start + chunk_size, V);
-  const half* row_ptr = logits + static_cast<int64_t>(b) * logits_stride;
+  const StElemT<IS_BF16>* row_ptr = logits + static_cast<int64_t>(b) * logits_stride;
   const bool aligned_u4 = ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u);
   const uint32_t* prm_row =
       use_rep ? reinterpret_cast<const uint32_t*>(prompt_bin_mask + static_cast<int64_t>(req) * prompt_mask_stride) : nullptr;
@@ -229,13 +253,13 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_greedy_split_kernel(
   for (int v0 = v_start + tid * 8; v0 < v_end; v0 += ST_NT * 8) {
     if (v0 + 8 <= v_end && aligned_u4) {
       const uint4 raw_u4 = __ldg(reinterpret_cast<const uint4*>(row_ptr + v0));
-      const half2* h2 = reinterpret_cast<const half2*>(&raw_u4);
+      const uint32_t words[4] = {raw_u4.x, raw_u4.y, raw_u4.z, raw_u4.w};
       const uint32_t out_w = use_pen ? __ldg(out_row + (v0 >> 5)) : 0u;
       const uint32_t prm_w = use_rep ? __ldg(prm_row + (v0 >> 5)) : 0u;
       const int shift0 = v0 & 31;
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const float2 f2 = __half22float2(h2[i]);
+        const float2 f2 = st_u32_to_f2<IS_BF16>(words[i]);
         float vals[2] = {f2.x, f2.y};
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
@@ -259,7 +283,7 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_greedy_split_kernel(
       for (int e = 0; e < 8; ++e) {
         const int32_t id = v0 + e;
         if (id < v_end) {
-          float v = __half2float(__ldg(row_ptr + id));
+          float v = st_elem_to_f32<IS_BF16>(__ldg(row_ptr + id));
           if (use_pen) {
             const uint32_t bit = 1u << (shift0 + e);
             const bool in_out = (out_w & bit) != 0u;
@@ -329,9 +353,9 @@ __global__ void __launch_bounds__(64, 4) sample_greedy_combine_kernel(
 // Stage 1: Single-Pass Split-V FP16 Streaming Top-K + Penalties + Temp + Online LSE
 // Grid: (B, S), Block: 256 threads
 // ---------------------------------------------------------------------------
-template <int K_CAP, bool COMPUTE_LSE, bool TRACK_RAW_TOPK>
+template <int K_CAP, bool COMPUTE_LSE, bool TRACK_RAW_TOPK, bool IS_BF16 = false>
 __global__ void __launch_bounds__(ST_NT, 4) sample_topk_split_kernel(
-    const half* __restrict__ logits,
+    const StElemT<IS_BF16>* __restrict__ logits,
     int64_t logits_stride,
     const int32_t* __restrict__ idx_map,
     const float* __restrict__ temperature,
@@ -368,7 +392,7 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_split_kernel(
 
   const int v_start = s * chunk_size;
   const int v_end = min(v_start + chunk_size, V);
-  const half* row_ptr = logits + static_cast<int64_t>(b) * logits_stride;
+  const StElemT<IS_BF16>* row_ptr = logits + static_cast<int64_t>(b) * logits_stride;
   const bool aligned_u4 = ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u);
   const uint32_t* prm_row =
       use_rep ? reinterpret_cast<const uint32_t*>(prompt_bin_mask + static_cast<int64_t>(req) * prompt_mask_stride) : nullptr;
@@ -421,10 +445,10 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_split_kernel(
 
     if (v0 + 8 <= v_end && aligned_u4) {
       const uint4 raw_u4 = __ldg(reinterpret_cast<const uint4*>(row_ptr + v0));
-      const half2* h2 = reinterpret_cast<const half2*>(&raw_u4);
+      const uint32_t words[4] = {raw_u4.x, raw_u4.y, raw_u4.z, raw_u4.w};
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const float2 f2 = __half22float2(h2[i]);
+        const float2 f2 = st_u32_to_f2<IS_BF16>(words[i]);
         raw_a[2 * i] = f2.x;
         raw_a[2 * i + 1] = f2.y;
         id_a[2 * i] = v0 + 2 * i;
@@ -435,7 +459,7 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_split_kernel(
       for (int e = 0; e < 8; ++e) {
         const int idx = v0 + e;
         if (idx < v_end) {
-          raw_a[e] = __half2float(__ldg(row_ptr + idx));
+          raw_a[e] = st_elem_to_f32<IS_BF16>(__ldg(row_ptr + idx));
           id_a[e] = idx;
         } else {
           raw_a[e] = -INFINITY;
@@ -562,9 +586,9 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_split_kernel(
 // Stage 2: Combine S Splits + Min-P + Top-P + Bit-Exact Murmur3 Gumbel + Logprobs
 // Grid: (B,), Block: 256 threads
 // ---------------------------------------------------------------------------
-template <int K_CAP, bool WANT_LOGPROBS, bool COMPUTE_LSE, bool TRACK_RAW_TOPK, bool USE_FP64>
+template <int K_CAP, bool WANT_LOGPROBS, bool COMPUTE_LSE, bool TRACK_RAW_TOPK, bool USE_FP64, bool IS_BF16 = false>
 __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
-    const half* __restrict__ logits,
+    const StElemT<IS_BF16>* __restrict__ logits,
     int64_t logits_stride,
     const int32_t* __restrict__ idx_map,
     const int64_t* __restrict__ positions,
@@ -739,9 +763,9 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
         }
       }
 
-      const half* row_ptr = logits + static_cast<int64_t>(b) * logits_stride;
+      const StElemT<IS_BF16>* row_ptr = logits + static_cast<int64_t>(b) * logits_stride;
       const int32_t sid = s_sampled_id;
-      const float sampled_raw = __half2float(__ldg(row_ptr + sid));
+      const float sampled_raw = st_elem_to_f32<IS_BF16>(__ldg(row_ptr + sid));
       const int64_t lp_row = static_cast<int64_t>(b) * (1 + num_logprobs);
 
       lp_ids_out[lp_row] = static_cast<int64_t>(sid);
@@ -750,7 +774,7 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
       // Top-num_logprobs raw entries (from s_val/s_id when TRACK_RAW_TOPK, else raw values of proc top-K!)
       for (int j = 0; j < num_logprobs; ++j) {
         const int32_t rid = s_id[j];
-        const float rval = TRACK_RAW_TOPK ? s_val[j] : __half2float(__ldg(row_ptr + rid));
+        const float rval = TRACK_RAW_TOPK ? s_val[j] : st_elem_to_f32<IS_BF16>(__ldg(row_ptr + rid));
         lp_ids_out[lp_row + 1 + j] = static_cast<int64_t>(rid);
         lp_vals_out[lp_row + 1 + j] = COMPUTE_LSE ? static_cast<float>(static_cast<AccT>(rval) - lse) : rval;
       }
@@ -758,12 +782,12 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
       // Exact rank check: if sampled_raw > K_CAP-th raw value, ALL tokens >= sampled_raw are inside [0..K_CAP-1]!
       const float boundary_raw = TRACK_RAW_TOPK
                                      ? s_val[K_CAP - 1]
-                                     : ((s_id[K_CAP - 1] < V) ? __half2float(__ldg(row_ptr + s_id[K_CAP - 1])) : -INFINITY);
+                                     : ((s_id[K_CAP - 1] < V) ? st_elem_to_f32<IS_BF16>(__ldg(row_ptr + s_id[K_CAP - 1])) : -INFINITY);
       if (sampled_raw > boundary_raw) {
         int32_t rank_cnt = 0;
         for (int j = 0; j < K_CAP; ++j) {
           if (s_id[j] >= V) break;
-          const float rval = TRACK_RAW_TOPK ? s_val[j] : __half2float(__ldg(row_ptr + s_id[j]));
+          const float rval = TRACK_RAW_TOPK ? s_val[j] : st_elem_to_f32<IS_BF16>(__ldg(row_ptr + s_id[j]));
           if (rval >= sampled_raw) ++rank_cnt;
         }
         ranks_out[b] = static_cast<int64_t>(rank_cnt);
@@ -781,8 +805,9 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
 // Stage 3: Zero-Sync Conditional Exact Rank Fixup (exits immediately in ~2 us for 99.99% of rows!)
 // Grid: (B, S), Block: 256 threads
 // ---------------------------------------------------------------------------
+template <bool IS_BF16 = false>
 __global__ void __launch_bounds__(ST_NT, 4) sample_rank_fixup_kernel(
-    const half* __restrict__ logits,
+    const StElemT<IS_BF16>* __restrict__ logits,
     int64_t logits_stride,
     const int32_t* __restrict__ need_fixup,
     const float* __restrict__ sampled_raw,
@@ -798,7 +823,7 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_rank_fixup_kernel(
   const int v_end = min(v_start + chunk_size, V);
   if (v_start >= v_end) return;
 
-  const half* row_ptr = logits + static_cast<int64_t>(b) * logits_stride;
+  const StElemT<IS_BF16>* row_ptr = logits + static_cast<int64_t>(b) * logits_stride;
   const bool aligned_u4 = ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u);
   const float x = __ldg(sampled_raw + b);
 
@@ -806,17 +831,17 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_rank_fixup_kernel(
   for (int v0 = v_start + tid * 8; v0 < v_end; v0 += ST_NT * 8) {
     if (v0 + 8 <= v_end && aligned_u4) {
       const uint4 raw_u4 = __ldg(reinterpret_cast<const uint4*>(row_ptr + v0));
-      const half2* h2 = reinterpret_cast<const half2*>(&raw_u4);
+      const uint32_t words[4] = {raw_u4.x, raw_u4.y, raw_u4.z, raw_u4.w};
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const float2 f2 = __half22float2(h2[i]);
+        const float2 f2 = st_u32_to_f2<IS_BF16>(words[i]);
         cnt += (f2.x >= x) ? 1 : 0;
         cnt += (f2.y >= x) ? 1 : 0;
       }
     } else {
       for (int e = 0; e < 8; ++e) {
         const int idx = v0 + e;
-        if (idx < v_end && __half2float(__ldg(row_ptr + idx)) >= x) ++cnt;
+        if (idx < v_end && st_elem_to_f32<IS_BF16>(__ldg(row_ptr + idx)) >= x) ++cnt;
       }
     }
   }
@@ -841,9 +866,9 @@ static int32_t choose_vocab_splits(int32_t B, int32_t V) {
   return S;
 }
 
-template <int K_CAP, bool WANT_LOGPROBS, bool COMPUTE_LSE, bool TRACK_RAW_TOPK>
+template <int K_CAP, bool WANT_LOGPROBS, bool COMPUTE_LSE, bool TRACK_RAW_TOPK, bool IS_BF16>
 static void dispatch_fp64(
-    const half* logits_ptr, int64_t logits_stride,
+    const StElemT<IS_BF16>* logits_ptr, int64_t logits_stride,
     const int32_t* idx_map_ptr, const int64_t* pos_ptr,
     const float* temp_ptr, const int32_t* top_k_ptr, const float* top_p_ptr, const float* min_p_ptr,
     const int64_t* seeds_ptr, const float* rep_ptr, const float* pres_ptr,
@@ -856,20 +881,20 @@ static void dispatch_fp64(
     int32_t B, int32_t V, int32_t S, int32_t chunk_size, int32_t num_logprobs,
     bool use_fp64, cudaStream_t stream) {
   dim3 g1(B, S);
-  sample_topk_split_kernel<K_CAP, COMPUTE_LSE, TRACK_RAW_TOPK><<<g1, ST_NT, 0, stream>>>(
+  sample_topk_split_kernel<K_CAP, COMPUTE_LSE, TRACK_RAW_TOPK, IS_BF16><<<g1, ST_NT, 0, stream>>>(
       logits_ptr, logits_stride, idx_map_ptr, temp_ptr, rep_ptr, pres_ptr,
       prm_mask_ptr, prm_stride, out_mask_ptr, out_stride,
       part_pval, part_pid, part_rval, part_rid, part_m, part_l,
       V, chunk_size, S);
 
   if (use_fp64) {
-    sample_topk_combine_kernel<K_CAP, WANT_LOGPROBS, COMPUTE_LSE, TRACK_RAW_TOPK, true><<<B, ST_NT, 0, stream>>>(
+    sample_topk_combine_kernel<K_CAP, WANT_LOGPROBS, COMPUTE_LSE, TRACK_RAW_TOPK, true, IS_BF16><<<B, ST_NT, 0, stream>>>(
         logits_ptr, logits_stride, idx_map_ptr, pos_ptr, temp_ptr, top_k_ptr, top_p_ptr, min_p_ptr, seeds_ptr,
         part_pval, part_pid, part_rval, part_rid, part_m, part_l,
         sampled_ptr, lp_ids_ptr, lp_vals_ptr, ranks_ptr, need_fixup_ptr, sampled_raw_ptr,
         S, num_logprobs, V);
   } else {
-    sample_topk_combine_kernel<K_CAP, WANT_LOGPROBS, COMPUTE_LSE, TRACK_RAW_TOPK, false><<<B, ST_NT, 0, stream>>>(
+    sample_topk_combine_kernel<K_CAP, WANT_LOGPROBS, COMPUTE_LSE, TRACK_RAW_TOPK, false, IS_BF16><<<B, ST_NT, 0, stream>>>(
         logits_ptr, logits_stride, idx_map_ptr, pos_ptr, temp_ptr, top_k_ptr, top_p_ptr, min_p_ptr, seeds_ptr,
         part_pval, part_pid, part_rval, part_rid, part_m, part_l,
         sampled_ptr, lp_ids_ptr, lp_vals_ptr, ranks_ptr, need_fixup_ptr, sampled_raw_ptr,
@@ -877,12 +902,13 @@ static void dispatch_fp64(
   }
 
   if constexpr (WANT_LOGPROBS) {
-    sample_rank_fixup_kernel<<<g1, ST_NT, 0, stream>>>(
+    sample_rank_fixup_kernel<IS_BF16><<<g1, ST_NT, 0, stream>>>(
         logits_ptr, logits_stride, need_fixup_ptr, sampled_raw_ptr, ranks_ptr, V, chunk_size);
   }
 }
 
-void fused_sample_topk_fp16(
+template <bool IS_BF16>
+static void fused_sample_topk_impl(
     const at::Tensor& logits,
     const at::Tensor& idx_map,
     const at::Tensor& positions,
@@ -906,7 +932,8 @@ void fused_sample_topk_fp16(
     bool raw_logits_mode,
     bool has_penalties,
     bool use_fp64) {
-  TORCH_CHECK(logits.is_cuda() && logits.dtype() == torch::kFloat16 && logits.dim() == 2 && logits.stride(1) == 1);
+  const auto expect_dtype = IS_BF16 ? torch::kBFloat16 : torch::kFloat16;
+  TORCH_CHECK(logits.is_cuda() && logits.dtype() == expect_dtype && logits.dim() == 2 && logits.stride(1) == 1);
   const auto dev = logits.device();
   TORCH_CHECK(idx_map.is_cuda() && idx_map.device() == dev && idx_map.dtype() == torch::kInt32 && idx_map.is_contiguous());
   TORCH_CHECK(positions.is_cuda() && positions.device() == dev && positions.dtype() == torch::kInt64 && positions.is_contiguous());
@@ -921,13 +948,13 @@ void fused_sample_topk_fp16(
   TORCH_CHECK(output_bin_mask.is_cuda() && output_bin_mask.device() == dev && output_bin_mask.dtype() == torch::kInt32 && output_bin_mask.stride(-1) == 1);
   TORCH_CHECK(scratch_i32.is_cuda() && scratch_i32.device() == dev && scratch_i32.is_contiguous());
   TORCH_CHECK(sampled_out.is_cuda() && sampled_out.device() == dev && sampled_out.dtype() == torch::kInt64 && sampled_out.is_contiguous());
-  TORCH_CHECK(max_k >= 1 && max_k <= 64, "fused_sample_topk_fp16 supports 1 <= max_k <= 64");
+  TORCH_CHECK(max_k >= 1 && max_k <= 64, "fused_sample_topk supports 1 <= max_k <= 64");
   TORCH_CHECK(!want_logprobs || (num_logprobs >= 0 && num_logprobs <= 64));
 
   const int32_t B = static_cast<int32_t>(logits.size(0));
   const int32_t V = static_cast<int32_t>(logits.size(1));
   TORCH_CHECK(idx_map.numel() >= B && positions.numel() >= B && sampled_out.numel() >= B,
-              "fused_sample_topk_fp16 batch buffer length too small");
+              "fused_sample_topk batch buffer length too small");
   if (want_logprobs) {
     const int64_t lp_need = static_cast<int64_t>(B) * (1 + num_logprobs);
     TORCH_CHECK(lp_ids_out.is_cuda() && lp_ids_out.device() == dev && lp_ids_out.dtype() == torch::kInt64 &&
@@ -946,15 +973,11 @@ void fused_sample_topk_fp16(
   const bool track_raw = want_logprobs && has_penalties;
   const bool compute_lse = want_logprobs && (!raw_logits_mode);
 
-  // Scratch layout in 4-byte units (int32/float):
-  //   part_pval [B*S*K_CAP], part_pid [B*S*K_CAP],
-  //   part_rval [track_raw ? B*S*K_CAP : 0], part_rid [track_raw ? B*S*K_CAP : 0],
-  //   part_m [B*S], part_l [B*S], need_fixup [B], sampled_raw [B]
   const int64_t bs = static_cast<int64_t>(B) * S;
   const int64_t bsk = bs * K_CAP;
   const int64_t need_words = (track_raw ? 4 : 2) * bsk + 2 * bs + 2 * B + 16;
   TORCH_CHECK(scratch_i32.numel() >= need_words && scratch_i32.dtype() == torch::kInt32,
-              "fused_sample_topk_fp16 scratch too small: need ", need_words, ", got ", scratch_i32.numel());
+              "fused_sample_topk scratch too small: need ", need_words, ", got ", scratch_i32.numel());
 
   int32_t* base = scratch_i32.data_ptr<int32_t>();
   float* part_pval = reinterpret_cast<float*>(base);
@@ -968,7 +991,7 @@ void fused_sample_topk_fp16(
   int32_t* need_fixup_ptr = reinterpret_cast<int32_t*>(part_l + bs);
   float* sampled_raw_ptr = reinterpret_cast<float*>(need_fixup_ptr + B);
 
-  const half* logits_ptr = reinterpret_cast<const half*>(logits.data_ptr<at::Half>());
+  const StElemT<IS_BF16>* logits_ptr = reinterpret_cast<const StElemT<IS_BF16>*>(logits.data_ptr());
   const int64_t logits_stride = logits.stride(0);
   const int32_t* idx_map_ptr = idx_map.data_ptr<int32_t>();
   const int64_t* pos_ptr = positions.data_ptr<int64_t>();
@@ -992,10 +1015,9 @@ void fused_sample_topk_fp16(
   c10::DeviceGuard device_guard(dev);
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
 
-  // Ultra-fast pure-register greedy path (0 SMEM sorts, 80-90% HBM2!)
   if (max_k == 1 && !want_logprobs) {
     dim3 g1(B, S);
-    sample_greedy_split_kernel<<<g1, ST_NT, 0, stream>>>(
+    sample_greedy_split_kernel<IS_BF16><<<g1, ST_NT, 0, stream>>>(
         logits_ptr, logits_stride, idx_map_ptr, rep_ptr, pres_ptr,
         prm_mask_ptr, prm_stride, out_mask_ptr, out_stride,
         part_pval, part_pid, V, chunk_size, S);
@@ -1004,7 +1026,7 @@ void fused_sample_topk_fp16(
   }
 
 #define CALL_D(KVAL, WL, CL, TR)                                                                        \
-  dispatch_fp64<KVAL, WL, CL, TR>(                                                                      \
+  dispatch_fp64<KVAL, WL, CL, TR, IS_BF16>(                                                             \
       logits_ptr, logits_stride, idx_map_ptr, pos_ptr, temp_ptr, top_k_ptr, top_p_ptr, min_p_ptr,       \
       seeds_ptr, rep_ptr, pres_ptr, prm_mask_ptr, prm_stride, out_mask_ptr, out_stride,                 \
       part_pval, part_pid, part_rval, part_rid, part_m, part_l,                                         \
@@ -1033,6 +1055,68 @@ void fused_sample_topk_fp16(
     }
   }
 #undef CALL_D
+}
+
+void fused_sample_topk_fp16(
+    const at::Tensor& logits,
+    const at::Tensor& idx_map,
+    const at::Tensor& positions,
+    const at::Tensor& temperature,
+    const at::Tensor& top_k,
+    const at::Tensor& top_p,
+    const at::Tensor& min_p,
+    const at::Tensor& seeds,
+    const at::Tensor& rep_penalty,
+    const at::Tensor& pres_penalty,
+    const at::Tensor& prompt_bin_mask,
+    const at::Tensor& output_bin_mask,
+    at::Tensor& scratch_i32,
+    at::Tensor& sampled_out,
+    at::Tensor& lp_ids_out,
+    at::Tensor& lp_vals_out,
+    at::Tensor& ranks_out,
+    int64_t max_k,
+    int64_t num_logprobs,
+    bool want_logprobs,
+    bool raw_logits_mode,
+    bool has_penalties,
+    bool use_fp64) {
+  fused_sample_topk_impl<false>(
+      logits, idx_map, positions, temperature, top_k, top_p, min_p, seeds,
+      rep_penalty, pres_penalty, prompt_bin_mask, output_bin_mask, scratch_i32,
+      sampled_out, lp_ids_out, lp_vals_out, ranks_out,
+      max_k, num_logprobs, want_logprobs, raw_logits_mode, has_penalties, use_fp64);
+}
+
+void fused_sample_topk_bf16(
+    const at::Tensor& logits,
+    const at::Tensor& idx_map,
+    const at::Tensor& positions,
+    const at::Tensor& temperature,
+    const at::Tensor& top_k,
+    const at::Tensor& top_p,
+    const at::Tensor& min_p,
+    const at::Tensor& seeds,
+    const at::Tensor& rep_penalty,
+    const at::Tensor& pres_penalty,
+    const at::Tensor& prompt_bin_mask,
+    const at::Tensor& output_bin_mask,
+    at::Tensor& scratch_i32,
+    at::Tensor& sampled_out,
+    at::Tensor& lp_ids_out,
+    at::Tensor& lp_vals_out,
+    at::Tensor& ranks_out,
+    int64_t max_k,
+    int64_t num_logprobs,
+    bool want_logprobs,
+    bool raw_logits_mode,
+    bool has_penalties,
+    bool use_fp64) {
+  fused_sample_topk_impl<true>(
+      logits, idx_map, positions, temperature, top_k, top_p, min_p, seeds,
+      rep_penalty, pres_penalty, prompt_bin_mask, output_bin_mask, scratch_i32,
+      sampled_out, lp_ids_out, lp_vals_out, ranks_out,
+      max_k, num_logprobs, want_logprobs, raw_logits_mode, has_penalties, use_fp64);
 }
 
 }  // namespace attpatt_v100

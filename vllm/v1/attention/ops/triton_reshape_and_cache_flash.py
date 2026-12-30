@@ -25,7 +25,13 @@ def _is_supported_kv_cache_dtype(kv_cache_dtype: str) -> bool:
     if kv_cache_dtype.startswith("fp8"):
         return current_platform.has_device_capability(89) or current_platform.is_xpu()
     if kv_cache_dtype == "bfloat16":
-        return current_platform.has_device_capability(80) or current_platform.is_xpu()
+        if current_platform.has_device_capability(80) or current_platform.is_xpu():
+            return True
+        if current_platform.is_cuda():
+            from vllm.attpatt_v100.bf16 import v100_bf16_enabled
+
+            return v100_bf16_enabled(current_platform.get_device_capability())
+        return False
     return True
 
 

@@ -162,6 +162,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: bool = False
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
+    ATTPATT_V100_BF16: bool | None = None
     VLLM_ROCM_FP8_PADDING: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
@@ -1468,6 +1469,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # use rocm skinny gemms
     "VLLM_ROCM_USE_SKINNY_GEMM": lambda: (
         os.getenv("VLLM_ROCM_USE_SKINNY_GEMM", "True").lower() in ("true", "1")
+    ),
+    # Enable native BF16 execution on V100 (sm_70) via Volta FP16 Tensor Cores.
+    # Unset = default ON on sm_70 when BF16 ops are loaded; "0" rolls back to FP16.
+    "ATTPATT_V100_BF16": lambda: (
+        None
+        if os.environ.get("ATTPATT_V100_BF16") is None
+        else os.environ["ATTPATT_V100_BF16"].strip().lower()
+        not in ("0", "false", "no", "off")
     ),
     # Pad the fp8 weights to 256 bytes for ROCm
     "VLLM_ROCM_FP8_PADDING": lambda: bool(int(os.getenv("VLLM_ROCM_FP8_PADDING", "1"))),

@@ -18,7 +18,9 @@ set(ATTPATT_V100_OPS_SOURCES
   csrc/attpatt_v100/ops/v100_sw_prefill.cu
   csrc/attpatt_v100/ops/v100_prefill_gemm.cpp
   csrc/attpatt_v100/ops/v100_fused_norm_rope.cu
-  csrc/attpatt_v100/ops/v100_dlm_ops.cu)
+  csrc/attpatt_v100/ops/v100_dlm_ops.cu
+  csrc/attpatt_v100/ops/v100_bf16_linear.cu
+  third_party/volta-bf16/volta_bf16/core/kernels.cu)
 
 set_gencode_flags_for_srcs(
   SRCS "${ATTPATT_V100_OPS_SOURCES}"
@@ -34,14 +36,20 @@ define_extension_target(
   INCLUDE_DIRECTORIES
     ${CMAKE_CURRENT_LIST_DIR}/../../csrc
     ${CMAKE_CURRENT_LIST_DIR}/../../csrc/attpatt_v100/ops
+    ${CMAKE_CURRENT_LIST_DIR}/../../third_party/volta-bf16/volta_bf16/core
   USE_SABI 3
   WITH_SOABI)
 
 target_compile_definitions(_attpatt_v100_ops_C PRIVATE ATTPATT_V100_CMAKE_EXT=1)
+if(TARGET CUDA::cublas)
+  target_link_libraries(_attpatt_v100_ops_C PRIVATE CUDA::cublas)
+else()
+  target_link_libraries(_attpatt_v100_ops_C PRIVATE cublas)
+endif()
 if(TARGET CUDA::cublasLt)
   target_link_libraries(_attpatt_v100_ops_C PRIVATE CUDA::cublasLt)
 else()
   target_link_libraries(_attpatt_v100_ops_C PRIVATE cublasLt)
 endif()
 set_property(SOURCE ${ATTPATT_V100_OPS_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
-  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --expt-extended-lambda -O3>)
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --expt-extended-lambda --ftz=false --prec-div=true --prec-sqrt=true -O3>)

@@ -31,6 +31,7 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <atomic>
 #include <climits>
@@ -702,7 +703,8 @@ __global__ void __launch_bounds__(128, MIN_BLK) bidir_attn_d128_varlen_v3_kernel
 //    mode == 1: p1 - p2 = (1 - exp(m2 - m1)) / sum  (Dream topk_margin)
 //    Tie-break: lowest vocabulary index wins (matches PyTorch argmax).
 // ---------------------------------------------------------------------------
-template <bool IS_FP32, int MODE, bool MASKED_SCATTER>
+// DTYPE_KIND: 0 = FP32, 1 = FP16, 2 = BF16
+template <int DTYPE_KIND, int MODE, bool MASKED_SCATTER>
 __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
     const void* __restrict__ logits_v,
     int64_t* __restrict__ argmax_out,
@@ -742,7 +744,7 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
     }
   };
 
-  if constexpr (IS_FP32) {
+  if constexpr (DTYPE_KIND == 0) {
     const float* rptr = reinterpret_cast<const float*>(logits_v) + static_cast<int64_t>(row) * row_stride;
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(rptr) & 15u) == 0u);
     const int nvec = aligned16 ? (V >> 2) : 0;
@@ -788,13 +790,14 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
       push_val(__ldg(rptr + idx), idx);
     }
   } else {
-    const half* rptr = reinterpret_cast<const half*>(logits_v) + static_cast<int64_t>(row) * row_stride;
+    using Elem16 = typename std::conditional<DTYPE_KIND == 2, __nv_bfloat16, half>::type;
+    const Elem16* rptr = reinterpret_cast<const Elem16*>(logits_v) + static_cast<int64_t>(row) * row_stride;
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(rptr) & 15u) == 0u);
     const int nvec = aligned16 ? (V >> 3) : 0;
     const uint4* rvec = reinterpret_cast<const uint4*>(rptr);
     for (int vc = tid; vc < nvec; vc += 256) {
       const uint4 v = __ldg(rvec + vc);
-      const half2* h2 = reinterpret_cast<const half2*>(&v);
+      const uint32_t words[4] = {v.x, v.y, v.z, v.w};
       float vals[8];
       const int32_t base = vc << 3;
       float cmax = -INFINITY;
@@ -802,7 +805,13 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
       float cmax2 = -INFINITY;
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
-        const float2 f = __half22float2(h2[e]);
+        float2 f;
+        if constexpr (DTYPE_KIND == 2) {
+          f = make_float2(__uint_as_float(words[e] << 16), __uint_as_float(words[e] & 0xFFFF0000u));
+        } else {
+          half2 h2 = *reinterpret_cast<const half2*>(&words[e]);
+          f = __half22float2(h2);
+        }
         vals[2 * e] = f.x;
         vals[2 * e + 1] = f.y;
         if (f.x > -INFINITY) {
@@ -842,7 +851,10 @@ __global__ void __launch_bounds__(256, 4) dlm_argmax_conf_kernel(
       }
     }
     for (int idx = (nvec << 3) + tid; idx < V; idx += 256) {
-      push_val(__half2float(__ldg(rptr + idx)), idx);
+      const float x = (DTYPE_KIND == 2)
+                          ? __bfloat162float(__ldg(reinterpret_cast<const __nv_bfloat16*>(rptr) + idx))
+                          : __half2float(__ldg(reinterpret_cast<const half*>(rptr) + idx));
+      push_val(x, idx);
     }
   }
 
@@ -2418,7 +2430,9 @@ std::tuple<at::Tensor, at::Tensor> dlm_argmax_conf(
     const at::Tensor& logits,
     int64_t mode) {
   TORCH_CHECK(logits.is_cuda() && logits.dim() == 2 && logits.stride(1) == 1);
-  TORCH_CHECK(logits.dtype() == torch::kFloat32 || logits.dtype() == torch::kFloat16);
+  TORCH_CHECK(
+      logits.dtype() == torch::kFloat32 || logits.dtype() == torch::kFloat16 ||
+          logits.dtype() == torch::kBFloat16);
   TORCH_CHECK(mode == 0 || mode == 1, "dlm_argmax_conf mode must be 0 (p1) or 1 (topk_margin)");
 
   const int64_t N = logits.size(0);
@@ -2442,18 +2456,26 @@ std::tuple<at::Tensor, at::Tensor> dlm_argmax_conf(
 
   if (logits.dtype() == torch::kFloat32) {
     if (mode == 0) {
-      dlm_argmax_conf_kernel<true, 0, false><<<static_cast<uint32_t>(N), 256, 0, stream>>>(
+      dlm_argmax_conf_kernel<0, 0, false><<<static_cast<uint32_t>(N), 256, 0, stream>>>(
           lptr, aptr, cptr, nullptr, nullptr, row_stride, V);
     } else {
-      dlm_argmax_conf_kernel<true, 1, false><<<static_cast<uint32_t>(N), 256, 0, stream>>>(
+      dlm_argmax_conf_kernel<0, 1, false><<<static_cast<uint32_t>(N), 256, 0, stream>>>(
+          lptr, aptr, cptr, nullptr, nullptr, row_stride, V);
+    }
+  } else if (logits.dtype() == torch::kFloat16) {
+    if (mode == 0) {
+      dlm_argmax_conf_kernel<1, 0, false><<<static_cast<uint32_t>(N), 256, 0, stream>>>(
+          lptr, aptr, cptr, nullptr, nullptr, row_stride, V);
+    } else {
+      dlm_argmax_conf_kernel<1, 1, false><<<static_cast<uint32_t>(N), 256, 0, stream>>>(
           lptr, aptr, cptr, nullptr, nullptr, row_stride, V);
     }
   } else {
     if (mode == 0) {
-      dlm_argmax_conf_kernel<false, 0, false><<<static_cast<uint32_t>(N), 256, 0, stream>>>(
+      dlm_argmax_conf_kernel<2, 0, false><<<static_cast<uint32_t>(N), 256, 0, stream>>>(
           lptr, aptr, cptr, nullptr, nullptr, row_stride, V);
     } else {
-      dlm_argmax_conf_kernel<false, 1, false><<<static_cast<uint32_t>(N), 256, 0, stream>>>(
+      dlm_argmax_conf_kernel<2, 1, false><<<static_cast<uint32_t>(N), 256, 0, stream>>>(
           lptr, aptr, cptr, nullptr, nullptr, row_stride, V);
     }
   }

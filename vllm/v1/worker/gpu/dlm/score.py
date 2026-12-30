@@ -280,7 +280,7 @@ def dlm_argmax_conf(
     """Single-pass pure-FP32 lowest-index argmax + softmax confidence.
 
     Args:
-        logits: [N, V] float32 or float16 logits (not mutated).
+        logits: [N, V] float32, float16, or bfloat16 logits (not mutated).
         mode: 0 for p1 (LLaDA low_confidence / Dream maskgit_plus & origin),
               1 for p1 - p2 (Dream topk_margin).
 
@@ -288,7 +288,7 @@ def dlm_argmax_conf(
     if (
         logits.is_cuda
         and logits.ndim == 2
-        and logits.dtype in (torch.float32, torch.float16)
+        and logits.dtype in (torch.float32, torch.float16, torch.bfloat16)
     ):
         from vllm.attpatt_v100 import ops as _v100_ops
 
@@ -373,6 +373,8 @@ def dlm_masked_lm_head_argmax_conf(
     if not hidden_states.is_cuda or hidden_rows.numel() == 0:
         return False
     if os.environ.get("VLLM_DLM_MASKED_LM_HEAD", "1") == "0":
+        return False
+    if getattr(lm_head_weight, "_volta_bf16_packed", False):
         return False
 
     v, k = lm_head_weight.shape

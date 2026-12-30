@@ -14,6 +14,7 @@
 #include <torch/all.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -22,6 +23,7 @@
 #include <climits>
 #include <mutex>
 #include <stdint.h>
+#include <type_traits>
 #include <unordered_map>
 
 namespace attpatt_v100 {
@@ -109,16 +111,45 @@ __device__ __forceinline__ uint4 attn_ld_kv_u4(const uint4* p) {
   return __ldg(p);
 }
 
+template <bool IS_BF16>
+using AttnElemT = typename std::conditional<IS_BF16, __nv_bfloat16, half>::type;
+
+template <bool IS_BF16>
 __device__ __forceinline__ float2 attn_u32_to_f2(uint32_t u) {
-  half2 h = *reinterpret_cast<const half2*>(&u);
-  return __half22float2(h);
+  if constexpr (IS_BF16) {
+    return make_float2(__uint_as_float(u << 16), __uint_as_float(u & 0xFFFF0000u));
+  } else {
+    half2 h = *reinterpret_cast<const half2*>(&u);
+    return __half22float2(h);
+  }
 }
 
+template <bool IS_BF16>
+__device__ __forceinline__ AttnElemT<IS_BF16> attn_f32_to_elem(float v) {
+  if constexpr (IS_BF16) {
+    return __float2bfloat16_rn(v);
+  } else {
+    return __float2half_rn(v);
+  }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ uint32_t attn_f2_to_u32(float a, float b) {
+  if constexpr (IS_BF16) {
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&b2);
+  } else {
+    const half2 h2 = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h2);
+  }
+}
+
+template <bool IS_BF16>
 __device__ __forceinline__ float attn_dot_u4(uint4 a, uint4 b) {
-  const float2 a0 = attn_u32_to_f2(a.x), b0 = attn_u32_to_f2(b.x);
-  const float2 a1 = attn_u32_to_f2(a.y), b1 = attn_u32_to_f2(b.y);
-  const float2 a2 = attn_u32_to_f2(a.z), b2 = attn_u32_to_f2(b.z);
-  const float2 a3 = attn_u32_to_f2(a.w), b3 = attn_u32_to_f2(b.w);
+  const float2 a0 = attn_u32_to_f2<IS_BF16>(a.x), b0 = attn_u32_to_f2<IS_BF16>(b.x);
+  const float2 a1 = attn_u32_to_f2<IS_BF16>(a.y), b1 = attn_u32_to_f2<IS_BF16>(b.y);
+  const float2 a2 = attn_u32_to_f2<IS_BF16>(a.z), b2 = attn_u32_to_f2<IS_BF16>(b.z);
+  const float2 a3 = attn_u32_to_f2<IS_BF16>(a.w), b3 = attn_u32_to_f2<IS_BF16>(b.w);
   float s = fmaf(a0.x, b0.x, a0.y * b0.y);
   s = fmaf(a1.x, b1.x, fmaf(a1.y, b1.y, s));
   s = fmaf(a2.x, b2.x, fmaf(a2.y, b2.y, s));
@@ -506,15 +537,15 @@ __device__ __forceinline__ void attn_load_p(const float* pbuf, int t, float (&p)
 //     - Streaming ld.global.cs.v4.u32 on BOTH K and V (zero L2 cache thrashing!)
 //     - PLAN_MODE: 0 = meta work-list, 1 = B==1 inline plan, 2 = direct single-pass (nseg==1)
 // ---------------------------------------------------------------------------
-template <int D, int G, int NT, bool SOFTCAP, bool FUSE_COMBINE>
+template <int D, int G, int NT, bool SOFTCAP, bool FUSE_COMBINE, bool IS_BF16 = false>
 __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
-    half* __restrict__ out,
+    AttnElemT<IS_BF16>* __restrict__ out,
     float* __restrict__ tmp_out,
     float* __restrict__ max_logits,
     float* __restrict__ exp_sums,
-    const half* __restrict__ q,
-    const half* __restrict__ kc,
-    const half* __restrict__ vc,
+    const AttnElemT<IS_BF16>* __restrict__ q,
+    const AttnElemT<IS_BF16>* __restrict__ kc,
+    const AttnElemT<IS_BF16>* __restrict__ vc,
     const int32_t* __restrict__ bt,
     const int32_t* __restrict__ lens,
     const int32_t* __restrict__ meta,
@@ -656,8 +687,8 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
   }
 
   const int32_t* btrow = bt + b * s_bt;
-  const half* kc_h = kc + static_cast<int64_t>(h) * s_kh;
-  const half* vc_h = vc + static_cast<int64_t>(h) * s_vh;
+  const AttnElemT<IS_BF16>* kc_h = kc + static_cast<int64_t>(h) * s_kh;
+  const AttnElemT<IS_BF16>* vc_h = vc + static_cast<int64_t>(h) * s_vh;
 
   const int gl = tid & (ATTN_TG - 1);
   const int gi = tid / ATTN_TG;
@@ -709,8 +740,8 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
         for (int g = 0; g < G; ++g) {
           const uint4 q0 = qs_h[g][0][gl];
           const uint4 q1 = qs_h[g][1][gl];
-          a0[g] = attn_dot_u4(q0, r00) + attn_dot_u4(q1, r01);
-          a1[g] = attn_dot_u4(q0, r10) + attn_dot_u4(q1, r11);
+          a0[g] = attn_dot_u4<IS_BF16>(q0, r00) + attn_dot_u4<IS_BF16>(q1, r01);
+          a1[g] = attn_dot_u4<IS_BF16>(q0, r10) + attn_dot_u4<IS_BF16>(q1, r11);
         }
 #pragma unroll
         for (int mask = ATTN_TG / 2; mask; mask >>= 1) {
@@ -743,7 +774,7 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
         float a[G];
 #pragma unroll
         for (int g = 0; g < G; ++g) {
-          a[g] = attn_dot_u4(qs_h[g][0][gl], r00) + attn_dot_u4(qs_h[g][1][gl], r01);
+          a[g] = attn_dot_u4<IS_BF16>(qs_h[g][0][gl], r00) + attn_dot_u4<IS_BF16>(qs_h[g][1][gl], r01);
         }
 #pragma unroll
         for (int mask = ATTN_TG / 2; mask; mask >>= 1) {
@@ -779,7 +810,7 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
             const int kc_idx = b4 * 4 + k;
 #pragma unroll
             for (int g = 0; g < G; ++g) {
-              a[g] += attn_dot_u4(qs_h[g][kc_idx][gl], rv[k]);
+              a[g] += attn_dot_u4<IS_BF16>(qs_h[g][kc_idx][gl], rv[k]);
             }
           }
         }
@@ -874,10 +905,10 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
         if (t < nc) {
           float p[G];
           attn_load_p<G>(pbuf, t, p);
-          const float2 f0 = attn_u32_to_f2(v[u].x);
-          const float2 f1 = attn_u32_to_f2(v[u].y);
-          const float2 f2 = attn_u32_to_f2(v[u].z);
-          const float2 f3 = attn_u32_to_f2(v[u].w);
+          const float2 f0 = attn_u32_to_f2<IS_BF16>(v[u].x);
+          const float2 f1 = attn_u32_to_f2<IS_BF16>(v[u].y);
+          const float2 f2 = attn_u32_to_f2<IS_BF16>(v[u].z);
+          const float2 f3 = attn_u32_to_f2<IS_BF16>(v[u].w);
 #pragma unroll
           for (int g = 0; g < G; ++g) {
             acc[g][0] = fmaf(p[g], f0.x, acc[g][0]); acc[g][1] = fmaf(p[g], f0.y, acc[g][1]);
@@ -938,12 +969,12 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
           o1 += pbuf[(g * PR + pr) * D + d0 + 1];
         }
         const int qh = h * gq + g;
-        half* op = &out[b * s_o0 + qh * s_o1 + d0];
+        AttnElemT<IS_BF16>* op = &out[b * s_o0 + qh * s_o1 + d0];
         if (out_h2_aligned) {
-          *reinterpret_cast<half2*>(op) = __floats2half2_rn(o0 * inv, o1 * inv);
+          *reinterpret_cast<uint32_t*>(op) = attn_f2_to_u32<IS_BF16>(o0 * inv, o1 * inv);
         } else {
-          op[0] = __float2half_rn(o0 * inv);
-          op[1] = __float2half_rn(o1 * inv);
+          op[0] = attn_f32_to_elem<IS_BF16>(o0 * inv);
+          op[1] = attn_f32_to_elem<IS_BF16>(o1 * inv);
         }
       }
     } else {
@@ -988,12 +1019,12 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
             o0 += pbuf[pr * D + d2 * 2];
             o1 += pbuf[pr * D + d2 * 2 + 1];
           }
-          half* op = &out[b * s_o0 + qh * s_o1 + d2 * 2];
+          AttnElemT<IS_BF16>* op = &out[b * s_o0 + qh * s_o1 + d2 * 2];
           if (out_h2_aligned) {
-            *reinterpret_cast<half2*>(op) = __floats2half2_rn(o0 * inv, o1 * inv);
+            *reinterpret_cast<uint32_t*>(op) = attn_f2_to_u32<IS_BF16>(o0 * inv, o1 * inv);
           } else {
-            op[0] = __float2half_rn(o0 * inv);
-            op[1] = __float2half_rn(o1 * inv);
+            op[0] = attn_f32_to_elem<IS_BF16>(o0 * inv);
+            op[1] = attn_f32_to_elem<IS_BF16>(o1 * inv);
           }
         }
       } else {
@@ -1086,16 +1117,15 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
               acc_v[v].w = fmaf(w, fv.w, acc_v[v].w);
             }
           }
-          half* out_row = &out[b * s_o0 + qh * s_o1];
+          AttnElemT<IS_BF16>* out_row = &out[b * s_o0 + qh * s_o1];
           const bool out_u2_aligned = (reinterpret_cast<uintptr_t>(out_row) & 7) == 0;
           if (out_u2_aligned) {
             uint2* out_u2 = reinterpret_cast<uint2*>(out_row) + my_hw * D4_PW + lane;
 #pragma unroll
             for (int v = 0; v < VPL; ++v) {
               uint2 out2;
-              half2* h2 = reinterpret_cast<half2*>(&out2);
-              h2[0] = __floats2half2_rn(acc_v[v].x * inv_l, acc_v[v].y * inv_l);
-              h2[1] = __floats2half2_rn(acc_v[v].z * inv_l, acc_v[v].w * inv_l);
+              out2.x = attn_f2_to_u32<IS_BF16>(acc_v[v].x * inv_l, acc_v[v].y * inv_l);
+              out2.y = attn_f2_to_u32<IS_BF16>(acc_v[v].z * inv_l, acc_v[v].w * inv_l);
               out_u2[v * 32] = out2;
             }
           } else {
@@ -1103,10 +1133,10 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
 #pragma unroll
             for (int v = 0; v < VPL; ++v) {
               const int dc = col_base + v * 128;
-              out_row[dc] = __float2half_rn(acc_v[v].x * inv_l);
-              out_row[dc + 1] = __float2half_rn(acc_v[v].y * inv_l);
-              out_row[dc + 2] = __float2half_rn(acc_v[v].z * inv_l);
-              out_row[dc + 3] = __float2half_rn(acc_v[v].w * inv_l);
+              out_row[dc] = attn_f32_to_elem<IS_BF16>(acc_v[v].x * inv_l);
+              out_row[dc + 1] = attn_f32_to_elem<IS_BF16>(acc_v[v].y * inv_l);
+              out_row[dc + 2] = attn_f32_to_elem<IS_BF16>(acc_v[v].z * inv_l);
+              out_row[dc + 3] = attn_f32_to_elem<IS_BF16>(acc_v[v].w * inv_l);
             }
           }
         }
@@ -1120,15 +1150,15 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
 //     Drops G=8 register pressure from 182 -> ~120 regs (2x occupancy!) while sharing
 //     s_blk, s_off, and Volta L1 K/V cache lines across both 4-head groups.
 // ---------------------------------------------------------------------------
-template <int D, bool SOFTCAP>
+template <int D, bool SOFTCAP, bool IS_BF16 = false>
 __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
-    half* __restrict__ out,
+    AttnElemT<IS_BF16>* __restrict__ out,
     float* __restrict__ tmp_out,
     float* __restrict__ max_logits,
     float* __restrict__ exp_sums,
-    const half* __restrict__ q,
-    const half* __restrict__ kc,
-    const half* __restrict__ vc,
+    const AttnElemT<IS_BF16>* __restrict__ q,
+    const AttnElemT<IS_BF16>* __restrict__ kc,
+    const AttnElemT<IS_BF16>* __restrict__ vc,
     const int32_t* __restrict__ bt,
     const int32_t* __restrict__ lens,
     const int32_t* __restrict__ meta,
@@ -1264,8 +1294,8 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
   }
 
   const int32_t* btrow = bt + b * s_bt;
-  const half* kc_h = kc + static_cast<int64_t>(h) * s_kh;
-  const half* vc_h = vc + static_cast<int64_t>(h) * s_vh;
+  const AttnElemT<IS_BF16>* kc_h = kc + static_cast<int64_t>(h) * s_kh;
+  const AttnElemT<IS_BF16>* vc_h = vc + static_cast<int64_t>(h) * s_vh;
 
   const int gl = ltid & (ATTN_TG - 1);
   const int gi = ltid / ATTN_TG;
@@ -1317,8 +1347,8 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
         for (int g = 0; g < GH; ++g) {
           const uint4 q0 = qs_h[wg][g][0][gl];
           const uint4 q1 = qs_h[wg][g][1][gl];
-          a0[g] = attn_dot_u4(q0, r00) + attn_dot_u4(q1, r01);
-          a1[g] = attn_dot_u4(q0, r10) + attn_dot_u4(q1, r11);
+          a0[g] = attn_dot_u4<IS_BF16>(q0, r00) + attn_dot_u4<IS_BF16>(q1, r01);
+          a1[g] = attn_dot_u4<IS_BF16>(q0, r10) + attn_dot_u4<IS_BF16>(q1, r11);
         }
 #pragma unroll
         for (int mask = ATTN_TG / 2; mask; mask >>= 1) {
@@ -1351,7 +1381,7 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
         float a[GH];
 #pragma unroll
         for (int g = 0; g < GH; ++g) {
-          a[g] = attn_dot_u4(qs_h[wg][g][0][gl], r00) + attn_dot_u4(qs_h[wg][g][1][gl], r01);
+          a[g] = attn_dot_u4<IS_BF16>(qs_h[wg][g][0][gl], r00) + attn_dot_u4<IS_BF16>(qs_h[wg][g][1][gl], r01);
         }
 #pragma unroll
         for (int mask = ATTN_TG / 2; mask; mask >>= 1) {
@@ -1387,7 +1417,7 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
             const int kc_idx = b4 * 4 + k;
 #pragma unroll
             for (int g = 0; g < GH; ++g) {
-              a[g] += attn_dot_u4(qs_h[wg][g][kc_idx][gl], rv[k]);
+              a[g] += attn_dot_u4<IS_BF16>(qs_h[wg][g][kc_idx][gl], rv[k]);
             }
           }
         }
@@ -1481,15 +1511,16 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
         if (t < nc) {
           float p[GH];
           attn_load_p<GH>(pbuf[wg], t, p);
-          const half2* hv = reinterpret_cast<const half2*>(&v[u]);
+          const float2 f0 = attn_u32_to_f2<IS_BF16>(v[u].x);
+          const float2 f1 = attn_u32_to_f2<IS_BF16>(v[u].y);
+          const float2 f2 = attn_u32_to_f2<IS_BF16>(v[u].z);
+          const float2 f3 = attn_u32_to_f2<IS_BF16>(v[u].w);
 #pragma unroll
-          for (int e = 0; e < 4; ++e) {
-            const float2 f = __half22float2(hv[e]);
-#pragma unroll
-            for (int g = 0; g < GH; ++g) {
-              acc[g][2 * e] = fmaf(p[g], f.x, acc[g][2 * e]);
-              acc[g][2 * e + 1] = fmaf(p[g], f.y, acc[g][2 * e + 1]);
-            }
+          for (int g = 0; g < GH; ++g) {
+            acc[g][0] = fmaf(p[g], f0.x, acc[g][0]); acc[g][1] = fmaf(p[g], f0.y, acc[g][1]);
+            acc[g][2] = fmaf(p[g], f1.x, acc[g][2]); acc[g][3] = fmaf(p[g], f1.y, acc[g][3]);
+            acc[g][4] = fmaf(p[g], f2.x, acc[g][4]); acc[g][5] = fmaf(p[g], f2.y, acc[g][5]);
+            acc[g][6] = fmaf(p[g], f3.x, acc[g][6]); acc[g][7] = fmaf(p[g], f3.y, acc[g][7]);
           }
         }
       }
@@ -1534,7 +1565,7 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
 #pragma unroll
         for (int pr = 0; pr < PR; ++pr) o += pbuf[wg][pr * D + d];
         if (single) {
-          out[b * s_o0 + qh * s_o1 + d] = __float2half(o * inv);
+          out[b * s_o0 + qh * s_o1 + d] = attn_f32_to_elem<IS_BF16>(o * inv);
         } else {
           tmp_out[(static_cast<int64_t>(item) * nq + qh) * D + d] = o;
         }
@@ -1551,9 +1582,9 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
 // ---------------------------------------------------------------------------
 // 3. Turbo 1-Wave Segment-Parallel + Vectorized float2 Combine Kernel (128 threads, 3 syncs)
 // ---------------------------------------------------------------------------
-template <int D>
+template <int D, bool IS_BF16 = false>
 __global__ void __launch_bounds__(128, 4) attn_combine_parallel_kernel(
-    half* __restrict__ out,
+    AttnElemT<IS_BF16>* __restrict__ out,
     const float* __restrict__ tmp_out,
     const float* __restrict__ max_logits,
     const float* __restrict__ exp_sums,
@@ -1682,15 +1713,15 @@ __global__ void __launch_bounds__(128, 4) attn_combine_parallel_kernel(
     const float2 a3 = s_acc[3][lane];
     const float tx = ((a0.x + a1.x) + (a2.x + a3.x)) * inv_l;
     const float ty = ((a0.y + a1.y) + (a2.y + a3.y)) * inv_l;
-    *reinterpret_cast<half2*>(&out[b * s_o0 + qh * s_o1 + d_tile + lane * 2]) =
-        __floats2half2_rn(tx, ty);
+    *reinterpret_cast<uint32_t*>(&out[b * s_o0 + qh * s_o1 + d_tile + lane * 2]) =
+        attn_f2_to_u32<IS_BF16>(tx, ty);
   }
 }
 
-template <int D, int G>
+template <int D, int G, bool IS_BF16>
 static void dispatch_softcap_le4(
-    half* out, float* tmp_out, float* max_logits, float* exp_sums,
-    const half* q, const half* kc, const half* vc,
+    AttnElemT<IS_BF16>* out, float* tmp_out, float* max_logits, float* exp_sums,
+    const AttnElemT<IS_BF16>* q, const AttnElemT<IS_BF16>* kc, const AttnElemT<IS_BF16>* vc,
     const int32_t* bt, const int32_t* lens, const int32_t* meta,
     float scale, float softcap,
     int64_t s_q0, int64_t s_q1, int64_t s_o0, int64_t s_o1, int64_t s_bt,
@@ -1703,24 +1734,24 @@ static void dispatch_softcap_le4(
     if (B > 1) {
       if (fuse_combine) {
         if (softcap > 0.0f) {
-          attn_split_kernel<D, G, 256, true, true><<<grid, 256, 0, stream>>>(
+          attn_split_kernel<D, G, 256, true, true, IS_BF16><<<grid, 256, 0, stream>>>(
               out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
               s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
               page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, fused_locks);
         } else {
-          attn_split_kernel<D, G, 256, false, true><<<grid, 256, 0, stream>>>(
+          attn_split_kernel<D, G, 256, false, true, IS_BF16><<<grid, 256, 0, stream>>>(
               out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
               s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
               page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, fused_locks);
         }
       } else {
         if (softcap > 0.0f) {
-          attn_split_kernel<D, G, 256, true, false><<<grid, 256, 0, stream>>>(
+          attn_split_kernel<D, G, 256, true, false, IS_BF16><<<grid, 256, 0, stream>>>(
               out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
               s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
               page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, nullptr);
         } else {
-          attn_split_kernel<D, G, 256, false, false><<<grid, 256, 0, stream>>>(
+          attn_split_kernel<D, G, 256, false, false, IS_BF16><<<grid, 256, 0, stream>>>(
               out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
               s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
               page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, nullptr);
@@ -1731,24 +1762,24 @@ static void dispatch_softcap_le4(
   }
   if (fuse_combine) {
     if (softcap > 0.0f) {
-      attn_split_kernel<D, G, 128, true, true><<<grid, 128, 0, stream>>>(
+      attn_split_kernel<D, G, 128, true, true, IS_BF16><<<grid, 128, 0, stream>>>(
           out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
           s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
           page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, fused_locks);
     } else {
-      attn_split_kernel<D, G, 128, false, true><<<grid, 128, 0, stream>>>(
+      attn_split_kernel<D, G, 128, false, true, IS_BF16><<<grid, 128, 0, stream>>>(
           out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
           s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
           page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, fused_locks);
     }
   } else {
     if (softcap > 0.0f) {
-      attn_split_kernel<D, G, 128, true, false><<<grid, 128, 0, stream>>>(
+      attn_split_kernel<D, G, 128, true, false, IS_BF16><<<grid, 128, 0, stream>>>(
           out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
           s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
           page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, nullptr);
     } else {
-      attn_split_kernel<D, G, 128, false, false><<<grid, 128, 0, stream>>>(
+      attn_split_kernel<D, G, 128, false, false, IS_BF16><<<grid, 128, 0, stream>>>(
           out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
           s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
           page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode, nullptr);
@@ -1756,10 +1787,10 @@ static void dispatch_softcap_le4(
   }
 }
 
-template <int D>
+template <int D, bool IS_BF16>
 static void dispatch_g(
-    half* out, float* tmp_out, float* max_logits, float* exp_sums,
-    const half* q, const half* kc, const half* vc,
+    AttnElemT<IS_BF16>* out, float* tmp_out, float* max_logits, float* exp_sums,
+    const AttnElemT<IS_BF16>* q, const AttnElemT<IS_BF16>* kc, const AttnElemT<IS_BF16>* vc,
     const int32_t* bt, const int32_t* lens, const int32_t* meta,
     float scale, float softcap,
     int64_t s_q0, int64_t s_q1, int64_t s_o0, int64_t s_o1, int64_t s_bt,
@@ -1771,26 +1802,26 @@ static void dispatch_g(
                             (static_cast<int64_t>(B) * hkv <= ATTN_MAX_FUSED_LOCKS) &&
                             (fused_locks != nullptr);
   if (gq == 1) {
-    dispatch_softcap_le4<D, 1>(out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
+    dispatch_softcap_le4<D, 1, IS_BF16>(out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
                                s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
                                page, page_shift, page_rcp, window, gq, B, hkv, max_items, target, min_seg, plan_mode, fuse_combine, fused_locks, stream);
   } else if (gq == 2) {
-    dispatch_softcap_le4<D, 2>(out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
+    dispatch_softcap_le4<D, 2, IS_BF16>(out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
                                s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
                                page, page_shift, page_rcp, window, gq, B, hkv, max_items, target, min_seg, plan_mode, fuse_combine, fused_locks, stream);
   } else if (gq <= 4) {
-    dispatch_softcap_le4<D, 4>(out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
+    dispatch_softcap_le4<D, 4, IS_BF16>(out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
                                s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
                                page, page_shift, page_rcp, window, gq, B, hkv, max_items, target, min_seg, plan_mode, fuse_combine, fused_locks, stream);
   } else {
     dim3 grid(plan_mode == 2 ? B : max_items, hkv);
     if (softcap > 0.0f) {
-      attn_split_g8_kernel<D, true><<<grid, 256, 0, stream>>>(
+      attn_split_g8_kernel<D, true, IS_BF16><<<grid, 256, 0, stream>>>(
           out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
           s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
           page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode);
     } else {
-      attn_split_g8_kernel<D, false><<<grid, 256, 0, stream>>>(
+      attn_split_g8_kernel<D, false, IS_BF16><<<grid, 256, 0, stream>>>(
           out, tmp_out, max_logits, exp_sums, q, kc, vc, bt, lens, meta, scale, softcap,
           s_q0, s_q1, s_o0, s_o1, s_bt, s_kb, s_kp, s_kh, s_vb, s_vp, s_vh,
           page, page_shift, page_rcp, window, gq, B, target, min_seg, plan_mode);
@@ -1798,13 +1829,14 @@ static void dispatch_g(
   }
   if (plan_mode != 2 && !fuse_combine) {
     dim3 cgrid(B, hkv * gq, D / 64);
-    attn_combine_parallel_kernel<D><<<cgrid, 128, 0, stream>>>(
+    attn_combine_parallel_kernel<D, IS_BF16><<<cgrid, 128, 0, stream>>>(
         out, tmp_out, max_logits, exp_sums, lens, meta, s_o0, s_o1, hkv * gq,
         hkv, window, target, min_seg, B, plan_mode);
   }
 }
 
-at::Tensor decode_attn_fp16(
+template <bool IS_BF16>
+static at::Tensor decode_attn_impl(
     const at::Tensor& q,
     const at::Tensor& k_cache,
     const at::Tensor& v_cache,
@@ -1815,13 +1847,14 @@ at::Tensor decode_attn_fp16(
     double scale,
     int64_t window,
     double softcap) {
-  TORCH_CHECK(q.is_cuda() && q.dtype() == torch::kFloat16 && q.dim() == 3 && q.stride(2) == 1);
+  const auto expect_dtype = IS_BF16 ? torch::kBFloat16 : torch::kFloat16;
+  TORCH_CHECK(q.is_cuda() && q.dtype() == expect_dtype && q.dim() == 3 && q.stride(2) == 1);
   const auto dev = q.device();
-  TORCH_CHECK(k_cache.is_cuda() && k_cache.device() == dev && k_cache.dtype() == torch::kFloat16 &&
+  TORCH_CHECK(k_cache.is_cuda() && k_cache.device() == dev && k_cache.dtype() == expect_dtype &&
               k_cache.dim() == 4 && k_cache.stride(3) == 1);
-  TORCH_CHECK(v_cache.is_cuda() && v_cache.device() == dev && v_cache.dtype() == torch::kFloat16 &&
+  TORCH_CHECK(v_cache.is_cuda() && v_cache.device() == dev && v_cache.dtype() == expect_dtype &&
               v_cache.dim() == 4 && v_cache.stride(3) == 1);
-  TORCH_CHECK(out.is_cuda() && out.device() == dev && out.dtype() == torch::kFloat16 &&
+  TORCH_CHECK(out.is_cuda() && out.device() == dev && out.dtype() == expect_dtype &&
               out.dim() == 3 && out.stride(2) == 1);
   TORCH_CHECK(block_table.is_cuda() && block_table.device() == dev && block_table.dtype() == torch::kInt32 &&
               block_table.dim() == 2 && block_table.stride(1) == 1);
@@ -1833,38 +1866,22 @@ at::Tensor decode_attn_fp16(
   const int32_t D = static_cast<int32_t>(q.size(2));
   const int32_t page = static_cast<int32_t>(k_cache.size(1));
   const int32_t hkv = static_cast<int32_t>(k_cache.size(2));
-  TORCH_CHECK(D == 128 || D == 256 || D == 512, "decode_attn_fp16 supports D in {128, 256, 512}");
-  TORCH_CHECK(page > 0, "decode_attn_fp16 requires page > 0");
+  TORCH_CHECK(D == 128 || D == 256 || D == 512, "decode_attn supports D in {128, 256, 512}");
+  TORCH_CHECK(page > 0, "decode_attn requires page > 0");
   TORCH_CHECK(hkv > 0 && nq % hkv == 0, "nq must be divisible by hkv");
-  TORCH_CHECK(out.sizes() == q.sizes(), "decode_attn_fp16 out shape must match q");
+  TORCH_CHECK(out.sizes() == q.sizes(), "decode_attn out shape must match q");
   TORCH_CHECK(k_cache.size(3) == D && v_cache.size(0) == k_cache.size(0) &&
               v_cache.size(1) == page && v_cache.size(2) == hkv && v_cache.size(3) == D,
-              "decode_attn_fp16 k_cache/v_cache shape mismatch");
+              "decode_attn k_cache/v_cache shape mismatch");
   TORCH_CHECK(seq_lens.size(0) >= B && block_table.size(0) >= B,
-              "decode_attn_fp16 seq_lens/block_table batch size too small");
+              "decode_attn seq_lens/block_table batch size too small");
   if (B == 0) return out;
   const int32_t gq = nq / hkv;
-  TORCH_CHECK(gq >= 1 && gq <= 8, "decode_attn_fp16 supports G in 1..8");
+  TORCH_CHECK(gq >= 1 && gq <= 8, "decode_attn supports G in 1..8");
 
   const int64_t bh = static_cast<int64_t>(B) * hkv;
   const bool short_win = (window > 0 && window <= 1024);
 
-  // Plan mode V12 (verified 783-853 GB/s across Qwen3-8B, Qwen3.5-4B/9B, Gemma-4-E4B, L=2K..16K):
-  //   2 = direct single-pass (ZERO plan_kernel, ZERO combine_kernel, ZERO tmp_out HBM traffic!):
-  //       bh >= 256, OR bh >= 128 with D==512 or short_win.
-  //   1 = B == 1 inline plan: min_seg=16 for short_win, else 64.
-  //   3 = 2 <= B <= 64 inline plan (ZERO attn_plan_kernel launch! Saves 0.20-0.23 ms/step!).
-  //   0 = B > 64 multi-row adaptive plan kernel.
-  //   80-SM wave-aligned targets: 160 for D=512 (2 CTAs/SM), 320 for bh<=64 D<=256 (4 CTAs/SM).
-  // Plan mode V17:
-  //   - Zero-sync warp-level uniform fast-path for B <= 32 cuts plan overhead 8.6-12.4 us -> 0.02 us!
-  //   - ALL_G_EPI enabled for D <= 256 (2 syncs instead of 8 on D=256, 4 CTAs/SM with carveout=100!).
-  //   - Finer min_seg (12-48 for bh<=64, 192 for bh=128 D=256) hits 1.3x-2.0x on L=144 AND >=1.0x on L=2K!
-  // Plan mode V18 (bimodal-safe inline minimax):
-  //   - For B <= 64 and !short_win, stay in plan_mode=3 with target = min(1280, bh + extra)
-  //     so skewed/bimodal batches (e.g. 10x16K + 46x384 at B=56) get 160-320 extra split CTAs
-  //     (preventing 3x straggler collapse), while balanced high-bh batches short-circuit to
-  //     all_single=true in ~25 cycles with ZERO tmp_out and ZERO combine!
   const int32_t plan_mode =
       ((short_win && bh >= 128) || (B > 64 && (bh >= 256 || (bh >= 128 && D == 512))))
           ? 2
@@ -1927,13 +1944,13 @@ at::Tensor decode_attn_fp16(
         seq_lens.data_ptr<int32_t>(), B, static_cast<int32_t>(window), hkv, target, min_seg, meta);
   }
 
-  const half* q_ptr = reinterpret_cast<const half*>(q.data_ptr<at::Half>());
-  const half* k_ptr = reinterpret_cast<const half*>(k_cache.data_ptr<at::Half>());
-  const half* v_ptr = reinterpret_cast<const half*>(v_cache.data_ptr<at::Half>());
-  half* o_ptr = reinterpret_cast<half*>(out.data_ptr<at::Half>());
+  const AttnElemT<IS_BF16>* q_ptr = reinterpret_cast<const AttnElemT<IS_BF16>*>(q.data_ptr());
+  const AttnElemT<IS_BF16>* k_ptr = reinterpret_cast<const AttnElemT<IS_BF16>*>(k_cache.data_ptr());
+  const AttnElemT<IS_BF16>* v_ptr = reinterpret_cast<const AttnElemT<IS_BF16>*>(v_cache.data_ptr());
+  AttnElemT<IS_BF16>* o_ptr = reinterpret_cast<AttnElemT<IS_BF16>*>(out.data_ptr());
 
   if (D == 128) {
-    dispatch_g<128>(o_ptr, tmp_out, max_logits, exp_sums, q_ptr, k_ptr, v_ptr,
+    dispatch_g<128, IS_BF16>(o_ptr, tmp_out, max_logits, exp_sums, q_ptr, k_ptr, v_ptr,
                     block_table.data_ptr<int32_t>(), seq_lens.data_ptr<int32_t>(), meta,
                     static_cast<float>(scale), static_cast<float>(softcap),
                     q.stride(0), q.stride(1), out.stride(0), out.stride(1), block_table.stride(0),
@@ -1944,13 +1961,13 @@ at::Tensor decode_attn_fp16(
     static std::atomic<uint32_t> d256_carveout_mask{0};
     const uint32_t bit = (dev_idx >= 0 && dev_idx < 32) ? (1u << dev_idx) : 0u;
     if (bit && !(d256_carveout_mask.load(std::memory_order_relaxed) & bit)) {
-      cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, false, true, IS_BF16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, true, true, IS_BF16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, false, false, IS_BF16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, true, false, IS_BF16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       d256_carveout_mask.fetch_or(bit, std::memory_order_relaxed);
     }
-    dispatch_g<256>(o_ptr, tmp_out, max_logits, exp_sums, q_ptr, k_ptr, v_ptr,
+    dispatch_g<256, IS_BF16>(o_ptr, tmp_out, max_logits, exp_sums, q_ptr, k_ptr, v_ptr,
                     block_table.data_ptr<int32_t>(), seq_lens.data_ptr<int32_t>(), meta,
                     static_cast<float>(scale), static_cast<float>(softcap),
                     q.stride(0), q.stride(1), out.stride(0), out.stride(1), block_table.stride(0),
@@ -1958,7 +1975,7 @@ at::Tensor decode_attn_fp16(
                     v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
                     page, page_shift, page_rcp, static_cast<int32_t>(window), gq, B, hkv, max_items, target, min_seg, plan_mode, fused_locks, stream);
   } else {
-    dispatch_g<512>(o_ptr, tmp_out, max_logits, exp_sums, q_ptr, k_ptr, v_ptr,
+    dispatch_g<512, IS_BF16>(o_ptr, tmp_out, max_logits, exp_sums, q_ptr, k_ptr, v_ptr,
                     block_table.data_ptr<int32_t>(), seq_lens.data_ptr<int32_t>(), meta,
                     static_cast<float>(scale), static_cast<float>(softcap),
                     q.stride(0), q.stride(1), out.stride(0), out.stride(1), block_table.stride(0),
@@ -1969,17 +1986,46 @@ at::Tensor decode_attn_fp16(
   return out;
 }
 
+at::Tensor decode_attn_fp16(
+    const at::Tensor& q,
+    const at::Tensor& k_cache,
+    const at::Tensor& v_cache,
+    at::Tensor& out,
+    const at::Tensor& block_table,
+    const at::Tensor& seq_lens,
+    at::Tensor& scratch_f32,
+    double scale,
+    int64_t window,
+    double softcap) {
+  return decode_attn_impl<false>(
+      q, k_cache, v_cache, out, block_table, seq_lens, scratch_f32, scale, window, softcap);
+}
+
+at::Tensor decode_attn_bf16(
+    const at::Tensor& q,
+    const at::Tensor& k_cache,
+    const at::Tensor& v_cache,
+    at::Tensor& out,
+    const at::Tensor& block_table,
+    const at::Tensor& seq_lens,
+    at::Tensor& scratch_f32,
+    double scale,
+    int64_t window,
+    double softcap) {
+  return decode_attn_impl<true>(
+      q, k_cache, v_cache, out, block_table, seq_lens, scratch_f32, scale, window, softcap);
+}
+
 // ---------------------------------------------------------------------------
-// 4. Native SM70 Vectorized FP16 Reshape-and-Cache (replaces Triton JIT wrapper!)
+// 4. Native SM70 Vectorized 16-bit Reshape-and-Cache (FP16 & BF16 bitwise identical)
 //    Writes [K | V] contiguously into kv_cache[block, hkv, slot_off, 0..2*D-1].
 //    1 warp (32t) per (tok, hkv) pair, uint4 coalesced burst, 0 SMEM, 0/0 spills.
-//    Eliminates ~10 ms Python/Triton dispatch gap in PIECEWISE L=512 prefill!
 // ---------------------------------------------------------------------------
 template <typename SlotT>
-__global__ void __launch_bounds__(128, 8) reshape_and_cache_fp16_kernel(
-    const half* __restrict__ key,
-    const half* __restrict__ value,
-    half* __restrict__ kv_cache,
+__global__ void __launch_bounds__(128, 8) reshape_and_cache_16bit_kernel(
+    const uint16_t* __restrict__ key,
+    const uint16_t* __restrict__ value,
+    uint16_t* __restrict__ kv_cache,
     const SlotT* __restrict__ slot_mapping,
     int64_t s_k0, int64_t s_k1,
     int64_t s_v0, int64_t s_v1,
@@ -2019,16 +2065,17 @@ __global__ void __launch_bounds__(128, 8) reshape_and_cache_fp16_kernel(
   }
 }
 
-void reshape_and_cache_fp16(
+static void reshape_and_cache_16bit_impl(
     const at::Tensor& key,
     const at::Tensor& value,
     at::Tensor& kv_cache,
-    const at::Tensor& slot_mapping) {
-  TORCH_CHECK(key.is_cuda() && key.dtype() == torch::kFloat16 && key.dim() == 3 && key.stride(2) == 1);
+    const at::Tensor& slot_mapping,
+    at::ScalarType expect_dtype) {
+  TORCH_CHECK(key.is_cuda() && key.dtype() == expect_dtype && key.dim() == 3 && key.stride(2) == 1);
   const auto dev = key.device();
-  TORCH_CHECK(value.is_cuda() && value.device() == dev && value.dtype() == torch::kFloat16 &&
+  TORCH_CHECK(value.is_cuda() && value.device() == dev && value.dtype() == expect_dtype &&
               value.dim() == 3 && value.stride(2) == 1);
-  TORCH_CHECK(kv_cache.is_cuda() && kv_cache.device() == dev && kv_cache.dtype() == torch::kFloat16 &&
+  TORCH_CHECK(kv_cache.is_cuda() && kv_cache.device() == dev && kv_cache.dtype() == expect_dtype &&
               kv_cache.dim() == 4 && kv_cache.stride(3) == 1);
   TORCH_CHECK(slot_mapping.is_cuda() && slot_mapping.device() == dev && slot_mapping.is_contiguous() &&
               (slot_mapping.dtype() == torch::kInt64 || slot_mapping.dtype() == torch::kInt32));
@@ -2036,10 +2083,10 @@ void reshape_and_cache_fp16(
   const int32_t hkv = static_cast<int32_t>(key.size(1));
   const int32_t D = static_cast<int32_t>(key.size(2));
   const int32_t page = static_cast<int32_t>(kv_cache.size(2));
-  TORCH_CHECK(page > 0, "reshape_and_cache_fp16 requires page > 0");
+  TORCH_CHECK(page > 0, "reshape_and_cache requires page > 0");
   TORCH_CHECK(value.sizes() == key.sizes() && slot_mapping.numel() == num_tokens &&
               kv_cache.size(1) == hkv && kv_cache.size(3) >= 2 * D,
-              "reshape_and_cache_fp16 shape mismatch");
+              "reshape_and_cache shape mismatch");
   TORCH_CHECK((D & 7) == 0 && (key.stride(0) & 7) == 0 && (key.stride(1) & 7) == 0 &&
               (value.stride(0) & 7) == 0 && (value.stride(1) & 7) == 0 &&
               (kv_cache.stride(0) & 7) == 0 && (kv_cache.stride(1) & 7) == 0 && (kv_cache.stride(2) & 7) == 0);
@@ -2050,22 +2097,38 @@ void reshape_and_cache_fp16(
   const int32_t page_shift = ((page & (page - 1)) == 0) ? __builtin_ctz(page) : -1;
   const int32_t blocks = (num_tokens * hkv + 3) / 4;
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
-  const half* kp = reinterpret_cast<const half*>(key.data_ptr<at::Half>());
-  const half* vp = reinterpret_cast<const half*>(value.data_ptr<at::Half>());
-  half* cp = reinterpret_cast<half*>(kv_cache.data_ptr<at::Half>());
+  const uint16_t* kp = reinterpret_cast<const uint16_t*>(key.data_ptr());
+  const uint16_t* vp = reinterpret_cast<const uint16_t*>(value.data_ptr());
+  uint16_t* cp = reinterpret_cast<uint16_t*>(kv_cache.data_ptr());
   if (slot_mapping.dtype() == torch::kInt64) {
-    reshape_and_cache_fp16_kernel<int64_t><<<blocks, 128, 0, stream>>>(
+    reshape_and_cache_16bit_kernel<int64_t><<<blocks, 128, 0, stream>>>(
         kp, vp, cp, slot_mapping.data_ptr<int64_t>(),
         key.stride(0), key.stride(1), value.stride(0), value.stride(1),
         kv_cache.stride(0), kv_cache.stride(1), kv_cache.stride(2),
         num_tokens, hkv, D >> 3, page, page_shift, total_slots);
   } else {
-    reshape_and_cache_fp16_kernel<int32_t><<<blocks, 128, 0, stream>>>(
+    reshape_and_cache_16bit_kernel<int32_t><<<blocks, 128, 0, stream>>>(
         kp, vp, cp, slot_mapping.data_ptr<int32_t>(),
         key.stride(0), key.stride(1), value.stride(0), value.stride(1),
         kv_cache.stride(0), kv_cache.stride(1), kv_cache.stride(2),
         num_tokens, hkv, D >> 3, page, page_shift, total_slots);
   }
+}
+
+void reshape_and_cache_fp16(
+    const at::Tensor& key,
+    const at::Tensor& value,
+    at::Tensor& kv_cache,
+    const at::Tensor& slot_mapping) {
+  reshape_and_cache_16bit_impl(key, value, kv_cache, slot_mapping, torch::kFloat16);
+}
+
+void reshape_and_cache_bf16(
+    const at::Tensor& key,
+    const at::Tensor& value,
+    at::Tensor& kv_cache,
+    const at::Tensor& slot_mapping) {
+  reshape_and_cache_16bit_impl(key, value, kv_cache, slot_mapping, torch::kBFloat16);
 }
 
 }  // namespace attpatt_v100

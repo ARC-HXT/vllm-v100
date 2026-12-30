@@ -299,6 +299,12 @@ class CudaPlatformBase(Platform):
         if self.has_device_capability(80):
             # Ampere and Hopper or later NVIDIA GPUs.
             return [torch.bfloat16, torch.float16, torch.float32]
+        cap = self.get_device_capability()
+        if cap is not None:
+            from vllm.attpatt_v100.bf16 import v100_bf16_enabled
+
+            if v100_bf16_enabled(cap):
+                return [torch.bfloat16, torch.float16, torch.float32]
         if self.has_device_capability(60):
             # Pascal, Volta and Turing NVIDIA GPUs, BF16 is not supported
             return [torch.float16, torch.float32]
@@ -362,6 +368,28 @@ class CudaPlatformBase(Platform):
 
             return envs.VLLM_WSL2_ENABLE_PIN_MEMORY
         return True
+
+    @classmethod
+    def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
+        model_config = vllm_config.model_config
+        compilation_config = vllm_config.compilation_config
+        if (
+            model_config is not None
+            and model_config.dtype == torch.bfloat16
+            and compilation_config.backend in ("", "inductor")
+        ):
+            cap = cls.get_device_capability()
+            if cap is not None and cap == (7, 0):
+                from vllm.attpatt_v100.bf16 import v100_bf16_enabled
+
+                if v100_bf16_enabled(cap):
+                    logger.info_once(
+                        "Using eager compilation backend for native bfloat16 on "
+                        "V100 (sm_70) because TorchInductor skips bfloat16 on "
+                        "< sm_80; piecewise/full CUDA graphs and custom ops "
+                        "remain enabled."
+                    )
+                    compilation_config.backend = "eager"
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
@@ -680,6 +708,10 @@ class CudaPlatformBase(Platform):
         if dtype == torch.bfloat16:  # noqa: SIM102
             if not cls.has_device_capability(80):
                 capability = cls.get_device_capability()
+                from vllm.attpatt_v100.bf16 import v100_bf16_enabled
+
+                if v100_bf16_enabled(capability):
+                    return
                 gpu_name = cls.get_device_name()
 
                 if capability is None:

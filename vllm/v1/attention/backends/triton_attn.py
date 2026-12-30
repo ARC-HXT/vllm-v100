@@ -214,6 +214,28 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                                                           self.num_heads_kv, self.headdim):
                 _attpatt_v100_reserve(device, vllm_config.scheduler_config.max_num_seqs, hq,
                                       model_config.max_model_len, self.block_size, head_dim=hd, num_kv_heads=hkv)
+        if _attpatt_ops_mod is not None and device.type == "cuda":
+            from vllm.attpatt_v100.bf16 import v100_bf16_enabled
+
+            if (
+                v100_bf16_enabled()
+                and (
+                    kv_cache_spec.dtype == torch.bfloat16
+                    or model_config.dtype == torch.bfloat16
+                )
+                and self.headdim in _attpatt_ops_mod.CUDA_AOT_HEAD_DIMS
+                and self.num_heads_kv > 0
+                and self.num_heads_q % self.num_heads_kv == 0
+                and (self.num_heads_q // self.num_heads_kv)
+                in _attpatt_ops_mod.CUDA_AOT_MAX_GROUPS
+            ):
+                _attpatt_ops_mod.reserve_cuda_decode_scratch(
+                    device,
+                    vllm_config.scheduler_config.max_num_seqs,
+                    self.num_heads_q,
+                    head_dim=self.headdim,
+                    num_kv_heads=self.num_heads_kv,
+                )
 
         # Check if CUDA Graphs are enabled for decode
         self.decode_cudagraph_enabled = (
@@ -628,14 +650,18 @@ class TritonAttentionImpl(AttentionImpl):
                     f"on {dev} (compute capability {cap_str}); native FP8 (fp8e4nv) "
                     f"requires SM89+. Re-run with --kv-cache-dtype {suggested}."
                 )
-            if self.kv_cache_dtype == "bfloat16" and not (
-                current_platform.has_device_capability(80)
-            ):
-                raise ValueError(
-                    f"bfloat16 KV cache is not supported on {dev} (compute capability "
-                    f"{cap_str}); bfloat16 requires SM80+. Re-run with "
-                    f"--kv-cache-dtype float16."
-                )
+            if self.kv_cache_dtype == "bfloat16":
+                from vllm.attpatt_v100.bf16 import v100_bf16_enabled
+
+                if not (
+                    current_platform.has_device_capability(80)
+                    or v100_bf16_enabled(cap)
+                ):
+                    raise ValueError(
+                        f"bfloat16 KV cache is not supported on {dev} (compute capability "
+                        f"{cap_str}); bfloat16 requires SM80+. Re-run with "
+                        f"--kv-cache-dtype float16."
+                    )
         if logits_soft_cap is None:
             # In flash-attn, setting logits_soft_cap as 0 means no soft cap.
             logits_soft_cap = 0
@@ -682,11 +708,21 @@ class TritonAttentionImpl(AttentionImpl):
             self.use_td = td_override
         self._set_kv_ptr_range = current_platform.is_rocm()
         self._is_quantized_kv = is_quantized_kv_cache(self.kv_cache_dtype)
+        from vllm.attpatt_v100.bf16 import v100_bf16_enabled as _v100_bf16_enabled
+
+        self._use_sm70_bf16_decode = (
+            _attpatt_ops_mod is not None
+            and _v100_bf16_enabled()
+            and hasattr(torch.ops._attpatt_v100_ops, "decode_attn_bf16")
+        )
         self._use_sm70_kv_cache_update = (
             _attpatt_ops_mod is not None
             and not self._is_per_token_head_quant
             and not self._is_quantized_kv
-            and self.kv_cache_dtype in ("auto", "float16")
+            and (
+                self.kv_cache_dtype in ("auto", "float16")
+                or (self.kv_cache_dtype == "bfloat16" and self._use_sm70_bf16_decode)
+            )
             and (self.head_size & 7) == 0
             and _attpatt_ops_mod.reshape_and_cache_enabled()
         )
@@ -818,7 +854,81 @@ class TritonAttentionImpl(AttentionImpl):
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
         q_lo = 0
-        if _attpatt_v100_decode is not None and _attpatt_dispatch.call_ok(  # attpatt V100 decode / prefill patches
+        if (
+            self._use_sm70_bf16_decode
+            and key_cache.dtype == torch.bfloat16
+            and query.dtype == torch.bfloat16
+            and output.dtype == torch.bfloat16
+            and _attpatt_dispatch.call_ok(
+                kv_fp16=False,
+                kv_bf16=True,
+                output_scale=output_scale,
+                mm_prefix=mm_prefix_range_tensor,
+                rswa=attn_metadata.rswa_window,
+                chunk_lookback=self.chunk_lookback,
+            )
+        ):
+            bf16_route = self.__dict__.get("_attpatt_bf16_route")
+            if bf16_route is None:
+                dec_bf16 = _attpatt_dispatch.decode_ok(
+                    num_q_heads=query.shape[1],
+                    num_kv_heads=key_cache.shape[2],
+                    head_dim=query.shape[2],
+                    sliding_window=tuple(self.sliding_window),
+                    softcap=self.logits_soft_cap,
+                    alibi=self.alibi_slopes is not None,
+                    sinks=self.sinks is not None,
+                    decode_dims=_attpatt_ops_mod.CUDA_AOT_HEAD_DIMS,
+                    split_kernel=True,
+                    chunk_lookback=self.chunk_lookback,
+                    decode_groups=_attpatt_ops_mod.CUDA_AOT_MAX_GROUPS,
+                    decode_softcap=True,
+                )
+                win_toks = _attpatt_dispatch.window_tokens(tuple(self.sliding_window))
+                bf16_kw = {"window": win_toks} if win_toks else {}
+                if self.logits_soft_cap:
+                    bf16_kw["softcap"] = self.logits_soft_cap
+                bf16_route = self._attpatt_bf16_route = (dec_bf16, bf16_kw)
+            dec_bf16, bf16_kw = bf16_route
+            if dec_bf16 and max_seqlen_q == 1:
+                q_in = (
+                    query
+                    if num_actual_tokens == query.shape[0]
+                    else query[:num_actual_tokens]
+                )
+                o_in = (
+                    output
+                    if num_actual_tokens == output.shape[0]
+                    else output[:num_actual_tokens]
+                )
+                _attpatt_ops_mod.decode_attention_bf16(
+                    q_in,
+                    key_cache,
+                    value_cache,
+                    o_in,
+                    block_table,
+                    seqused_k,
+                    self.scale,
+                    **bf16_kw,
+                )
+                return output
+            nd = getattr(attn_metadata, "attpatt_num_decodes", 0)
+            if dec_bf16 and nd > 0:
+                _attpatt_ops_mod.decode_attention_bf16(
+                    query[:nd],
+                    key_cache,
+                    value_cache,
+                    output[:nd],
+                    block_table[:nd],
+                    seqused_k[:nd],
+                    self.scale,
+                    **bf16_kw,
+                )
+                q_lo = nd
+                cu_seqlens_q = cu_seqlens_q[nd:] - nd
+                seqused_k = seqused_k[nd:]
+                block_table = block_table[nd:]
+        elif _attpatt_v100_decode is not None and _attpatt_dispatch.call_ok(  # attpatt V100 decode / prefill patches
                 kv_fp16=key_cache.dtype == torch.float16, output_scale=output_scale,
                 mm_prefix=mm_prefix_range_tensor, rswa=attn_metadata.rswa_window,
                 chunk_lookback=self.chunk_lookback):
@@ -1188,14 +1298,16 @@ class TritonAttentionImpl(AttentionImpl):
                 kv_quant_mode=self._kv_quant_mode,
             )
             return
-        # Fast SM70 native CUDA FP16 KV-cache scatter (zero transpose/split/Triton overhead!)
+        # Fast SM70 native CUDA 16-bit KV-cache scatter (FP16 & BF16, zero Triton overhead!)
         if (
             self._use_sm70_kv_cache_update
             and key.is_cuda
             and _attpatt_ops_mod.is_sm70(key.device)
-            and key.dtype == torch.float16
-            and value.dtype == torch.float16
-            and kv_cache.dtype == torch.float16
+            and key.dtype == value.dtype == kv_cache.dtype
+            and (
+                key.dtype == torch.float16
+                or (key.dtype == torch.bfloat16 and self._use_sm70_bf16_decode)
+            )
             and slot_mapping.is_cuda
             and slot_mapping.is_contiguous()
         ):
@@ -1208,9 +1320,14 @@ class TritonAttentionImpl(AttentionImpl):
                 and cs3 == 1
                 and ((ks0 | ks1 | vs0 | vs1 | cs0 | cs1 | cs2) & 7) == 0
             ):
-                torch.ops._attpatt_v100_ops.reshape_and_cache_fp16(
-                    key, value, kv_cache, slot_mapping
-                )
+                if key.dtype == torch.bfloat16:
+                    torch.ops._attpatt_v100_ops.reshape_and_cache_bf16(
+                        key, value, kv_cache, slot_mapping
+                    )
+                else:
+                    torch.ops._attpatt_v100_ops.reshape_and_cache_fp16(
+                        key, value, kv_cache, slot_mapping
+                    )
                 return
         # For decoder and cross-attention, use KV cache as before.
         # (B, H, N, 2*hs) -> ((B, N, H, hs), (B, N, H, hs))

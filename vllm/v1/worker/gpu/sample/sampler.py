@@ -98,15 +98,19 @@ class Sampler:
             not return_sampling_mask and not use_fp64_gumbel and xpu_sampler_supported()
         )
         self._use_sm70_fused_sampler = False
+        self._use_sm70_fused_sampler_bf16 = False
         if not return_sampling_mask and device.type == "cuda":
             try:
                 from vllm.attpatt_v100 import ops as _v100_ops
 
-                self._use_sm70_fused_sampler = (
-                    _v100_ops.is_sm70(device) and _v100_ops.sample_topk_available()
-                )
+                if _v100_ops.is_sm70(device):
+                    self._use_sm70_fused_sampler = _v100_ops.sample_topk_available()
+                    self._use_sm70_fused_sampler_bf16 = _v100_ops.sample_topk_available(
+                        bf16=True
+                    )
             except Exception:
                 self._use_sm70_fused_sampler = False
+                self._use_sm70_fused_sampler_bf16 = False
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
@@ -289,7 +293,11 @@ class Sampler:
         if (
             self.trace_replay_state is not None
             or self._has_custom_logits_processors
-            or logits.dtype != torch.float16
+            or logits.dtype not in (torch.float16, torch.bfloat16)
+            or (
+                logits.dtype == torch.bfloat16
+                and not self._use_sm70_fused_sampler_bf16
+            )
             or not logits.is_cuda
             or logits.stride(1) != 1
             or logits.shape[0] != idx_mapping_np.shape[0]

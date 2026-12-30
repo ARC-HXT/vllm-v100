@@ -94,8 +94,8 @@ def prefill_ok(*, kind, head_dim, sliding_window, softcap, alibi, sinks, decode,
             and not sinks)
 
 
-def call_ok(*, kv_fp16, output_scale, mm_prefix, rswa, chunk_lookback=-1):
-    return (kv_fp16 and output_scale is None and mm_prefix is None and rswa is None
+def call_ok(*, kv_fp16, output_scale, mm_prefix, rswa, chunk_lookback=-1, kv_bf16=False):
+    return ((kv_fp16 or kv_bf16) and output_scale is None and mm_prefix is None and rswa is None
             and chunk_lookback == -1)
 
 

@@ -121,9 +121,12 @@ def available() -> bool:
                     ctypes.CDLL(p, mode=ctypes.RTLD_GLOBAL)
             try:
                 import nvidia.cublas as _nv_cublas
-                _lt_so = os.path.join(list(_nv_cublas.__path__)[0], "lib", "libcublasLt.so.12")
-                if os.path.exists(_lt_so):
-                    ctypes.CDLL(_lt_so, mode=ctypes.RTLD_GLOBAL)
+
+                _cublas_dir = os.path.join(list(_nv_cublas.__path__)[0], "lib")
+                for _cb_lib in ("libcublasLt.so.12", "libcublas.so.12"):
+                    _cb_so = os.path.join(_cublas_dir, _cb_lib)
+                    if os.path.exists(_cb_so):
+                        ctypes.CDLL(_cb_so, mode=ctypes.RTLD_GLOBAL)
             except Exception:  # noqa: BLE001
                 pass
             torch.ops.load_library(override)
@@ -138,9 +141,12 @@ def available() -> bool:
     try:
         try:
             import nvidia.cublas as _nv_cublas
-            _lt_so = os.path.join(list(_nv_cublas.__path__)[0], "lib", "libcublasLt.so.12")
-            if os.path.exists(_lt_so):
-                ctypes.CDLL(_lt_so, mode=ctypes.RTLD_GLOBAL)
+
+            _cublas_dir = os.path.join(list(_nv_cublas.__path__)[0], "lib")
+            for _cb_lib in ("libcublasLt.so.12", "libcublas.so.12"):
+                _cb_so = os.path.join(_cublas_dir, _cb_lib)
+                if os.path.exists(_cb_so):
+                    ctypes.CDLL(_cb_so, mode=ctypes.RTLD_GLOBAL)
         except Exception:  # noqa: BLE001
             pass
         import vllm._attpatt_v100_ops_C  # noqa: F401
@@ -280,14 +286,24 @@ def decode_attn_route(
     num_kv_heads: int,
     head_dim: int,
     split_impl: str = "auto",
+    is_bf16: bool = False,
 ) -> str:
-    """Returns 'cuda_aot' or 'triton' for split-KV decode attention.
-    Measured V100 crossover: hand-written CUDA AOT beats Triton on G <= 4 for D in {128, 256, 512}
-    (up to 1.41x faster, 98.3% HBM) AND on D == 512 for all G <= 8 (V15.1 beats Triton 1.06x-4.81x
-    across Gemma-4 31B/E4B shapes); Triton's Volta HMMA path wins on G >= 5 for D <= 256 or D < 128."""
+    """Returns 'cuda_aot', 'triton', or 'stock_triton' for split-KV decode attention.
+
+    For FP16 (`is_bf16=False`), hand-written CUDA AOT beats Triton on G <= 4 for
+    D in {128, 256, 512} AND on D == 512 for G <= 8; Triton's Volta HMMA path
+    wins on G >= 5 for D <= 256 or D < 128.
+    For BF16 (`is_bf16=True`), CUDA AOT (`decode_attn_bf16`) serves all D in
+    {128, 256, 512} and G in 1..8, while unsupported geometries return
+    'stock_triton' (avoiding the FP16-only `decode_attention_triton` kernel).
+    """
     if num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
-        return "triton"
+        return "stock_triton" if is_bf16 else "triton"
     g = num_q_heads // num_kv_heads
+    if is_bf16:
+        if head_dim in CUDA_AOT_HEAD_DIMS and g in CUDA_AOT_MAX_GROUPS:
+            return "cuda_aot"
+        return "stock_triton"
     if split_impl == "cuda_aot":
         if head_dim in CUDA_AOT_HEAD_DIMS and g in CUDA_AOT_MAX_GROUPS:
             return "cuda_aot"
@@ -520,35 +536,85 @@ def _load(head_dim: int = 128) -> None:
     available()
 
 
+def reserve_cuda_decode_scratch(
+    device,
+    max_rows: int,
+    num_q_heads: int,
+    head_dim: int = 128,
+    num_kv_heads: int | None = None,
+    exact: bool = False,
+) -> torch.Tensor:
+    """Reserve per-(device, stream) FP32 scratch for CUDA AOT decode (FP16 & BF16)."""
+    hkv = num_kv_heads or max(1, num_q_heads // 4)
+    need = decode_attn_scratch_floats(max_rows, num_q_heads, head_dim, hkv)
+    key, buf = _lookup_stream_buf(_attn_scratch_f32, device, need)
+    i = key[0]
+    if buf is None or (buf.numel() < need) or (exact and buf.numel() != need):
+        if key in _attn_locked:
+            raise RuntimeError(
+                "attpatt V100 CUDA decode scratch is captured by a CUDA graph "
+                "and cannot be reallocated"
+            )
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "attpatt V100 CUDA decode scratch: call reserve() before CUDA graph capture"
+            )
+        if buf is not None:
+            _retired.append(buf)
+        buf = torch.empty(need, dtype=torch.float32, device=torch.device("cuda", i))
+        _attn_scratch_f32[key] = buf
+        if (i, 0) not in _attn_scratch_f32 or _attn_scratch_f32[(i, 0)].numel() < need:
+            _attn_scratch_f32[(i, 0)] = buf
+        _log(
+            f"reserved CUDA decode scratch {need * 4 / 1e6:.1f} MB on cuda:{i} "
+            f"(up to {max_rows} rows x {num_q_heads} q heads x D={head_dim})"
+        )
+    return buf
+
+
 def reserve(device, max_rows, num_q_heads, max_tokens=None, page=None, exact=False, head_dim=128, num_kv_heads=None):
     """Reserve scratch for both CUDA AOT (G<=4) and Triton fallback (G>=5) before CUDA graph capture."""
     hkv = num_kv_heads or max(1, num_q_heads // 4)
     split_impl = os.environ.get("ATTPATT_V100_SPLIT_IMPL", "auto")
     route = decode_attn_route(num_q_heads=num_q_heads, num_kv_heads=hkv, head_dim=head_dim, split_impl=split_impl)
     if route == "cuda_aot" and available():
-        need = decode_attn_scratch_floats(max_rows, num_q_heads, head_dim, hkv)
-        key, buf = _lookup_stream_buf(_attn_scratch_f32, device, need)
-        i = key[0]
-        if buf is None or (buf.numel() < need) or (exact and buf.numel() != need):
-            if key in _attn_locked:
-                raise RuntimeError("attpatt V100 CUDA decode scratch is captured by a CUDA graph and cannot be reallocated")
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError("attpatt V100 CUDA decode scratch: call reserve() before CUDA graph capture")
-            if buf is not None:
-                _retired.append(buf)
-            buf = torch.empty(need, dtype=torch.float32, device=torch.device("cuda", i))
-            _attn_scratch_f32[key] = buf
-            if (i, 0) not in _attn_scratch_f32 or _attn_scratch_f32[(i, 0)].numel() < need:
-                _attn_scratch_f32[(i, 0)] = buf
-            _log(f"reserved CUDA decode scratch {need * 4 / 1e6:.1f} MB on cuda:{i} "
-                 f"(up to {max_rows} rows x {num_q_heads} q heads x D={head_dim})")
-        return buf
+        return reserve_cuda_decode_scratch(
+            device, max_rows, num_q_heads, head_dim=head_dim, num_kv_heads=hkv, exact=exact
+        )
     from vllm.attpatt_v100 import decode_attention_triton as dtri
     return dtri.reserve(device, max_rows, num_q_heads, max_tokens=max_tokens, page=page, exact=exact,
                         head_dim=head_dim, num_kv_heads=num_kv_heads)
 
 
+def decode_attention_bf16(
+    q, k_cache, v_cache, out, block_table, seq_lens, scale, window=0, softcap=0.0
+):
+    """SM70 native BF16 split-KV decode attention (zero scaling, FP32 softmax)."""
+    if _loaded is None:
+        available()
+    B, nq, D = q.shape
+    hkv = k_cache.shape[2]
+    need = decode_attn_scratch_floats(B, nq, D, hkv)
+    key, buf = _lookup_stream_buf(_attn_scratch_f32, q.device, need)
+    if buf is None or buf.numel() < need:
+        buf = reserve_cuda_decode_scratch(
+            q.device, max(B, 64), nq, head_dim=D, num_kv_heads=hkv
+        )
+    if torch.cuda.is_current_stream_capturing():
+        _attn_locked.add(key)
+    torch.ops._attpatt_v100_ops.decode_attn_bf16(
+        q, k_cache, v_cache, out, block_table, seq_lens, buf,
+        float(scale), int(window), float(softcap),
+    )
+    return out
+
+
 def decode_attention(q, k_cache, v_cache, out, block_table, seq_lens, scale, window=0, softcap=0.0):
+    if q.dtype == torch.bfloat16:
+        return decode_attention_bf16(
+            q, k_cache, v_cache, out, block_table, seq_lens, scale,
+            window=window, softcap=softcap,
+        )
     B, nq, D = q.shape
     hkv = k_cache.shape[2]
     split_impl = os.environ.get("ATTPATT_V100_SPLIT_IMPL", "auto")
@@ -569,11 +635,12 @@ def decode_attention(q, k_cache, v_cache, out, block_table, seq_lens, scale, win
                                  window=window, softcap=softcap)
 
 
-def sample_topk_available() -> bool:
+def sample_topk_available(*, bf16: bool = False) -> bool:
     """True when SM70 fused single-pass sampling+logprobs op is loaded and enabled."""
     if os.environ.get("ATTPATT_V100_FUSED_SAMPLE", "1") == "0":
         return False
-    return is_sm70() and available() and hasattr(torch.ops._attpatt_v100_ops, "fused_sample_topk_fp16")
+    op_name = "fused_sample_topk_bf16" if bf16 else "fused_sample_topk_fp16"
+    return is_sm70() and available() and hasattr(torch.ops._attpatt_v100_ops, op_name)
 
 
 def _get_sample_scratch(device, need_words: int) -> torch.Tensor:
@@ -643,7 +710,12 @@ def fused_sample_topk(
         lp_vals = logits.new_empty((1,), dtype=torch.float32)
         ranks = sampled
 
-    torch.ops._attpatt_v100_ops.fused_sample_topk_fp16(
+    sample_op = (
+        torch.ops._attpatt_v100_ops.fused_sample_topk_bf16
+        if logits.dtype == torch.bfloat16
+        else torch.ops._attpatt_v100_ops.fused_sample_topk_fp16
+    )
+    sample_op(
         logits,
         idx_map,
         positions,

@@ -3,10 +3,11 @@
 """Compile & link csrc/attpatt_v100/ops/*.{cu,cpp} into a standalone loadable sm_70 shared library
 (libattpatt_v100_ops.so) loadable via torch.ops.load_library(...) on V100 without local/remote nvcc.
 
-Enforces the sm_70 ptxas gate:
+Enforces the sm_70 ptxas & SASS gate:
 - 0 spill stores and 0 spill loads for every entry kernel
 - static shared memory <= 48 KiB
 - cuobjdump confirms sm_70 cubin is embedded
+- sass_audit confirms 0 STL and 0 LDL instructions when nvdisasm is available
 """
 import argparse
 import concurrent.futures as cf
@@ -61,6 +62,7 @@ def main():
     ap.add_argument("--src-dir", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--torch-include", required=True)
+    ap.add_argument("--volta-bf16-core", default=None)
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument("--lib-name", default="libattpatt_v100_ops.so")
     args = ap.parse_args()
@@ -69,10 +71,26 @@ def main():
     obj_dir = os.path.join(args.out_dir, "_obj")
     os.makedirs(obj_dir, exist_ok=True)
 
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    volta_core_dir = (
+        os.path.abspath(args.volta_bf16_core)
+        if args.volta_bf16_core
+        else os.path.join(repo_root, "third_party", "volta-bf16", "volta_bf16", "core")
+    )
+    volta_core_cu = os.path.join(volta_core_dir, "kernels.cu")
+    if not os.path.isfile(volta_core_cu):
+        print(
+            f"Missing volta-bf16 core source: {volta_core_cu} "
+            "(run: git submodule update --init third_party/volta-bf16)",
+            file=sys.stderr,
+        )
+        return 1
+
     cuda_home = os.environ.get("CUDA_HOME") or os.path.dirname(os.path.dirname(shutil.which("nvcc")))
     py_inc = sysconfig.get_paths()["include"]
     includes = [
         f"-I{args.src_dir}",
+        f"-I{volta_core_dir}",
         f"-I{args.torch_include}",
         f"-I{os.path.join(args.torch_include, 'torch', 'csrc', 'api', 'include')}",
         f"-I{cuda_home}/include",
@@ -89,22 +107,31 @@ def main():
     if not cu_files and not cpp_files:
         print(f"No source files in {args.src_dir}", file=sys.stderr)
         return 1
+    # Compile ONLY volta_bf16/core/kernels.cu (never volta_bf16/torch or sm75).
+    all_sources = [(p, os.path.basename(p)) for p in cu_files + cpp_files]
+    all_sources.append((volta_core_cu, "volta_bf16_core_kernels.cu"))
 
-    def compile_src(path):
-        base = os.path.basename(path)
-        obj = os.path.join(obj_dir, base + ".o")
+    def compile_src(item):
+        path, label = item
+        obj = os.path.join(obj_dir, label + ".o")
+        is_volta_core = os.path.abspath(path) == os.path.abspath(volta_core_cu)
         if path.endswith(".cu"):
+            inc_flags = [f"-I{volta_core_dir}", f"-I{cuda_home}/include"] if is_volta_core else includes
+            def_flags = [] if is_volta_core else common_defs
             cmd = [
                 "nvcc", "-c", path, "-o", obj,
                 "-std=c++20",
                 "-O3",
+                "--ftz=false",
+                "--prec-div=true",
+                "--prec-sqrt=true",
                 "--expt-relaxed-constexpr",
                 "--expt-extended-lambda",
                 "-gencode=arch=compute_70,code=sm_70",
                 "--compiler-options", "-fPIC,-O3",
                 "-Xptxas", "-v",
-                *common_defs,
-                *includes,
+                *def_flags,
+                *inc_flags,
             ]
         else:
             cmd = [
@@ -115,10 +142,10 @@ def main():
             ]
         r = subprocess.run(cmd, capture_output=True, text=True)
         log = r.stderr + r.stdout
-        return dict(src=base, obj=obj, rc=r.returncode, log=log, kernels=parse_ptxas(log))
+        return dict(src=label, obj=obj, rc=r.returncode, log=log, kernels=parse_ptxas(log))
 
     with cf.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        results = list(pool.map(compile_src, cu_files + cpp_files))
+        results = list(pool.map(compile_src, all_sources))
 
     failed = [r for r in results if r["rc"] != 0]
     for r in failed:
@@ -171,6 +198,8 @@ def main():
         "-gencode=arch=compute_70,code=sm_70",
         "-L" + os.path.join(cuda_home, "lib64"),
         "-lcudart",
+        "-lcublas",
+        "-lcublasLt",
         "-Xlinker", "--allow-shlib-undefined",
     ]
     lr = subprocess.run(link_cmd, capture_output=True, text=True)
@@ -185,6 +214,37 @@ def main():
         return 1
     with open(os.path.join(args.out_dir, "elf.txt"), "w") as f:
         f.write(elf.stdout)
+
+    # Run cuobjdump -sass 0-STL / 0-LDL audit via third_party/volta-bf16/tools/sass_audit.py
+    sass_audit_py = os.path.join(
+        repo_root, "third_party", "volta-bf16", "tools", "sass_audit.py"
+    )
+    nvdisasm = shutil.which("nvdisasm") or (
+        os.path.join(cuda_home, "bin", "nvdisasm")
+        if os.path.isfile(os.path.join(cuda_home, "bin", "nvdisasm"))
+        else None
+    )
+    if os.path.isfile(sass_audit_py) and nvdisasm:
+        env = os.environ.copy()
+        env["PATH"] = os.path.join(cuda_home, "bin") + os.pathsep + env.get("PATH", "")
+        sa = subprocess.run(
+            [sys.executable, sass_audit_py, "--binary", so_path, "--require-arch", "sm_70"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        with open(os.path.join(args.out_dir, "sass-audit.txt"), "w") as f:
+            f.write(sa.stdout + sa.stderr)
+        print(sa.stdout, end="")
+        if sa.returncode != 0:
+            print(f"SASS AUDIT FAILED:\n{sa.stderr}\n{sa.stdout}", file=sys.stderr)
+            return 1
+    else:
+        print(
+            f"NOTE: skipping sass_audit (script={os.path.isfile(sass_audit_py)}, "
+            f"nvdisasm={nvdisasm})",
+            file=sys.stderr,
+        )
 
     # Record SHA256 and clean temp objects
     with open(so_path, "rb") as f:

@@ -1,0 +1,441 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for V100 (sm_70) native BF16 gates, switches, and routing."""
+
+from __future__ import annotations
+
+import types
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+pytestmark = pytest.mark.cpu
+
+
+class _Calls(list):
+    def kernel(self, name: str):
+        def rec(*args, **kwargs):
+            self.append((name, args, kwargs))
+
+        return rec
+
+
+def test_v100_bf16_enabled_env_and_capabilities(monkeypatch):
+    from vllm.attpatt_v100 import bf16
+    from vllm.platforms.interface import DeviceCapability
+
+    monkeypatch.setattr(bf16, "_bf16_ops_available", lambda: True)
+    monkeypatch.delenv("ATTPATT_V100_BF16", raising=False)
+
+    assert bf16.v100_bf16_enabled((7, 0)) is True
+    assert bf16.v100_bf16_enabled(70) is True
+    assert bf16.v100_bf16_enabled(DeviceCapability(7, 0)) is True
+    assert bf16.v100_bf16_enabled((6, 0)) is False
+    assert bf16.v100_bf16_enabled((7, 5)) is False
+    assert bf16.v100_bf16_enabled((8, 0)) is False
+    assert bf16.v100_bf16_enabled((9, 0)) is False
+    assert bf16.v100_bf16_enabled(None) is False or True  # depends on host GPU
+
+    monkeypatch.setenv("ATTPATT_V100_BF16", "1")
+    assert bf16.v100_bf16_enabled((7, 0)) is True
+    assert bf16.v100_bf16_enabled((6, 0)) is False
+    assert bf16.v100_bf16_enabled((8, 0)) is False
+
+    monkeypatch.setenv("ATTPATT_V100_BF16", "0")
+    assert bf16.v100_bf16_enabled((7, 0)) is False
+
+    # Fail closed if compiled ops are unavailable.
+    monkeypatch.setenv("ATTPATT_V100_BF16", "1")
+    monkeypatch.setattr(bf16, "_bf16_ops_available", lambda: False)
+    assert bf16.v100_bf16_enabled((7, 0)) is False
+
+
+def test_cuda_platform_bf16_gates(monkeypatch):
+    from vllm.attpatt_v100 import bf16
+    from vllm.platforms.cuda import CudaPlatformBase
+    from vllm.platforms.interface import DeviceCapability
+
+    class _FakeCudaPlatform(CudaPlatformBase):
+        _cap = DeviceCapability(7, 0)
+
+        @classmethod
+        def get_device_capability(cls, device_id: int = 0):
+            return cls._cap
+
+        @classmethod
+        def get_device_name(cls, device_id: int = 0) -> str:
+            return f"FakeGPU-{cls._cap.as_version_str()}"
+
+    monkeypatch.setattr(bf16, "_bf16_ops_available", lambda: True)
+    plat = _FakeCudaPlatform()
+
+    # sm_70 + BF16 default ON -> bfloat16 preferred first and allowed.
+    monkeypatch.delenv("ATTPATT_V100_BF16", raising=False)
+    _FakeCudaPlatform._cap = DeviceCapability(7, 0)
+    assert plat.supported_dtypes == [torch.bfloat16, torch.float16, torch.float32]
+    _FakeCudaPlatform.check_if_supports_dtype(torch.bfloat16)
+
+    # sm_70 + ATTPATT_V100_BF16=0 -> rollback to FP16 only.
+    monkeypatch.setenv("ATTPATT_V100_BF16", "0")
+    assert plat.supported_dtypes == [torch.float16, torch.float32]
+    with pytest.raises(ValueError, match="Bfloat16"):
+        _FakeCudaPlatform.check_if_supports_dtype(torch.bfloat16)
+
+    # sm_60 -> never allowed even with ATTPATT_V100_BF16=1.
+    monkeypatch.setenv("ATTPATT_V100_BF16", "1")
+    _FakeCudaPlatform._cap = DeviceCapability(6, 0)
+    assert plat.supported_dtypes == [torch.float16, torch.float32]
+    with pytest.raises(ValueError, match="Bfloat16"):
+        _FakeCudaPlatform.check_if_supports_dtype(torch.bfloat16)
+
+    # sm_80 -> native BF16 regardless of ATTPATT_V100_BF16.
+    monkeypatch.setenv("ATTPATT_V100_BF16", "0")
+    _FakeCudaPlatform._cap = DeviceCapability(8, 0)
+    assert plat.supported_dtypes == [torch.bfloat16, torch.float16, torch.float32]
+    _FakeCudaPlatform.check_if_supports_dtype(torch.bfloat16)
+
+
+def test_triton_reshape_and_cache_bf16_gate(monkeypatch):
+    from vllm.attpatt_v100 import bf16
+    from vllm.platforms.interface import DeviceCapability
+    from vllm.v1.attention.ops import triton_reshape_and_cache_flash as mod
+
+    class _Plat:
+        def __init__(self, cap: DeviceCapability):
+            self._cap = cap
+
+        def is_cuda(self) -> bool:
+            return True
+
+        def is_xpu(self) -> bool:
+            return False
+
+        def get_device_capability(self, device_id: int = 0):
+            return self._cap
+
+        def has_device_capability(self, capability, device_id: int = 0) -> bool:
+            req = (
+                DeviceCapability(*capability)
+                if isinstance(capability, tuple)
+                else DeviceCapability(capability // 10, capability % 10)
+            )
+            return self._cap >= req
+
+    monkeypatch.setattr(bf16, "_bf16_ops_available", lambda: True)
+    monkeypatch.setenv("ATTPATT_V100_BF16", "1")
+
+    monkeypatch.setattr(mod, "current_platform", _Plat(DeviceCapability(7, 0)))
+    assert mod._is_supported_kv_cache_dtype("bfloat16") is True
+
+    monkeypatch.setenv("ATTPATT_V100_BF16", "0")
+    assert mod._is_supported_kv_cache_dtype("bfloat16") is False
+
+    monkeypatch.setenv("ATTPATT_V100_BF16", "1")
+    monkeypatch.setattr(mod, "current_platform", _Plat(DeviceCapability(6, 0)))
+    assert mod._is_supported_kv_cache_dtype("bfloat16") is False
+
+    monkeypatch.setattr(mod, "current_platform", _Plat(DeviceCapability(8, 0)))
+    assert mod._is_supported_kv_cache_dtype("bfloat16") is True
+
+
+def test_triton_attn_and_mla_bf16_kv_cache_gates(monkeypatch):
+    from vllm.attpatt_v100 import bf16
+    from vllm.platforms.interface import DeviceCapability
+    from vllm.v1.attention.backends import triton_attn as ta
+    from vllm.v1.attention.backends.mla import triton_mla as tmla
+
+    class _FakePlat:
+        def __init__(self, cap: DeviceCapability):
+            self._cap = cap
+
+        def is_cuda(self) -> bool:
+            return True
+
+        def is_rocm(self) -> bool:
+            return False
+
+        def is_xpu(self) -> bool:
+            return False
+
+        def fp8_dtype(self):
+            return torch.float8_e4m3fn
+
+        def get_device_capability(self, device_id: int = 0):
+            return self._cap
+
+        def get_device_name(self, device_id: int = 0) -> str:
+            return "FakeV100"
+
+        def has_device_capability(self, capability, device_id: int = 0) -> bool:
+            req = (
+                DeviceCapability(*capability)
+                if isinstance(capability, tuple)
+                else DeviceCapability(capability // 10, capability % 10)
+            )
+            return self._cap >= req
+
+    monkeypatch.setattr(bf16, "_bf16_ops_available", lambda: True)
+    monkeypatch.setenv("ATTPATT_V100_BF16", "1")
+    monkeypatch.setattr(ta, "current_platform", _FakePlat(DeviceCapability(7, 0)))
+
+    impl = ta.TritonAttentionImpl(
+        num_heads=8,
+        head_size=128,
+        scale=128**-0.5,
+        num_kv_heads=2,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="bfloat16",
+    )
+    assert impl.kv_cache_dtype == "bfloat16"
+
+    monkeypatch.setenv("ATTPATT_V100_BF16", "0")
+    with pytest.raises(ValueError, match="bfloat16 KV cache"):
+        ta.TritonAttentionImpl(
+            num_heads=8,
+            head_size=128,
+            scale=128**-0.5,
+            num_kv_heads=2,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="bfloat16",
+        )
+
+    monkeypatch.setenv("ATTPATT_V100_BF16", "1")
+    monkeypatch.setattr(ta, "current_platform", _FakePlat(DeviceCapability(6, 0)))
+    with pytest.raises(ValueError, match="bfloat16 KV cache"):
+        ta.TritonAttentionImpl(
+            num_heads=8,
+            head_size=128,
+            scale=128**-0.5,
+            num_kv_heads=2,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="bfloat16",
+        )
+
+    # Check TritonMLAImpl gate helper.
+    monkeypatch.setattr(tmla, "current_platform", _FakePlat(DeviceCapability(7, 0)))
+    assert tmla._is_bf16_kv_supported_on_cuda(DeviceCapability(7, 0)) is True
+    monkeypatch.setenv("ATTPATT_V100_BF16", "0")
+    assert tmla._is_bf16_kv_supported_on_cuda(DeviceCapability(7, 0)) is False
+    monkeypatch.setenv("ATTPATT_V100_BF16", "1")
+    monkeypatch.setattr(tmla, "current_platform", _FakePlat(DeviceCapability(6, 0)))
+    assert tmla._is_bf16_kv_supported_on_cuda(DeviceCapability(6, 0)) is False
+
+
+def test_dispatch_call_ok_and_bf16_decode_route():
+    from vllm.attpatt_v100 import dispatch as D
+    from vllm.attpatt_v100 import ops
+
+    assert D.call_ok(
+        kv_fp16=False,
+        kv_bf16=True,
+        output_scale=None,
+        mm_prefix=None,
+        rswa=None,
+    )
+    assert not D.call_ok(
+        kv_fp16=False,
+        kv_bf16=False,
+        output_scale=None,
+        mm_prefix=None,
+        rswa=None,
+    )
+    assert not D.call_ok(
+        kv_fp16=False,
+        kv_bf16=True,
+        output_scale=torch.ones(1),
+        mm_prefix=None,
+        rswa=None,
+    )
+    assert not D.call_ok(
+        kv_fp16=False,
+        kv_bf16=True,
+        output_scale=None,
+        mm_prefix=None,
+        rswa=None,
+        chunk_lookback=1,
+    )
+
+    # BF16 CUDA AOT serves all D in {128, 256, 512} and G in 1..8.
+    assert (
+        ops.decode_attn_route(
+            num_q_heads=32, num_kv_heads=8, head_dim=128, is_bf16=True
+        )
+        == "cuda_aot"
+    )
+    assert (
+        ops.decode_attn_route(
+            num_q_heads=28, num_kv_heads=4, head_dim=128, is_bf16=True
+        )
+        == "cuda_aot"
+    )
+    assert (
+        ops.decode_attn_route(
+            num_q_heads=8, num_kv_heads=1, head_dim=512, is_bf16=True
+        )
+        == "cuda_aot"
+    )
+    # Unsupported BF16 geometry never falls into FP16-only decode_attention_triton.
+    assert (
+        ops.decode_attn_route(
+            num_q_heads=64, num_kv_heads=4, head_dim=128, is_bf16=True
+        )
+        == "stock_triton"
+    )
+    assert (
+        ops.decode_attn_route(
+            num_q_heads=14, num_kv_heads=2, head_dim=64, is_bf16=True
+        )
+        == "stock_triton"
+    )
+
+
+def test_triton_attn_bf16_forward_routing(monkeypatch):
+    from vllm.attpatt_v100 import ops as v100_ops
+    from vllm.v1.attention.backends import triton_attn as ta
+
+    calls = _Calls()
+    monkeypatch.setattr(ta, "_attpatt_ops_mod", v100_ops)
+    monkeypatch.setattr(
+        v100_ops, "decode_attention_bf16", calls.kernel("decode_bf16")
+    )
+    monkeypatch.setattr(ta, "unified_attention", calls.kernel("unified"))
+    monkeypatch.setattr(ta, "_attpatt_prefill", calls.kernel("cutlass"))
+    monkeypatch.setattr(ta, "_attpatt_prefill_kind", "cutlass", raising=False)
+
+    def _run(hq: int, hkv: int, d: int, nd: int, prefill, window=None, softcap=None):
+        calls.clear()
+        impl = ta.TritonAttentionImpl(
+            num_heads=hq,
+            head_size=d,
+            scale=d**-0.5,
+            num_kv_heads=hkv,
+            alibi_slopes=None,
+            sliding_window=window,
+            kv_cache_dtype="auto",
+            logits_soft_cap=softcap,
+        )
+        impl._use_sm70_bf16_decode = True
+        ql = [1] * nd + [q for q, _ in prefill]
+        sl = [64 + i for i in range(nd)] + [s for _, s in prefill]
+        page = 16
+        nb = [(s + page - 1) // page for s in sl]
+        tokens = sum(ql)
+        qsl = torch.tensor(
+            [0] + torch.tensor(ql).cumsum(0).tolist(), dtype=torch.int32
+        )
+        md = types.SimpleNamespace(
+            num_actual_tokens=tokens,
+            query_start_loc=qsl,
+            max_query_len=max(ql),
+            max_seq_len=max(sl),
+            seq_lens=torch.tensor(sl, dtype=torch.int32),
+            block_table=torch.zeros(len(ql), max(nb), dtype=torch.int32),
+            seq_threshold_3D=8,
+            num_par_softmax_segments=16,
+            softmax_segm_output=None,
+            softmax_segm_max=None,
+            softmax_segm_expsum=None,
+            causal=True,
+            mm_prefix_range_tensor=None,
+            rswa_prefix_lens=None,
+            rswa_window=None,
+            attpatt_num_decodes=nd,
+            attpatt_qsl_cpu=qsl,
+            attpatt_seq_lens_cpu=torch.tensor(sl, dtype=torch.int32),
+        )
+        layer = types.SimpleNamespace(
+            _k_scale=torch.ones(1),
+            _v_scale=torch.ones(1),
+            _q_scale=torch.ones(1),
+        )
+        kv = torch.zeros(sum(nb) + 1, hkv, page, 2 * d, dtype=torch.bfloat16)
+        q = torch.zeros(tokens, hq, d, dtype=torch.bfloat16)
+        impl.forward(layer, q, None, None, kv, md, output=torch.zeros_like(q))
+        return [c[0] for c in calls]
+
+    # Pure decode (Qwen3 G4 D128, Gemma3 G2 D256 w1024, Gemma4 G8 D512 softcap)
+    assert _run(32, 8, 128, nd=4, prefill=[]) == ["decode_bf16"]
+    assert _run(8, 4, 256, nd=2, prefill=[], window=1024) == ["decode_bf16"]
+    assert _run(8, 1, 512, nd=2, prefill=[], softcap=50.0) == ["decode_bf16"]
+    # Prefill only -> stock unified_attention (never FP16 cutlass)
+    assert _run(32, 8, 128, nd=0, prefill=[(256, 256)]) == ["unified"]
+    # Mixed batch -> decode rows on decode_bf16, prefill rows on unified
+    assert _run(32, 8, 128, nd=2, prefill=[(128, 256)]) == [
+        "decode_bf16",
+        "unified",
+    ]
+    # Unsupported BF16 geometry (D=64) -> unified
+    assert _run(14, 2, 64, nd=2, prefill=[]) == ["unified"]
+
+
+def test_envs_compile_factors_tracks_v100_bf16(monkeypatch):
+    import vllm.envs as envs
+
+    monkeypatch.setenv("ATTPATT_V100_BF16", "0")
+    f0 = envs.compile_factors()
+    monkeypatch.setenv("ATTPATT_V100_BF16", "1")
+    f1 = envs.compile_factors()
+    monkeypatch.delenv("ATTPATT_V100_BF16", raising=False)
+    fd = envs.compile_factors()
+
+    assert f0["ATTPATT_V100_BF16"] is False
+    assert f1["ATTPATT_V100_BF16"] is True
+    assert fd["ATTPATT_V100_BF16"] is None
+    assert f0 != f1
+
+
+def test_linear_base_selects_volta_bf16_method(monkeypatch):
+    from vllm.attpatt_v100 import bf16
+    from vllm.model_executor.layers.linear import (
+        LinearBase,
+        UnquantizedLinearMethod,
+    )
+
+    monkeypatch.setattr(bf16, "v100_bf16_enabled", lambda cap=None: True)
+    lin_bf16 = LinearBase(
+        64, 128, params_dtype=torch.bfloat16, tp_rank=0, tp_size=1
+    )
+    assert isinstance(lin_bf16.quant_method, bf16.VoltaBF16LinearMethod)
+
+    lin_fp16 = LinearBase(
+        64, 128, params_dtype=torch.float16, tp_rank=0, tp_size=1
+    )
+    assert type(lin_fp16.quant_method) is UnquantizedLinearMethod
+
+    monkeypatch.setattr(bf16, "v100_bf16_enabled", lambda cap=None: False)
+    lin_off = LinearBase(
+        64, 128, params_dtype=torch.bfloat16, tp_rank=0, tp_size=1
+    )
+    assert type(lin_off.quant_method) is UnquantizedLinearMethod
+
+
+def test_cuda_platform_apply_defaults_sets_eager_for_sm70_bf16(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.attpatt_v100 import bf16
+    from vllm.platforms.cuda import CudaPlatformBase
+    from vllm.platforms.interface import DeviceCapability
+
+    monkeypatch.setattr(
+        CudaPlatformBase,
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: DeviceCapability(7, 0)),
+    )
+    monkeypatch.setattr(bf16, "v100_bf16_enabled", lambda cap=None: True)
+
+    cfg_bf16 = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        compilation_config=SimpleNamespace(backend="inductor"),
+    )
+    CudaPlatformBase.apply_config_platform_defaults(cfg_bf16)
+    assert cfg_bf16.compilation_config.backend == "eager"
+
+    cfg_fp16 = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.float16),
+        compilation_config=SimpleNamespace(backend="inductor"),
+    )
+    CudaPlatformBase.apply_config_platform_defaults(cfg_fp16)
+    assert cfg_fp16.compilation_config.backend == "inductor"

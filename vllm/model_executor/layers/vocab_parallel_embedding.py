@@ -73,6 +73,23 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
 
             dispatch_cpu_unquantized_gemm(layer, remove_weight=False)
         elif current_platform.is_cuda() and isinstance(layer, ParallelLMHead):
+            weight = getattr(layer, "weight", None)
+            if (
+                isinstance(weight, torch.nn.Parameter)
+                and weight.is_cuda
+                and weight.dtype == torch.bfloat16
+                and weight.ndim == 2
+            ):
+                from vllm.attpatt_v100.bf16 import (
+                    pack_weight_parameter_inplace,
+                    v100_bf16_enabled,
+                )
+
+                if v100_bf16_enabled():
+                    pack_weight_parameter_inplace(
+                        weight, layer_name=getattr(layer, "prefix", "lm_head")
+                    )
+                    return
             maybe_use_skinny_gemm(layer)
 
     def apply(
@@ -81,6 +98,10 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if getattr(layer.weight, "_volta_bf16_packed", False):
+            from vllm.attpatt_v100.bf16 import apply_packed_bf16_linear
+
+            return apply_packed_bf16_linear(x, layer.weight, bias)
         if envs.VLLM_BATCH_INVARIANT and (
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         ):
@@ -88,6 +109,10 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        if getattr(layer.weight, "_volta_bf16_packed", False):
+            from vllm.attpatt_v100.bf16 import unpack_embedding_weight
+
+            return unpack_embedding_weight(layer.weight, input_)
         return F.embedding(input_, layer.weight)
 
     def tie_weights(
@@ -529,7 +554,9 @@ class VocabParallelEmbedding(PluggableLayer):
         if self.tp_size == 1:
             return self.quant_method.embedding(self, input_.long())
 
-        if self.use_fused_embedding:
+        if self.use_fused_embedding and not getattr(
+            self.weight, "_volta_bf16_packed", False
+        ):
             output_parallel = ops.vocab_parallel_embedding(
                 input_ if input_.ndim == 1 else input_.reshape(-1),
                 self.weight,

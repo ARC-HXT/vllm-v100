@@ -39,6 +39,9 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
+      - name: Checkout third_party/volta-bf16 submodule
+        run: git submodule update --init third_party/volta-bf16
+
       # No more deleting preinstalled SDKs (83 s): without FA2 / FA3 the build used 28 GB of the
       # 104 GB that were free after that cleanup in run 43716065064 (/ is 146 GB).
       - name: Install build tools

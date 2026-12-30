@@ -11,6 +11,7 @@ on:
     branches: ['main', 'v100-*', 'codex/v100-*']
     paths:
       - 'csrc/attpatt_v100/ops/**'
+      - 'third_party/volta-bf16'
       - 'tools/attpatt_v100_build_ops.py'
       - '.github/workflows/attpatt-v100-cuda-ops.yml'
   workflow_dispatch:
@@ -19,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: v100-cuda-ops-${{ github.ref }}
+  group: v100-cuda-ops-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -33,6 +34,9 @@ jobs:
       CCACHE_MAXSIZE: 500M
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Checkout third_party/volta-bf16 submodule
+        run: git submodule update --init third_party/volta-bf16
 
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
@@ -61,7 +65,7 @@ jobs:
         with:
           cuda: '12.8.1'
           method: network
-          sub-packages: '["nvcc", "cudart-dev", "cccl", "cuobjdump"]'
+          sub-packages: '["nvcc", "cudart-dev", "cccl", "cuobjdump", "nvdisasm"]'
           non-cuda-sub-packages: '["libcublas-dev"]'
           use-github-cache: 'false'
 
