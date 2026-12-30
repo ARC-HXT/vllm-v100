@@ -114,6 +114,9 @@ _has_gdn_prefill_full_norm: bool | None = None
 _has_qk_rmsnorm_rope_gate: bool | None = None
 _has_sigmoid_gate_mul: bool | None = None
 _has_bidir_attn_d128: bool | None = None
+_has_sw_prefill_bf16: bool | None = None
+_has_bidir_attn_d128_bf16: bool | None = None
+_BF16_OFF_VALUES = frozenset({"0", "false", "no", "off"})
 _has_dlm_argmax_conf: bool | None = None
 _has_dlm_masked_lm_head: bool | None = None
 _has_qkv_rope_inplace: bool | None = None
@@ -1191,6 +1194,25 @@ def sw_prefill_enabled(device=None) -> bool:
     return is_sm70(device) and available() and hasattr(torch.ops._attpatt_v100_ops, "sw_prefill_fp16")
 
 
+def _bf16_env_disabled() -> bool:
+    raw = os.environ.get("ATTPATT_V100_BF16")
+    return raw is not None and raw.strip().lower() in _BF16_OFF_VALUES
+
+
+def sw_prefill_bf16_enabled(device=None) -> bool:
+    """True when SM70 native BF16 paged causal/SW/softcap prefill is enabled."""
+    global _has_sw_prefill_bf16
+    if _bf16_env_disabled() or os.environ.get("ATTPATT_V100_SW_PREFILL", "1") == "0":
+        return False
+    if not (is_sm70(device) and available()):
+        return False
+    if _has_sw_prefill_bf16 is None:
+        _has_sw_prefill_bf16 = hasattr(
+            torch.ops._attpatt_v100_ops, "sw_prefill_bf16"
+        )
+    return _has_sw_prefill_bf16
+
+
 def sw_prefill_full_enabled(device=None) -> bool:
     """True when full-causal D in {128, 256, 512} prefill routes to SM70 paged sw_prefill_fp16 (zero gather)."""
     if os.environ.get("ATTPATT_V100_SW_PREFILL_FULL", "1") == "0":
@@ -1300,6 +1322,38 @@ def sw_prefill(
     if _loaded is None:
         available()
     torch.ops._attpatt_v100_ops.sw_prefill_fp16(
+        query,
+        key_cache,
+        value_cache,
+        output,
+        block_table,
+        cu_seqlens_q,
+        seqused_k,
+        int(max_seqlen_q),
+        float(scale),
+        int(window),
+        float(softcap),
+    )
+    return output
+
+
+def sw_prefill_bf16(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    output: torch.Tensor,
+    block_table: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    seqused_k: torch.Tensor,
+    max_seqlen_q: int,
+    scale: float,
+    window: int = 0,
+    softcap: float = 0.0,
+) -> torch.Tensor:
+    """Volta HMMA.884 native BF16 paged causal/SW/softcap prefill (D=128/256/512)."""
+    if _loaded is None:
+        available()
+    torch.ops._attpatt_v100_ops.sw_prefill_bf16(
         query,
         key_cache,
         value_cache,
@@ -1668,6 +1722,40 @@ def bidir_attn_d128(
     if cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_contiguous():
         cu_seqlens = cu_seqlens.to(torch.int32).contiguous()
     torch.ops._attpatt_v100_ops.bidir_attn_d128_fp16(
+        query, key, value, output, cu_seqlens, int(max_seqlen), float(scale)
+    )
+    return output
+
+
+def bidir_attn_d128_bf16_enabled(device=None) -> bool:
+    """True when SM70 native BF16 bidirectional attention (D=128) is enabled."""
+    global _has_bidir_attn_d128_bf16
+    if _bf16_env_disabled() or os.environ.get("ATTPATT_V100_BIDIR_ATTN", "1") == "0":
+        return False
+    if not (is_sm70(device) and available()):
+        return False
+    if _has_bidir_attn_d128_bf16 is None:
+        _has_bidir_attn_d128_bf16 = hasattr(
+            torch.ops._attpatt_v100_ops, "bidir_attn_d128_bf16"
+        )
+    return _has_bidir_attn_d128_bf16
+
+
+def bidir_attn_d128_bf16(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    output: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    scale: float,
+) -> torch.Tensor:
+    """Volta HMMA.884 native BF16 varlen bidirectional attention (D=128, MHA+GQA)."""
+    if _loaded is None:
+        available()
+    if cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_contiguous():
+        cu_seqlens = cu_seqlens.to(torch.int32).contiguous()
+    torch.ops._attpatt_v100_ops.bidir_attn_d128_bf16(
         query, key, value, output, cu_seqlens, int(max_seqlen), float(scale)
     )
     return output

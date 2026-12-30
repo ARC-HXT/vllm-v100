@@ -741,10 +741,18 @@ class TritonAttentionImpl(AttentionImpl):
         self._attpatt_sw_en = (
             _attpatt_ops_mod is not None and _attpatt_ops_mod.sw_prefill_enabled()
         )
+        self._attpatt_sw_bf16_en = (
+            _attpatt_ops_mod is not None and _attpatt_ops_mod.sw_prefill_bf16_enabled()
+        )
         self._attpatt_bidir_d128 = (
             _attpatt_ops_mod is not None
             and self.head_size == 128
             and _attpatt_ops_mod.bidir_attn_d128_enabled()
+        )
+        self._attpatt_bidir_d128_bf16 = (
+            _attpatt_ops_mod is not None
+            and self.head_size == 128
+            and _attpatt_ops_mod.bidir_attn_d128_bf16_enabled()
         )
         self._kv_view_cache: (
             tuple[torch.Tensor, int, tuple[int, ...], torch.Tensor, torch.Tensor] | None
@@ -864,7 +872,7 @@ class TritonAttentionImpl(AttentionImpl):
 
         q_lo = 0
         if (
-            self._use_sm70_bf16_decode
+            (self._use_sm70_bf16_decode or self._attpatt_sw_bf16_en)
             and key_cache.dtype == torch.bfloat16
             and query.dtype == torch.bfloat16
             and output.dtype == torch.bfloat16
@@ -893,13 +901,30 @@ class TritonAttentionImpl(AttentionImpl):
                     decode_groups=_attpatt_ops_mod.CUDA_AOT_MAX_GROUPS,
                     decode_softcap=True,
                 )
+                pre_bf16 = _attpatt_dispatch.bf16_prefill_ok(
+                    num_q_heads=query.shape[1],
+                    num_kv_heads=key_cache.shape[2],
+                    head_dim=query.shape[2],
+                    sliding_window=tuple(self.sliding_window),
+                    softcap=self.logits_soft_cap,
+                    alibi=self.alibi_slopes is not None,
+                    sinks=self.sinks is not None,
+                    causal=True,
+                    max_query_len=2,
+                    chunk_lookback=self.chunk_lookback,
+                )
                 win_toks = _attpatt_dispatch.window_tokens(tuple(self.sliding_window))
                 bf16_kw = {"window": win_toks} if win_toks else {}
                 if self.logits_soft_cap:
                     bf16_kw["softcap"] = self.logits_soft_cap
-                bf16_route = self._attpatt_bf16_route = (dec_bf16, bf16_kw)
-            dec_bf16, bf16_kw = bf16_route
-            if dec_bf16 and max_seqlen_q == 1:
+                bf16_route = self._attpatt_bf16_route = (
+                    dec_bf16,
+                    pre_bf16,
+                    win_toks,
+                    bf16_kw,
+                )
+            dec_bf16, pre_bf16, win_toks, bf16_kw = bf16_route
+            if self._use_sm70_bf16_decode and dec_bf16 and max_seqlen_q == 1:
                 q_in = (
                     query
                     if num_actual_tokens == query.shape[0]
@@ -922,7 +947,7 @@ class TritonAttentionImpl(AttentionImpl):
                 )
                 return output
             nd = getattr(attn_metadata, "attpatt_num_decodes", 0)
-            if dec_bf16 and nd > 0:
+            if self._use_sm70_bf16_decode and dec_bf16 and nd > 0:
                 _attpatt_ops_mod.decode_attention_bf16(
                     query[:nd],
                     key_cache,
@@ -937,6 +962,63 @@ class TritonAttentionImpl(AttentionImpl):
                 cu_seqlens_q = cu_seqlens_q[nd:] - nd
                 seqused_k = seqused_k[nd:]
                 block_table = block_table[nd:]
+            if (
+                self._attpatt_sw_bf16_en
+                and pre_bf16
+                and attn_metadata.causal
+                and max_seqlen_q >= 2
+                and num_actual_tokens > q_lo
+                and query.stride(2) == 1
+                and key_cache.stride(3) == 1
+                and value_cache.stride(3) == 1
+                and output.stride(2) == 1
+                and (
+                    (
+                        query.stride(0)
+                        | query.stride(1)
+                        | key_cache.stride(0)
+                        | key_cache.stride(1)
+                        | key_cache.stride(2)
+                        | value_cache.stride(0)
+                        | value_cache.stride(1)
+                        | value_cache.stride(2)
+                        | output.stride(0)
+                        | output.stride(1)
+                    )
+                    & 7
+                )
+                == 0
+            ):
+                q_in = (
+                    query
+                    if (q_lo == 0 and num_actual_tokens == query.shape[0])
+                    else query[q_lo:num_actual_tokens]
+                )
+                o_in = (
+                    output
+                    if (q_lo == 0 and num_actual_tokens == output.shape[0])
+                    else output[q_lo:num_actual_tokens]
+                )
+                if (
+                    _attpatt_ops_mod.is_16b_aligned(q_in)
+                    and _attpatt_ops_mod.is_16b_aligned(key_cache)
+                    and _attpatt_ops_mod.is_16b_aligned(value_cache)
+                    and _attpatt_ops_mod.is_16b_aligned(o_in)
+                ):
+                    _attpatt_ops_mod.sw_prefill_bf16(
+                        q_in,
+                        key_cache,
+                        value_cache,
+                        o_in,
+                        block_table,
+                        cu_seqlens_q,
+                        seqused_k,
+                        max_seqlen_q,
+                        self.scale,
+                        window=win_toks,
+                        softcap=float(self.logits_soft_cap or 0.0),
+                    )
+                    return output
         elif _attpatt_v100_decode is not None and _attpatt_dispatch.call_ok(  # attpatt V100 decode / prefill patches
                 kv_fp16=key_cache.dtype == torch.float16, output_scale=output_scale,
                 mm_prefix=mm_prefix_range_tensor, rswa=attn_metadata.rswa_window,
@@ -1258,6 +1340,62 @@ class TritonAttentionImpl(AttentionImpl):
                             self.scale,
                         )
                         return output
+        elif (
+            self._attpatt_bidir_d128_bf16
+            and query.dtype == torch.bfloat16
+            and key.dtype == torch.bfloat16
+            and value.dtype == torch.bfloat16
+            and output.dtype == torch.bfloat16
+        ):
+            bf16_bidir_ok = self.__dict__.get("_attpatt_bf16_bidir_ok")
+            if bf16_bidir_ok is None:
+                bf16_bidir_ok = self._attpatt_bf16_bidir_ok = (
+                    _attpatt_dispatch.bf16_bidir_ok(
+                        num_q_heads=query.shape[1],
+                        num_kv_heads=key.shape[1],
+                        head_dim=query.shape[2],
+                        sliding_window=tuple(self.sliding_window),
+                        softcap=self.logits_soft_cap,
+                        alibi=self.alibi_slopes is not None,
+                        sinks=self.sinks is not None,
+                        chunk_lookback=self.chunk_lookback,
+                    )
+                )
+            if (
+                bf16_bidir_ok
+                and query.stride(2) == 1
+                and key.stride(2) == 1
+                and value.stride(2) == 1
+                and output.stride(2) == 1
+                and (
+                    (
+                        query.stride(0)
+                        | query.stride(1)
+                        | key.stride(0)
+                        | key.stride(1)
+                        | value.stride(0)
+                        | value.stride(1)
+                        | output.stride(0)
+                        | output.stride(1)
+                    )
+                    & 7
+                )
+                == 0
+                and _attpatt_ops_mod.is_16b_aligned(query)
+                and _attpatt_ops_mod.is_16b_aligned(key)
+                and _attpatt_ops_mod.is_16b_aligned(value)
+                and _attpatt_ops_mod.is_16b_aligned(output)
+            ):
+                _attpatt_ops_mod.bidir_attn_d128_bf16(
+                    query,
+                    key,
+                    value,
+                    output,
+                    query_start_loc,
+                    max_query_len,
+                    self.scale,
+                )
+                return output
 
         # No KV cache: K/V length is the query length, not seq_lens.
         seq_lens = query_start_loc[1:] - query_start_loc[:-1]

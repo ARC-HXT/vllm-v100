@@ -129,3 +129,94 @@ def encoder_prefill_kernel(*, head_dim, max_query_len):
     if max_query_len < _min_encoder_cutlass_query(head_dim):
         return "triton"
     return "cutlass"
+
+
+BF16_PREFILL_HEAD_DIMS = (128, 256, 512)
+BF16_BIDIR_HEAD_DIMS = (128,)
+
+
+def bf16_prefill_ok(
+    *,
+    num_q_heads,
+    num_kv_heads,
+    head_dim,
+    sliding_window,
+    softcap,
+    alibi,
+    sinks,
+    causal=True,
+    max_query_len=2,
+    chunk_lookback=-1,
+):
+    """Whether SM70 native BF16 sw_prefill_bf16 can serve causal prefill rows.
+
+    Args:
+        num_q_heads: Query head count.
+        num_kv_heads: KV head count.
+        head_dim: Head dimension (supports 128, 256, 512).
+        sliding_window: vLLM (left, right) sliding window tuple.
+        softcap: Logit softcap (0/None or positive float; supported natively).
+        alibi: Whether ALiBi slopes are active.
+        sinks: Whether attention sinks are active.
+        causal: Whether attention mask is causal.
+        max_query_len: Longest query sequence length in the batch.
+        chunk_lookback: Chunked attention lookback (-1 when disabled).
+
+    Returns:
+        True iff sw_prefill_bf16 supports the layer and batch geometry.
+
+    """
+    _ = softcap  # Softcap (0 or > 0) is supported natively in sw_prefill_bf16.
+    w = window_tokens(sliding_window)
+    return (
+        bool(causal)
+        and max_query_len >= 2
+        and w is not None
+        and head_dim in BF16_PREFILL_HEAD_DIMS
+        and not alibi
+        and not sinks
+        and chunk_lookback == -1
+        and num_kv_heads > 0
+        and num_q_heads > 0
+        and num_q_heads % num_kv_heads == 0
+    )
+
+
+def bf16_bidir_ok(
+    *,
+    num_q_heads,
+    num_kv_heads,
+    head_dim,
+    sliding_window,
+    softcap,
+    alibi,
+    sinks,
+    chunk_lookback=-1,
+):
+    """Whether SM70 native BF16 bidir_attn_d128_bf16 can serve encoder attention.
+
+    Args:
+        num_q_heads: Query head count.
+        num_kv_heads: KV head count.
+        head_dim: Head dimension (supports 128).
+        sliding_window: vLLM (left, right) sliding window tuple.
+        softcap: Logit softcap (must be 0/None).
+        alibi: Whether ALiBi slopes are active.
+        sinks: Whether attention sinks are active.
+        chunk_lookback: Chunked attention lookback (-1 when disabled).
+
+    Returns:
+        True iff bidir_attn_d128_bf16 supports the encoder layer geometry.
+
+    """
+    return (
+        tuple(sliding_window) == (-1, -1)
+        and head_dim in BF16_BIDIR_HEAD_DIMS
+        and not softcap
+        and not alibi
+        and not sinks
+        and chunk_lookback == -1
+        and num_kv_heads > 0
+        and num_q_heads > 0
+        and num_q_heads % num_kv_heads == 0
+    )

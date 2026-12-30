@@ -258,6 +258,19 @@ void sw_prefill_fp16(
     int64_t window,
     double softcap);
 
+void sw_prefill_bf16(
+    const at::Tensor& q,
+    const at::Tensor& k_cache,
+    const at::Tensor& v_cache,
+    at::Tensor& out,
+    const at::Tensor& block_table,
+    const at::Tensor& cu_seqlens_q,
+    const at::Tensor& seqused_k,
+    int64_t max_seqlen_q,
+    double scale,
+    int64_t window,
+    double softcap);
+
 bool prefill_gemm_fp16(
     const at::Tensor& x,
     const at::Tensor& w,
@@ -386,6 +399,15 @@ void mla_decode_fp16(
     int64_t num_kv_splits);
 
 void bidir_attn_d128_fp16(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    at::Tensor& out,
+    const at::Tensor& cu_seqlens,
+    int64_t max_seqlen,
+    double scale);
+
+void bidir_attn_d128_bf16(
     const at::Tensor& q,
     const at::Tensor& k,
     const at::Tensor& v,
@@ -548,7 +570,16 @@ inline at::Tensor fused_sigmoid_gate_mul_fp16_meta(
   return at::empty_like(x);
 }
 
+inline void sw_prefill_bf16_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    int64_t, double, int64_t, double) {}
+
 inline void bidir_attn_d128_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&,
+    const at::Tensor&, int64_t, double) {}
+
+inline void bidir_attn_d128_bf16_meta(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&,
     const at::Tensor&, int64_t, double) {}
 
@@ -647,6 +678,10 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "Tensor block_table, Tensor cu_seqlens_q, Tensor seqused_k, "
       "int max_seqlen_q, float scale, int window, float softcap) -> ()");
   m.def(
+      "sw_prefill_bf16(Tensor q, Tensor k_cache, Tensor v_cache, Tensor(a!) out, "
+      "Tensor block_table, Tensor cu_seqlens_q, Tensor seqused_k, "
+      "int max_seqlen_q, float scale, int window, float softcap) -> ()");
+  m.def(
       "prefill_gemm_fp16(Tensor x, Tensor w, Tensor? bias, Tensor(a!) y) -> bool");
   m.def(
       "rmsnorm_fp16(Tensor x, Tensor weight, float eps, bool unit_offset) -> Tensor");
@@ -701,6 +736,9 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "bidir_attn_d128_fp16(Tensor q, Tensor k, Tensor v, Tensor(a!) out, "
       "Tensor cu_seqlens, int max_seqlen, float scale) -> ()");
   m.def(
+      "bidir_attn_d128_bf16(Tensor q, Tensor k, Tensor v, Tensor(a!) out, "
+      "Tensor cu_seqlens, int max_seqlen, float scale) -> ()");
+  m.def(
       "dlm_argmax_conf(Tensor logits, int mode) -> (Tensor, Tensor)");
   m.def(
       "dlm_masked_lm_head_argmax_conf(Tensor hidden_states, Tensor hidden_rows, "
@@ -730,6 +768,7 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
   m.impl("gdn_prefill_full_fp16", &attpatt_v100::gdn_prefill_full_fp16);
   m.impl("gdn_prefill_full_norm_fp16", &attpatt_v100::gdn_prefill_full_norm_fp16);
   m.impl("sw_prefill_fp16", &attpatt_v100::sw_prefill_fp16);
+  m.impl("sw_prefill_bf16", &attpatt_v100::sw_prefill_bf16);
   m.impl("prefill_gemm_fp16", &attpatt_v100::prefill_gemm_fp16);
   m.impl("rmsnorm_fp16", &attpatt_v100::rmsnorm_fp16);
   m.impl("fused_add_rmsnorm_fp16", &attpatt_v100::fused_add_rmsnorm_fp16);
@@ -748,6 +787,7 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
   m.impl("fused_qk_rmsnorm_rope_gate_fp16", &attpatt_v100::fused_qk_rmsnorm_rope_gate_fp16);
   m.impl("fused_sigmoid_gate_mul_fp16", &attpatt_v100::fused_sigmoid_gate_mul_fp16);
   m.impl("bidir_attn_d128_fp16", &attpatt_v100::bidir_attn_d128_fp16);
+  m.impl("bidir_attn_d128_bf16", &attpatt_v100::bidir_attn_d128_bf16);
   m.impl("dlm_argmax_conf", &attpatt_v100::dlm_argmax_conf);
   m.impl("dlm_masked_lm_head_argmax_conf", &attpatt_v100::dlm_masked_lm_head_argmax_conf);
   m.impl("qkv_rope_inplace_fp16", &attpatt_v100::qkv_rope_inplace_fp16);
@@ -775,7 +815,9 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, Meta, m) {
   m.impl("bf16_linear_rowcol_f32", &attpatt_v100::bf16_linear_rowcol_f32_meta);
   m.impl("fused_qk_rmsnorm_rope_gate_fp16", &attpatt_v100::fused_qk_rmsnorm_rope_gate_fp16_meta);
   m.impl("fused_sigmoid_gate_mul_fp16", &attpatt_v100::fused_sigmoid_gate_mul_fp16_meta);
+  m.impl("sw_prefill_bf16", &attpatt_v100::sw_prefill_bf16_meta);
   m.impl("bidir_attn_d128_fp16", &attpatt_v100::bidir_attn_d128_fp16_meta);
+  m.impl("bidir_attn_d128_bf16", &attpatt_v100::bidir_attn_d128_bf16_meta);
   m.impl("dlm_argmax_conf", &attpatt_v100::dlm_argmax_conf_meta);
   m.impl("dlm_masked_lm_head_argmax_conf", &attpatt_v100::dlm_masked_lm_head_argmax_conf_meta);
   m.impl("qkv_rope_inplace_fp16", &attpatt_v100::qkv_rope_inplace_fp16_meta);
