@@ -1167,6 +1167,7 @@ class TritonAttentionImpl(AttentionImpl):
                         mm_prefix_clamp_sliding_window=getattr(layer, "mm_prefix_clamp_sliding_window", False))
                 if (
                     fp16_layout_ok
+                    and _attpatt_is_sm70_cuda(query)
                     and self._attpatt_sw_full
                     and max_seqlen_q >= 128
                     and query.dtype == torch.float16
@@ -1210,6 +1211,7 @@ class TritonAttentionImpl(AttentionImpl):
                     causal = causal[nd:]
             if (
                 fp16_layout_ok
+                and _attpatt_is_sm70_cuda(query)
                 and self._attpatt_sw_en
                 and max_seqlen_q >= 128
                 and attn_metadata.causal is True

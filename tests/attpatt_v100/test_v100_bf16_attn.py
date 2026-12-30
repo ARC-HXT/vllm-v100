@@ -903,7 +903,7 @@ def test_bf16_attn_negative_dot_overflow_zero_and_two_tile_recovery():
     # 1. All keys negatively overflow Q*K -> -inf: consistent exact 0.0, zero NaN.
     for d, m, hq, hkv in (
         (128, 32, 8, 2),
-        (128, 128, 16, 4),  # sw_gqa4_d128_2m_bn32_kernel (USE_UNIFORM_TILE)
+        (128, 512, 16, 4),  # sw_gqa4_d128_2m_bn32_kernel (max_seqlen_q >= 512)
         (256, 32, 8, 2),  # sw_prefill_d256_zeross_kernel (USE_UNIFORM_TILE)
         (512, 32, 8, 2),  # sw_prefill_d512_wd2_kernel (USE_UNIFORM_TILE)
     ):
@@ -922,7 +922,7 @@ def test_bf16_attn_negative_dot_overflow_zero_and_two_tile_recovery():
             f"Expected exact zeros for D={d} m={m}, got max={out.abs().max().item()}"
         )
 
-    for seq_l, hq, hkv in ((32, 8, 2), (256, 16, 4)):
+    for seq_l, hq, hkv in ((32, 8, 2), (512, 32, 8)):
         qb = torch.full((seq_l, hq, 128), pos_mag, dtype=torch.bfloat16, device=dev)
         kb = torch.full((seq_l, hkv, 128), neg_mag, dtype=torch.bfloat16, device=dev)
         vb = torch.ones((seq_l, hkv, 128), dtype=torch.bfloat16, device=dev)
@@ -938,7 +938,7 @@ def test_bf16_attn_negative_dot_overflow_zero_and_two_tile_recovery():
     for d, m, hq, hkv, tile_bn in (
         (256, 48, 8, 2, 16),  # D=256 BN=16: Tile 0 [0..15], Tile 1 [16..31]
         (512, 64, 8, 2, 32),  # D=512 BN=32: Tile 0 [0..31], Tile 1 [32..63]
-        (128, 128, 16, 4, 32),  # GQA4-2M BN=32: Tile 0 [0..31], Tile 1 [32..63]
+        (128, 512, 16, 4, 32),  # GQA4-2M BN=32 (max_seqlen_q >= 512)
     ):
         q = torch.full((m, hq, d), pos_mag, dtype=torch.bfloat16, device=dev)
         k = torch.full((m, hkv, d), 1.0e10, dtype=torch.bfloat16, device=dev)
@@ -961,11 +961,11 @@ def test_bf16_attn_negative_dot_overflow_zero_and_two_tile_recovery():
             f"got min={out[tile_bn:].min().item()} max={out[tile_bn:].max().item()}"
         )
 
-    # Bidirectional 2M (USE_UNIFORM_TILE, BN=32): all rows see both Tile 0 and Tile 1.
-    seq_l = 256
-    qb = torch.full((seq_l, 16, 128), pos_mag, dtype=torch.bfloat16, device=dev)
-    kb = torch.full((seq_l, 4, 128), 1.0e10, dtype=torch.bfloat16, device=dev)
-    vb = torch.full((seq_l, 4, 128), 3.0, dtype=torch.bfloat16, device=dev)
+    # Bidirectional 2M (USE_UNIFORM_TILE, BN=32; ctas_64=256 > 160 -> MTILES=2).
+    seq_l = 512
+    qb = torch.full((seq_l, 32, 128), pos_mag, dtype=torch.bfloat16, device=dev)
+    kb = torch.full((seq_l, 8, 128), 1.0e10, dtype=torch.bfloat16, device=dev)
+    vb = torch.full((seq_l, 8, 128), 3.0, dtype=torch.bfloat16, device=dev)
     kb[:32] = neg_mag
     vb[:32] = 1.0
     ob = torch.empty_like(qb)

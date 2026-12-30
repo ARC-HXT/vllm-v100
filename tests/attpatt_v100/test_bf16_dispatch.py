@@ -1513,3 +1513,85 @@ def test_p2_prewarm_device_ctx_and_fp16_layout_and_sw_prefill_int64(monkeypatch)
         qf, kf, vf, torch.zeros_like(qf), bt_i64, cu_i64, sk_i64, 16, 128**-0.5
     )
     assert seen_meta == [(torch.int32, True, torch.int32, torch.int32)]
+
+
+def test_fp16_sw_prefill_requires_sm70_cuda_device(monkeypatch):
+    """FP16 sw_prefill routes must skip CPU/non-sm70 tensors and fall back cleanly."""
+    from vllm.attpatt_v100 import ops as v100_ops
+    from vllm.v1.attention.backends import triton_attn as ta
+
+    calls = _Calls()
+    monkeypatch.setattr(ta, "_attpatt_ops_mod", v100_ops)
+    monkeypatch.setattr(ta, "_attpatt_v100_decode", calls.kernel("decode_fp16"))
+    monkeypatch.setattr(ta, "_attpatt_decode_dims", (128,))
+    monkeypatch.setattr(ta, "_attpatt_decode_groups", (1, 2, 3, 4))
+    monkeypatch.setattr(ta, "_attpatt_decode_softcap", False)
+    monkeypatch.setattr(ta, "_attpatt_prefill", calls.kernel("cutlass"))
+    monkeypatch.setattr(ta, "_attpatt_prefill_kind", "cutlass", raising=False)
+    monkeypatch.setattr(ta, "unified_attention", calls.kernel("unified"))
+    monkeypatch.setattr(v100_ops, "sw_prefill", calls.kernel("sw_prefill_fp16"))
+
+    layer = types.SimpleNamespace(
+        _k_scale=torch.ones(1),
+        _v_scale=torch.ones(1),
+        _q_scale=torch.ones(1),
+    )
+    kv_f16 = torch.zeros(16, 8, 16, 256, dtype=torch.float16)
+    q_pre = torch.zeros(128, 32, 128, dtype=torch.float16)
+    qsl = torch.tensor([0, 128], dtype=torch.int32)
+    sl = torch.tensor([128], dtype=torch.int32)
+    md_pre = types.SimpleNamespace(
+        num_actual_tokens=128,
+        query_start_loc=qsl,
+        max_query_len=128,
+        max_seq_len=128,
+        seq_lens=sl,
+        block_table=torch.zeros(1, 8, dtype=torch.int32),
+        seq_threshold_3D=8,
+        num_par_softmax_segments=16,
+        softmax_segm_output=None,
+        softmax_segm_max=None,
+        softmax_segm_expsum=None,
+        causal=True,
+        mm_prefix_range_tensor=None,
+        rswa_prefix_lens=None,
+        rswa_window=None,
+        attpatt_num_decodes=0,
+        attpatt_qsl_cpu=qsl,
+        attpatt_seq_lens_cpu=sl,
+    )
+
+    # 1. _attpatt_sw_full route (full-causal FP16) on CPU tensors -> must fall back
+    #    to _attpatt_prefill (cutlass), never calling CUDA sw_prefill_fp16.
+    impl_full = ta.TritonAttentionImpl(
+        num_heads=32,
+        head_size=128,
+        scale=128**-0.5,
+        num_kv_heads=8,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+    )
+    impl_full._attpatt_sw_full = True
+    impl_full.forward(
+        layer, q_pre, None, None, kv_f16, md_pre, output=torch.zeros_like(q_pre)
+    )
+    assert [c[0] for c in calls] == ["cutlass"]
+
+    # 2. _attpatt_sw_en route (sliding-window FP16) on CPU tensors -> must fall back
+    #    to unified_attention, never calling CUDA sw_prefill_fp16.
+    calls.clear()
+    impl_sw = ta.TritonAttentionImpl(
+        num_heads=32,
+        head_size=128,
+        scale=128**-0.5,
+        num_kv_heads=8,
+        alibi_slopes=None,
+        sliding_window=1024,
+        kv_cache_dtype="auto",
+    )
+    impl_sw._attpatt_sw_en = True
+    impl_sw.forward(
+        layer, q_pre, None, None, kv_f16, md_pre, output=torch.zeros_like(q_pre)
+    )
+    assert [c[0] for c in calls] == ["unified"]
