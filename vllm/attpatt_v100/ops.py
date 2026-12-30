@@ -74,7 +74,7 @@ def _stream_key(device) -> tuple[int, int]:
     return (i, 0)
 
 
-_capture_fallback_owner: dict[tuple[int, int], int] = {}
+_capture_fallback_owner: dict[tuple[int, int], tuple[torch.cuda.Stream, int]] = {}
 
 
 def _lookup_stream_buf(
@@ -85,15 +85,26 @@ def _lookup_stream_buf(
     if buf is not None and buf.numel() >= need:
         return key, buf
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-        # Reuse pre-reserved default-stream buffer for at most ONE capturing
-        # stream per (store, device) so concurrent multi-stream captures never
-        # silently alias the same Stream-K lock / scratch workspace.
+        # Reuse pre-reserved default-stream buffer for sequential captures
+        # (e.g. profile_cudagraph_memory -> capture_model -> encoder/MTP),
+        # while rejecting true concurrent multi-stream capture aliasing.
         owner_key = (id(store), key[0])
-        owner_stream = _capture_fallback_owner.get(owner_key)
-        if owner_stream is None or owner_stream == key[1]:
+        owner_entry = _capture_fallback_owner.get(owner_key)
+        can_take = owner_entry is None or owner_entry[1] == key[1]
+        if not can_take:
+            try:
+                with torch.cuda.stream(owner_entry[0]):
+                    owner_still_capturing = torch.cuda.is_current_stream_capturing()
+            except Exception:  # noqa: BLE001
+                owner_still_capturing = False
+            can_take = not owner_still_capturing
+        if can_take:
             fallback = store.get((key[0], 0))
             if fallback is not None and fallback.numel() >= need:
-                _capture_fallback_owner[owner_key] = key[1]
+                _capture_fallback_owner[owner_key] = (
+                    torch.cuda.current_stream(key[0]),
+                    key[1],
+                )
                 return (key[0], 0), fallback
     return key, buf
 _sm70_cache: dict[int, bool] = {}

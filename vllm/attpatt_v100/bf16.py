@@ -194,11 +194,20 @@ def _clear_packed_attrs(weight: torch.Tensor) -> None:
 
 
 def _sync_scale_device(
-    ew: torch.Tensor | None, target_device: torch.device
+    weight: torch.Tensor,
+    attr: str,
+    target_device: torch.device,
 ) -> torch.Tensor | None:
+    ew = getattr(weight, attr, None)
     if ew is None or ew.device == target_device:
         return ew
-    return ew.to(device=target_device)
+    moved = ew.to(device=target_device)
+    setattr(weight, attr, moved)
+    if getattr(weight, "_volta_bf16_ew_tensor", None) is ew:
+        weight._volta_bf16_ew_tensor = moved
+    if getattr(weight, "_volta_bf16_ew_rows", None) is ew:
+        weight._volta_bf16_ew_rows = moved
+    return moved
 
 
 def dequantize_packed_bf16_weight(
@@ -216,23 +225,19 @@ def dequantize_packed_bf16_weight(
     """
     if not is_packed_bf16_weight(weight):
         return weight.to(out_dtype)
-    ew_tensor = getattr(weight, "_volta_bf16_ew_tensor", None)
-    if ew_tensor is None:
+    ew_dev = _sync_scale_device(weight, "_volta_bf16_ew_tensor", weight.device)
+    if ew_dev is None:
         raise RuntimeError(
             "Packed BF16 weight is missing _volta_bf16_ew_tensor metadata"
         )
     if weight.is_cuda and _bf16_ops_available():
-        ew_dev = _sync_scale_device(ew_tensor, weight.device)
-        assert ew_dev is not None
         idx = torch.arange(weight.shape[0], dtype=torch.int32, device=weight.device)
         bf16_w = torch.ops._attpatt_v100_ops.bf16_unpack_fp16_embedding(
             weight, ew_dev, idx, -1
         )
         return bf16_w if out_dtype == torch.bfloat16 else bf16_w.to(out_dtype)
     # CPU-offloaded fallback via exact IEEE ldexp.
-    ew_f = _sync_scale_device(ew_tensor, weight.device)
-    assert ew_f is not None
-    exp_i32 = ew_f.to(torch.int32)
+    exp_i32 = ew_dev.to(torch.int32)
     if exp_i32.numel() == 1:
         unscaled = torch.ldexp(weight.float(), exp_i32)
     else:
@@ -560,9 +565,7 @@ def apply_packed_bf16_linear(
 ) -> torch.Tensor:
     """Apply an in-place Volta-packed BF16 weight to `x` (returns BF16)."""
     _ensure_custom_ops_registered()
-    ew_rows = _sync_scale_device(
-        getattr(weight, "_volta_bf16_ew_rows", None), weight.device
-    )
+    ew_rows = _sync_scale_device(weight, "_volta_bf16_ew_rows", weight.device)
     ew_scalar = int(getattr(weight, "_volta_bf16_ew_scalar", 0))
     if x.dtype != torch.bfloat16:
         orig_dtype = x.dtype
@@ -585,9 +588,7 @@ def apply_packed_bf16_linear_f32(
 ) -> torch.Tensor:
     """Apply an in-place Volta-packed BF16 weight returning exact FP32 logits."""
     _ensure_custom_ops_registered()
-    ew_rows = _sync_scale_device(
-        getattr(weight, "_volta_bf16_ew_rows", None), weight.device
-    )
+    ew_rows = _sync_scale_device(weight, "_volta_bf16_ew_rows", weight.device)
     ew_scalar = int(getattr(weight, "_volta_bf16_ew_scalar", 0))
     x_bf16 = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
     if bias is not None and bias.dtype not in (torch.bfloat16, torch.float32):
@@ -602,9 +603,7 @@ def unpack_embedding_weight(
 ) -> torch.Tensor:
     """Lookup rows from a Volta-packed FP16 embedding table as bit-exact BF16."""
     _ensure_custom_ops_registered()
-    ew_tensor = _sync_scale_device(
-        getattr(weight, "_volta_bf16_ew_tensor", None), weight.device
-    )
+    ew_tensor = _sync_scale_device(weight, "_volta_bf16_ew_tensor", weight.device)
     if ew_tensor is None:
         raise RuntimeError(
             "Packed BF16 embedding weight is missing _volta_bf16_ew_tensor metadata"

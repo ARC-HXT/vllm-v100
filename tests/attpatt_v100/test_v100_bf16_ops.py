@@ -913,7 +913,7 @@ def test_coverage_auditor_negative_control() -> None:
 
 
 def test_bf16_non_default_stream_cuda_graph_rowcol_and_skinny() -> None:
-    """P1-1/P1-2: fresh non-default capture streams for rowcol(M=256) & skinny."""
+    """Sequential multi-stream capture (decode+skinny+rowcol) & 6-stream pool."""
     dev = torch.device("cuda")
     g = torch.Generator(device=dev).manual_seed(603)
     w_ref = (
@@ -931,34 +931,101 @@ def test_bf16_non_default_stream_cuda_graph_rowcol_and_skinny() -> None:
     ref_big = x_big.float() @ w_ref.float().t() + bias.float()
     ref_small = x_small.float() @ w_ref.float().t() + bias.float()
 
-    # Capture on two distinct fresh non-default streams with zero prior calls on them.
+    # Decode attention fixtures (reserved once on default stream like vLLM startup).
+    d, kv_h, q_h, page = 128, 2, 8, 16
+    raw = torch.zeros(2, kv_h, page, 2 * d, dtype=torch.bfloat16, device=dev)
+    kc = raw[..., :d].permute(0, 2, 1, 3)
+    vc = raw[..., d:].permute(0, 2, 1, 3)
+    ks = torch.randn(16, kv_h, d, generator=g, device=dev, dtype=torch.bfloat16)
+    vs = torch.randn(16, kv_h, d, generator=g, device=dev, dtype=torch.bfloat16)
+    torch.ops._attpatt_v100_ops.reshape_and_cache_bf16(
+        ks, vs, raw, torch.arange(16, dtype=torch.int64, device=dev)
+    )
+    q_dec = torch.randn(1, q_h, d, generator=g, device=dev, dtype=torch.bfloat16)
+    bt = torch.tensor([[0]], dtype=torch.int32, device=dev)
+    sl = torch.tensor([16], dtype=torch.int32, device=dev)
+    v100_ops.reserve_cuda_decode_scratch(dev, 4, q_h, head_dim=d, num_kv_heads=kv_h)
+    o_ref = torch.empty_like(q_dec)
+    v100_ops.decode_attention_bf16(q_dec, kc, vc, o_ref, bt, sl, 1.0 / math.sqrt(d))
+    torch.cuda.synchronize()
+
+    # 1. Sequential capture on s1 (like profile_cudagraph_memory) -> exit capture
+    #    -> capture on s2 (like capture_model): s2 MUST take over default scratch
+    #    and hit skinny_gemm_bf16_packed (NOT silently fall back to rowcol!).
     s1 = torch.cuda.Stream(device=dev)
     s2 = torch.cuda.Stream(device=dev)
-    torch.cuda.synchronize()
+    o1 = torch.empty_like(q_dec)
+    o2 = torch.empty_like(q_dec)
 
     g1 = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g1, stream=s1):
         y1_big = v100_bf16.apply_packed_bf16_linear(x_big, layer.weight, bias)
         y1_small = v100_bf16.apply_packed_bf16_linear(x_small, layer.weight, bias)
+        v100_ops.decode_attention_bf16(q_dec, kc, vc, o1, bt, sl, 1.0 / math.sqrt(d))
+
+    class _SkinnyHitSpy(TorchDispatchMode):
+        def __init__(self) -> None:
+            super().__init__()
+            self.skinny_hits = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops._attpatt_v100_ops.skinny_gemm_bf16_packed.default:
+                self.skinny_hits += 1
+            return func(*args, **(kwargs or {}))
 
     g2 = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g2, stream=s2):
+    with _SkinnyHitSpy() as spy, torch.cuda.graph(g2, stream=s2):
         y2_big = v100_bf16.apply_packed_bf16_linear(x_big, layer.weight, bias)
         y2_small = v100_bf16.apply_packed_bf16_linear(x_small, layer.weight, bias)
+        v100_ops.decode_attention_bf16(q_dec, kc, vc, o2, bt, sl, 1.0 / math.sqrt(d))
+    assert spy.skinny_hits == 1, (
+        "Sequential capture stream s2 must hit skinny_gemm_bf16_packed"
+    )
 
-    y1_big.zero_()
-    y1_small.zero_()
-    y2_big.zero_()
-    y2_small.zero_()
+    for t in (y1_big, y1_small, y2_big, y2_small, o1, o2):
+        t.zero_()
     g1.replay()
+    torch.cuda.synchronize()
     g2.replay()
     torch.cuda.synchronize()
 
-    for yb, ys in ((y1_big, y1_small), (y2_big, y2_small)):
+    for yb, ys, od in ((y1_big, y1_small, o1), (y2_big, y2_small, o2)):
         assert _cos_sim(yb, ref_big) > 0.9999
         assert _rel_l2(yb, ref_big) < 1.5e-2
         assert _cos_sim(ys, ref_small) > 0.9999
         assert _rel_l2(ys, ref_small) < 1.5e-2
+        assert torch.equal(od.view(torch.uint16), o_ref.view(torch.uint16))
+
+    # 2. P1-1 regression: 6 consecutive distinct fresh capture streams (8 total
+    #    with s1/s2) + eager refill + 2 more fresh streams with M=256.
+    for _ in range(6):
+        s_i = torch.cuda.Stream(device=dev)
+        gr_i = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr_i, stream=s_i):
+            y_i = v100_bf16.apply_packed_bf16_linear(x_big, layer.weight, bias)
+        y_i.zero_()
+        gr_i.replay()
+        torch.cuda.synchronize()
+        assert _cos_sim(y_i, ref_big) > 0.9999
+    # One eager call refills the spare pool so subsequent fresh captures succeed.
+    _ = v100_bf16.apply_packed_bf16_linear(x_big, layer.weight, bias)
+    for _ in range(2):
+        s_i = torch.cuda.Stream(device=dev)
+        gr_i = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr_i, stream=s_i):
+            y_i = v100_bf16.apply_packed_bf16_linear(x_big, layer.weight, bias)
+        y_i.zero_()
+        gr_i.replay()
+        torch.cuda.synchronize()
+        assert _cos_sim(y_i, ref_big) > 0.9999
+
+    # 3. P2-2 regression: _sync_scale_device caches migrated scale back on weight.
+    w_cpu_ew = layer.weight._volta_bf16_ew_tensor.cpu()
+    layer.weight._volta_bf16_ew_tensor = w_cpu_ew
+    if layer.weight._volta_bf16_ew_rows is not None:
+        layer.weight._volta_bf16_ew_rows = w_cpu_ew
+    _ = v100_bf16.dequantize_packed_bf16_weight(layer.weight)
+    assert layer.weight._volta_bf16_ew_tensor.device == layer.weight.device
 
 
 def test_bf16_ops_torch_library_opcheck() -> None:

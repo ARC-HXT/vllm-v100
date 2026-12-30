@@ -64,7 +64,7 @@ struct Bf16CublasEntry {
 };
 
 constexpr size_t kBf16CublasWorkspaceBytes = 4ULL * 1024ULL * 1024ULL;
-constexpr int kBf16CublasCaptureSparePool = 4;
+constexpr int kBf16CublasCaptureSparePool = 8;
 
 Bf16CublasEntry create_prewarmed_cublas_entry(int dev_idx, cudaStream_t stream) {
   Bf16CublasEntry entry;
@@ -109,12 +109,19 @@ struct Bf16CublasPool {
   std::mutex mu;
   std::unordered_map<Bf16CublasKey, Bf16CublasEntry, Bf16CublasKeyHash> by_stream;
   std::array<std::vector<Bf16CublasEntry>, 64> spares;
-  std::array<bool, 64> prewarmed{};
 };
 
 Bf16CublasPool& bf16_cublas_pool() {
   static Bf16CublasPool* pool = new Bf16CublasPool();
   return *pool;
+}
+
+void refill_spares_locked(Bf16CublasPool& pool, int dev_idx, cudaStream_t stream) {
+  while (static_cast<int>(pool.spares[dev_idx].size()) <
+         kBf16CublasCaptureSparePool) {
+    pool.spares[dev_idx].push_back(
+        create_prewarmed_cublas_entry(dev_idx, stream));
+  }
 }
 
 void prewarm_bf16_cublas_for_device(int dev_idx, cudaStream_t stream) {
@@ -132,14 +139,7 @@ void prewarm_bf16_cublas_for_device(int dev_idx, cudaStream_t stream) {
   if (pool.by_stream.find(key) == pool.by_stream.end()) {
     pool.by_stream.emplace(key, create_prewarmed_cublas_entry(dev_idx, stream));
   }
-  if (!pool.prewarmed[dev_idx]) {
-    while (static_cast<int>(pool.spares[dev_idx].size()) <
-           kBf16CublasCaptureSparePool) {
-      pool.spares[dev_idx].push_back(
-          create_prewarmed_cublas_entry(dev_idx, stream));
-    }
-    pool.prewarmed[dev_idx] = true;
-  }
+  refill_spares_locked(pool, dev_idx, stream);
 }
 
 cublasHandle_t get_bf16_cublas_handle(int dev_idx, cudaStream_t stream) {
@@ -151,29 +151,31 @@ cublasHandle_t get_bf16_cublas_handle(int dev_idx, cudaStream_t stream) {
   cublasHandle_t handle = nullptr;
   {
     std::lock_guard<std::mutex> lock(pool.mu);
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing =
+        (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+         cap != cudaStreamCaptureStatusNone);
     auto it = pool.by_stream.find(key);
     if (it != pool.by_stream.end()) {
       handle = it->second.handle;
-    } else {
-      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-      const bool capturing =
-          (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
-           cap != cudaStreamCaptureStatusNone);
-      if (capturing) {
-        TORCH_CHECK(
-            !pool.spares[dev_idx].empty(),
-            "attpatt_v100: exhausted pre-warmed cuBLAS handles during CUDA graph "
-            "capture on device ", dev_idx,
-            "; run at least one eager weight pack or forward pass on this stream first");
-        Bf16CublasEntry entry = pool.spares[dev_idx].back();
-        pool.spares[dev_idx].pop_back();
-        handle = entry.handle;
-        pool.by_stream.emplace(key, entry);
-      } else {
-        Bf16CublasEntry entry = create_prewarmed_cublas_entry(dev_idx, stream);
-        handle = entry.handle;
-        pool.by_stream.emplace(key, entry);
+      if (!capturing) {
+        refill_spares_locked(pool, dev_idx, stream);
       }
+    } else if (capturing) {
+      TORCH_CHECK(
+          !pool.spares[dev_idx].empty(),
+          "attpatt_v100: exhausted pre-warmed cuBLAS handles during CUDA graph "
+          "capture on device ", dev_idx,
+          "; run at least one eager weight pack or forward pass on this stream first");
+      Bf16CublasEntry entry = pool.spares[dev_idx].back();
+      pool.spares[dev_idx].pop_back();
+      handle = entry.handle;
+      pool.by_stream.emplace(key, entry);
+    } else {
+      Bf16CublasEntry entry = create_prewarmed_cublas_entry(dev_idx, stream);
+      handle = entry.handle;
+      pool.by_stream.emplace(key, entry);
+      refill_spares_locked(pool, dev_idx, stream);
     }
   }
   check_bf16_cublas(cublasSetStream(handle, stream), "cublasSetStream");
@@ -285,37 +287,38 @@ __global__ void __launch_bounds__(256) bf16_ro_amax_general_kernel(
 }
 
 // Single-pass in-place per-tensor conversion reusing Pass 1 ew_tensor directly.
+// Single __restrict__ buffer avoids dual-pointer restrict aliasing UB.
 __global__ void __launch_bounds__(256) bf16_tensor_convert_inplace_vec_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    __half* __restrict__ y,
+    uint4* __restrict__ buf,
     const int16_t* __restrict__ tensor_exp,
     int64_t numel8) {
   const int shift = -static_cast<int>(__ldg(tensor_exp));
-  const uint4* xv = reinterpret_cast<const uint4*>(x);
-  uint4* yv = reinterpret_cast<uint4*>(y);
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < numel8;
        i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    const uint4 v = xv[i];
+    const uint4 v = buf[i];
     uint4 out;
     out.x = bf16x2_ldexp_to_half2_bits(v.x, shift);
     out.y = bf16x2_ldexp_to_half2_bits(v.y, shift);
     out.z = bf16x2_ldexp_to_half2_bits(v.z, shift);
     out.w = bf16x2_ldexp_to_half2_bits(v.w, shift);
-    yv[i] = out;
+    buf[i] = out;
   }
 }
 
 __global__ void __launch_bounds__(256) bf16_tensor_convert_inplace_general_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    __half* __restrict__ y,
+    uint16_t* __restrict__ buf,
     const int16_t* __restrict__ tensor_exp,
     int64_t numel) {
   const int shift = -static_cast<int>(__ldg(tensor_exp));
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < numel;
        i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    y[i] = volta_bf16::core::bf16_ldexp_to_half(x[i], shift);
+    const float f = volta_bf16::core::bf16_to_f32_fast(buf[i]);
+    const __half h = __float2half_rn(ldexpf(f, shift));
+    uint16_t out_bits;
+    std::memcpy(&out_bits, &h, sizeof(out_bits));
+    buf[i] = out_bits;
   }
 }
 
@@ -727,11 +730,15 @@ std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_weight_inplace_auto(
       const int64_t numel8 = numel >> 3;
       const int blocks = static_cast<int>(std::min<int64_t>((numel8 + 255) / 256, 2048));
       bf16_tensor_convert_inplace_vec_kernel<<<blocks, 256, 0, stream>>>(
-          x_ptr, y_ptr, ew_tensor.data_ptr<int16_t>(), numel8);
+          reinterpret_cast<uint4*>(w_buf.data_ptr()),
+          ew_tensor.data_ptr<int16_t>(),
+          numel8);
     } else {
       const int blocks = static_cast<int>(std::min<int64_t>((numel + 255) / 256, 2048));
       bf16_tensor_convert_inplace_general_kernel<<<blocks, 256, 0, stream>>>(
-          x_ptr, y_ptr, ew_tensor.data_ptr<int16_t>(), numel);
+          reinterpret_cast<uint16_t*>(w_buf.data_ptr()),
+          ew_tensor.data_ptr<int16_t>(),
+          numel);
     }
     check_bf16_cuda(cudaGetLastError(), "bf16_tensor_convert_inplace");
     w_buf.unsafeGetTensorImpl()->bump_version();
