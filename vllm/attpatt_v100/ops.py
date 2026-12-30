@@ -191,15 +191,16 @@ def prewarm_attn_carveouts(device=None) -> None:
         return
     if not is_sm70(device):
         return
-    if torch.cuda.is_current_stream_capturing():
-        return
     i = torch.cuda.current_device() if device is None else _dev_idx(device)
     if i in _prewarmed_attn_devs:
         return
-    fn = getattr(torch.ops._attpatt_v100_ops, "prewarm_attn_carveouts", None)
-    if fn is None:
-        return
-    fn(i)
+    with torch.cuda.device(i):
+        if torch.cuda.is_current_stream_capturing():
+            return
+        fn = getattr(torch.ops._attpatt_v100_ops, "prewarm_attn_carveouts", None)
+        if fn is None:
+            return
+        fn(i)
     _prewarmed_attn_devs.add(i)
 
 
@@ -1332,6 +1333,20 @@ def reshape_and_cache_enabled(device=None) -> bool:
     )
 
 
+def _norm_sw_prefill_meta(
+    block_table: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    seqused_k: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if cu_seqlens_q.dtype != torch.int32 or not cu_seqlens_q.is_contiguous():
+        cu_seqlens_q = cu_seqlens_q.to(torch.int32).contiguous()
+    if seqused_k.dtype != torch.int32 or not seqused_k.is_contiguous():
+        seqused_k = seqused_k.to(torch.int32).contiguous()
+    if block_table.dtype != torch.int32 or block_table.stride(-1) != 1:
+        block_table = block_table.to(torch.int32).contiguous()
+    return block_table, cu_seqlens_q, seqused_k
+
+
 def sw_prefill(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -1345,9 +1360,12 @@ def sw_prefill(
     window: int = 0,
     softcap: float = 0.0,
 ) -> torch.Tensor:
-    """Volta HMMA.884 paged causal sliding-window / softcap prefill (D in {128, 256}, FP16 I/O, FP32 softmax)."""
+    """Volta HMMA.884 paged causal/SW/softcap prefill (D=128/256/512, FP16 I/O)."""
     if _loaded is None:
         available()
+    block_table, cu_seqlens_q, seqused_k = _norm_sw_prefill_meta(
+        block_table, cu_seqlens_q, seqused_k
+    )
     torch.ops._attpatt_v100_ops.sw_prefill_fp16(
         query,
         key_cache,
@@ -1380,12 +1398,9 @@ def sw_prefill_bf16(
     """Volta HMMA.884 native BF16 paged causal/SW/softcap prefill (D=128/256/512)."""
     if _loaded is None:
         available()
-    if cu_seqlens_q.dtype != torch.int32 or not cu_seqlens_q.is_contiguous():
-        cu_seqlens_q = cu_seqlens_q.to(torch.int32).contiguous()
-    if seqused_k.dtype != torch.int32 or not seqused_k.is_contiguous():
-        seqused_k = seqused_k.to(torch.int32).contiguous()
-    if block_table.dtype != torch.int32 or block_table.stride(-1) != 1:
-        block_table = block_table.to(torch.int32).contiguous()
+    block_table, cu_seqlens_q, seqused_k = _norm_sw_prefill_meta(
+        block_table, cu_seqlens_q, seqused_k
+    )
     torch.ops._attpatt_v100_ops.sw_prefill_bf16(
         query,
         key_cache,

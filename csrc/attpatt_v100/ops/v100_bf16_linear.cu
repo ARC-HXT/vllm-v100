@@ -61,8 +61,10 @@ struct Bf16CublasEntry {
   cublasHandle_t handle = nullptr;
   void* workspace = nullptr;
   size_t workspace_bytes = 0;
+  cudaEvent_t done_event = nullptr;
   uint64_t last_used = 0;
   bool captured = false;
+  int active_leases = 0;
 };
 
 struct ScopedCudaPtr {
@@ -77,6 +79,9 @@ struct ScopedCudaPtr {
 struct ScopedCublasEntry {
   Bf16CublasEntry entry;
   ~ScopedCublasEntry() {
+    if (entry.done_event != nullptr) {
+      cudaEventDestroy(entry.done_event);
+    }
     if (entry.handle != nullptr) {
       cublasDestroy(entry.handle);
     }
@@ -89,6 +94,7 @@ struct ScopedCublasEntry {
     entry.handle = nullptr;
     entry.workspace = nullptr;
     entry.workspace_bytes = 0;
+    entry.done_event = nullptr;
     return out;
   }
 };
@@ -112,6 +118,9 @@ Bf16CublasEntry create_prewarmed_cublas_entry(int dev_idx, cudaStream_t stream) 
       cublasSetWorkspace(
           guard.entry.handle, guard.entry.workspace, guard.entry.workspace_bytes),
       "cublasSetWorkspace");
+  check_bf16_cuda(
+      cudaEventCreateWithFlags(&guard.entry.done_event, cudaEventDisableTiming),
+      "cudaEventCreateWithFlags cublas done_event");
   check_bf16_cublas(cublasSetStream(guard.entry.handle, stream), "cublasSetStream");
 
   // Run a tiny 16x16x16 FP16->FP32 dummy GEMM outside graph capture so cuBLAS
@@ -163,18 +172,23 @@ bool try_recycle_lru_stream_entry_locked(
     int dev_idx,
     uintptr_t exclude_stream,
     Bf16CublasEntry& out_entry) {
-  size_t dev_count = 0;
+  // Caller MUST NOT be in CUDA stream capture (cudaEventQuery is non-capture only)
+  // and MUST hold pool.mu with current CUDA device set to dev_idx.
+  size_t non_captured_count = 0;
   auto victim = pool.by_stream.end();
   for (auto it = pool.by_stream.begin(); it != pool.by_stream.end(); ++it) {
     if (it->first.dev_idx != dev_idx) continue;
-    ++dev_count;
+    if (it->second.captured) continue;
+    ++non_captured_count;
     if (it->first.stream == 0 || it->first.stream == exclude_stream) continue;
+    if (it->second.active_leases > 0 || it->second.done_event == nullptr) continue;
+    if (cudaEventQuery(it->second.done_event) != cudaSuccess) continue;
     if (victim == pool.by_stream.end() ||
         it->second.last_used < victim->second.last_used) {
       victim = it;
     }
   }
-  if (dev_count < kBf16CublasMaxStreamsPerDevice ||
+  if (non_captured_count < kBf16CublasMaxStreamsPerDevice ||
       victim == pool.by_stream.end()) {
     return false;
   }
@@ -182,6 +196,55 @@ bool try_recycle_lru_stream_entry_locked(
   pool.by_stream.erase(victim);
   return true;
 }
+
+struct CublasHandleLease {
+  Bf16CublasPool* pool = nullptr;
+  Bf16CublasKey key{0, 0};
+  cudaStream_t stream = nullptr;
+  cublasHandle_t handle = nullptr;
+  cudaEvent_t done_event = nullptr;
+  bool capturing = false;
+
+  CublasHandleLease() = default;
+  CublasHandleLease(
+      Bf16CublasPool* pool_,
+      Bf16CublasKey key_,
+      cudaStream_t stream_,
+      cublasHandle_t handle_,
+      cudaEvent_t done_event_,
+      bool capturing_)
+      : pool(pool_),
+        key(key_),
+        stream(stream_),
+        handle(handle_),
+        done_event(done_event_),
+        capturing(capturing_) {}
+  CublasHandleLease(const CublasHandleLease&) = delete;
+  CublasHandleLease& operator=(const CublasHandleLease&) = delete;
+  CublasHandleLease(CublasHandleLease&& o) noexcept
+      : pool(o.pool),
+        key(o.key),
+        stream(o.stream),
+        handle(o.handle),
+        done_event(o.done_event),
+        capturing(o.capturing) {
+    o.pool = nullptr;
+    o.handle = nullptr;
+    o.done_event = nullptr;
+  }
+  ~CublasHandleLease() {
+    if (pool == nullptr) return;
+    if (!capturing && done_event != nullptr) {
+      (void)cudaEventRecord(done_event, stream);
+    }
+    std::lock_guard<std::mutex> lock(pool->mu);
+    auto it = pool->by_stream.find(key);
+    if (it != pool->by_stream.end() && it->second.active_leases > 0) {
+      --it->second.active_leases;
+      it->second.last_used = ++pool->clock;
+    }
+  }
+};
 
 void prewarm_bf16_cublas_for_device(int dev_idx, cudaStream_t stream) {
   TORCH_CHECK(
@@ -201,55 +264,51 @@ void prewarm_bf16_cublas_for_device(int dev_idx, cudaStream_t stream) {
       entry = create_prewarmed_cublas_entry(dev_idx, stream);
     }
     entry.last_used = ++pool.clock;
+    entry.captured = false;
+    entry.active_leases = 0;
     pool.by_stream.emplace(key, entry);
   }
   refill_spares_locked(pool, dev_idx, stream);
 }
 
-cublasHandle_t get_bf16_cublas_handle(int dev_idx, cudaStream_t stream) {
+CublasHandleLease acquire_bf16_cublas_handle(int dev_idx, cudaStream_t stream) {
   TORCH_CHECK(
       dev_idx >= 0 && dev_idx < 64,
       "attpatt_v100: invalid CUDA device index: ", dev_idx);
   auto& pool = bf16_cublas_pool();
   const Bf16CublasKey key{dev_idx, reinterpret_cast<uintptr_t>(stream)};
   cublasHandle_t handle = nullptr;
+  cudaEvent_t done_event = nullptr;
+  bool capturing = false;
   {
     std::lock_guard<std::mutex> lock(pool.mu);
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    const bool capturing =
+    capturing =
         (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
          cap != cudaStreamCaptureStatusNone);
     auto it = pool.by_stream.find(key);
     if (it != pool.by_stream.end()) {
       it->second.last_used = ++pool.clock;
       if (capturing) it->second.captured = true;
+      ++it->second.active_leases;
       handle = it->second.handle;
+      done_event = it->second.done_event;
       if (!capturing) {
         refill_spares_locked(pool, dev_idx, stream);
       }
     } else if (capturing) {
-      Bf16CublasEntry entry;
-      if (!pool.spares[dev_idx].empty()) {
-        entry = pool.spares[dev_idx].back();
-        pool.spares[dev_idx].pop_back();
-        Bf16CublasEntry evicted;
-        if (try_recycle_lru_stream_entry_locked(
-                pool, dev_idx, key.stream, evicted)) {
-          // Keep workspace alive (never cudaFree graph-referenced buffers);
-          // return handle to spare pool so ephemeral capture streams stay bounded.
-          pool.spares[dev_idx].push_back(evicted);
-        }
-      } else {
-        TORCH_CHECK(
-            try_recycle_lru_stream_entry_locked(
-                pool, dev_idx, key.stream, entry),
-            "attpatt_v100: exhausted pre-warmed cuBLAS handles during CUDA graph "
-            "capture on device ", dev_idx,
-            "; run at least one eager weight pack or forward pass on this stream first");
-      }
+      TORCH_CHECK(
+          !pool.spares[dev_idx].empty(),
+          "attpatt_v100: exhausted pre-warmed cuBLAS handles during CUDA graph "
+          "capture on device ", dev_idx,
+          "; run at least one eager weight pack or forward pass on this stream first");
+      Bf16CublasEntry entry = pool.spares[dev_idx].back();
+      pool.spares[dev_idx].pop_back();
       entry.last_used = ++pool.clock;
       entry.captured = true;
+      entry.active_leases = 1;
       handle = entry.handle;
+      done_event = entry.done_event;
       pool.by_stream.emplace(key, entry);
     } else {
       Bf16CublasEntry entry;
@@ -258,13 +317,17 @@ cublasHandle_t get_bf16_cublas_handle(int dev_idx, cudaStream_t stream) {
         entry = create_prewarmed_cublas_entry(dev_idx, stream);
       }
       entry.last_used = ++pool.clock;
+      entry.captured = false;
+      entry.active_leases = 1;
       handle = entry.handle;
+      done_event = entry.done_event;
       pool.by_stream.emplace(key, entry);
       refill_spares_locked(pool, dev_idx, stream);
     }
   }
+  CublasHandleLease lease(&pool, key, stream, handle, done_event, capturing);
   check_bf16_cublas(cublasSetStream(handle, stream), "cublasSetStream");
-  return handle;
+  return lease;
 }
 
 __device__ __forceinline__ float ro_fmax_and_nonfinite_bf16x2(
@@ -654,7 +717,8 @@ at::Tensor bf16_linear_rowcol_impl(
   }
 
   at::Tensor scratch = at::empty({m_chunk, n_chunk}, x_bf16.options().dtype(torch::kFloat32));
-  cublasHandle_t handle = get_bf16_cublas_handle(dev.index(), stream);
+  CublasHandleLease cublas_lease = acquire_bf16_cublas_handle(dev.index(), stream);
+  cublasHandle_t handle = cublas_lease.handle;
   const __half* a_base = reinterpret_cast<const __half*>(a16.data_ptr());
   const __half* w_base = reinterpret_cast<const __half*>(w16.data_ptr());
   const int64_t ldw = w16.stride(0);

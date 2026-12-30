@@ -1102,3 +1102,79 @@ def test_bf16_ops_torch_library_opcheck() -> None:
         (logits, 0),
         test_utils=("test_schema", "test_faketensor"),
     )
+
+
+def test_bf16_linear_rowcol_40_cuda_graphs_and_concurrent_streams():
+    """P1-A: 40 captured CUDA graphs + 48 concurrent streams must have zero aliasing."""
+    dev = torch.device("cuda")
+    m, k, n = 256, 512, 512
+    g = torch.Generator(device=dev).manual_seed(2026)
+    w_bf16 = torch.randn(n, k, generator=g, device=dev, dtype=torch.bfloat16)
+    w_ref = w_bf16.float()
+    ws = torch.zeros(1, dtype=torch.int32, device=dev)
+    ew_rows, ew_sc, _, _ = torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
+        w_bf16, ws, 15
+    )
+    w16 = w_bf16.view(torch.float16)
+    ew_arg = ew_rows if ew_rows.numel() == n else None
+
+    # 1. Capture 40 independent CUDA graphs on 40 distinct streams (>32 LRU cap!).
+    num_graphs = 40
+    streams = [torch.cuda.Stream(device=dev) for _ in range(num_graphs)]
+    graphs = [torch.cuda.CUDAGraph() for _ in range(num_graphs)]
+    xs = [
+        torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16)
+        * (0.5 + 0.05 * i)
+        for i in range(num_graphs)
+    ]
+    refs = [(x.float() @ w_ref.t()) for x in xs]
+    ys = []
+    for i in range(num_graphs):
+        with torch.cuda.stream(streams[i]):
+            _ = torch.ops._attpatt_v100_ops.bf16_linear_rowcol(
+                xs[i], w16, ew_arg, ew_sc, None, 128
+            )
+        streams[i].synchronize()
+        with torch.cuda.graph(graphs[i], stream=streams[i]):
+            y_i = torch.ops._attpatt_v100_ops.bf16_linear_rowcol(
+                xs[i], w16, ew_arg, ew_sc, None, 128
+            )
+        ys.append(y_i)
+
+    # Replay all 40 graphs concurrently across their 40 streams for 5 rounds.
+    for _ in range(5):
+        for y_i in ys:
+            y_i.zero_()
+        torch.cuda.synchronize()
+        for i in range(num_graphs):
+            with torch.cuda.stream(streams[i]):
+                graphs[i].replay()
+        torch.cuda.synchronize()
+        for i in range(num_graphs):
+            assert torch.isfinite(ys[i]).all(), f"Graph {i} non-finite"
+            assert _cos_sim(ys[i], refs[i]) > 0.9999, (
+                f"Graph {i} workspace aliasing detected"
+            )
+
+    # 2. Launch 48 concurrent non-default streams (>32 cap) without graph capture.
+    num_streams = 48
+    c_streams = [torch.cuda.Stream(device=dev) for _ in range(num_streams)]
+    c_xs = [
+        torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16)
+        * (0.25 + 0.03 * i)
+        for i in range(num_streams)
+    ]
+    c_refs = [(x.float() @ w_ref.t()) for x in c_xs]
+    c_ys = [None] * num_streams
+    for _ in range(3):
+        for i in range(num_streams):
+            with torch.cuda.stream(c_streams[i]):
+                c_ys[i] = torch.ops._attpatt_v100_ops.bf16_linear_rowcol(
+                    c_xs[i], w16, ew_arg, ew_sc, None, 128
+                )
+        torch.cuda.synchronize()
+        for i in range(num_streams):
+            assert torch.isfinite(c_ys[i]).all(), f"Stream {i} non-finite"
+            assert _cos_sim(c_ys[i], c_refs[i]) > 0.9999, (
+                f"Concurrent stream {i} workspace aliasing detected"
+            )

@@ -1337,3 +1337,179 @@ def test_triton_attn_bf16_non_sm70_and_unaligned_decode_kv_fallback(monkeypatch)
     v_u = torch.zeros(2, 8, 128, dtype=torch.bfloat16)
     impl.do_kv_cache_update(layer, k_u, v_u, kv, slot_map)
     assert [c[0] for c in calls] == ["kv_triton"]
+
+
+def test_p2_prewarm_device_ctx_and_fp16_layout_and_sw_prefill_int64(monkeypatch):
+    """P2-A & P2-B: prewarm device ctx, is_sm70 order, FP16 layout & int64 meta."""
+    import contextlib
+
+    from vllm.attpatt_v100 import bf16
+    from vllm.attpatt_v100 import ops as v100_ops
+    from vllm.v1.attention.backends import triton_attn as ta
+
+    # 1. P2-A: prewarm_attn_carveouts must enter torch.cuda.device(i) BEFORE
+    #    checking is_current_stream_capturing().
+    events = []
+
+    @contextlib.contextmanager
+    def _fake_cuda_device(idx):
+        events.append(("enter_dev", idx))
+        try:
+            yield
+        finally:
+            events.append(("exit_dev", idx))
+
+    class _DummyOps:
+        def prewarm_attn_carveouts(self, idx):
+            events.append(("prewarm", idx))
+
+    monkeypatch.setattr(v100_ops, "_prewarmed_attn_devs", set())
+    monkeypatch.setattr(v100_ops, "available", lambda: True)
+    monkeypatch.setattr(v100_ops, "is_sm70", lambda dev=None: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", _fake_cuda_device)
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_current_stream_capturing",
+        lambda: (events.append(("cap_check", None)), False)[1],
+    )
+    monkeypatch.setattr(torch.ops, "_attpatt_v100_ops", _DummyOps(), raising=False)
+    v100_ops.prewarm_attn_carveouts(torch.device("cuda", 3))
+    assert events == [
+        ("enter_dev", 3),
+        ("cap_check", None),
+        ("prewarm", 3),
+        ("exit_dev", 3),
+    ]
+
+    # 2. P2-A: MetadataBuilder must check is_sm70(device) BEFORE v100_bf16_enabled.
+    layers = {
+        "l0": types.SimpleNamespace(
+            impl=ta.TritonAttentionImpl(
+                num_heads=8,
+                head_size=128,
+                scale=128**-0.5,
+                num_kv_heads=2,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="auto",
+            )
+        )
+    }
+    kv_spec, vllm_config, _, _ = _make_fake_builder_env(
+        monkeypatch, ta, head_size=128, num_kv_heads=2, layers=layers
+    )
+    bf16_calls = []
+    monkeypatch.setattr(v100_ops, "is_sm70", lambda dev=None: False)
+    monkeypatch.setattr(
+        bf16,
+        "v100_bf16_enabled",
+        lambda cap=None: (bf16_calls.append(cap), True)[1],
+    )
+    ta.TritonAttentionMetadataBuilder(
+        kv_spec, ["l0"], vllm_config, torch.device("cuda:0")
+    )
+    assert bf16_calls == []
+
+    # 3. P2-B: FP16 decode & sw_prefill must symmetrically fall back on unaligned ptr.
+    orig_sw_prefill = v100_ops.sw_prefill
+    calls = _Calls()
+    monkeypatch.setattr(ta, "_attpatt_ops_mod", v100_ops)
+    monkeypatch.setattr(ta, "_attpatt_v100_decode", calls.kernel("decode_fp16"))
+    monkeypatch.setattr(ta, "_attpatt_decode_dims", (128,))
+    monkeypatch.setattr(ta, "_attpatt_decode_groups", (1, 2, 3, 4))
+    monkeypatch.setattr(ta, "_attpatt_decode_softcap", False)
+    monkeypatch.setattr(ta, "_attpatt_prefill", None)
+    monkeypatch.setattr(ta, "unified_attention", calls.kernel("unified"))
+    monkeypatch.setattr(v100_ops, "sw_prefill", calls.kernel("sw_prefill_fp16"))
+    monkeypatch.setattr(v100_ops, "is_16b_aligned", lambda t: False)
+
+    impl = ta.TritonAttentionImpl(
+        num_heads=32,
+        head_size=128,
+        scale=128**-0.5,
+        num_kv_heads=8,
+        alibi_slopes=None,
+        sliding_window=1024,
+        kv_cache_dtype="auto",
+    )
+    impl._attpatt_sw_en = True
+    layer = types.SimpleNamespace(
+        _k_scale=torch.ones(1),
+        _v_scale=torch.ones(1),
+        _q_scale=torch.ones(1),
+    )
+    kv_f16 = torch.zeros(16, 8, 16, 256, dtype=torch.float16)
+    q_dec = torch.zeros(2, 32, 128, dtype=torch.float16)
+    md_dec = types.SimpleNamespace(
+        num_actual_tokens=2,
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        max_query_len=1,
+        max_seq_len=32,
+        seq_lens=torch.tensor([16, 32], dtype=torch.int32),
+        block_table=torch.zeros(2, 2, dtype=torch.int32),
+        seq_threshold_3D=8,
+        num_par_softmax_segments=16,
+        softmax_segm_output=None,
+        softmax_segm_max=None,
+        softmax_segm_expsum=None,
+        causal=True,
+        mm_prefix_range_tensor=None,
+        rswa_prefix_lens=None,
+        rswa_window=None,
+        attpatt_num_decodes=2,
+    )
+    impl.forward(
+        layer, q_dec, None, None, kv_f16, md_dec, output=torch.zeros_like(q_dec)
+    )
+    assert [c[0] for c in calls] == ["unified"]
+
+    calls.clear()
+    q_pre = torch.zeros(128, 32, 128, dtype=torch.float16)
+    md_pre = types.SimpleNamespace(
+        num_actual_tokens=128,
+        query_start_loc=torch.tensor([0, 128], dtype=torch.int32),
+        max_query_len=128,
+        max_seq_len=128,
+        seq_lens=torch.tensor([128], dtype=torch.int32),
+        block_table=torch.zeros(1, 8, dtype=torch.int32),
+        seq_threshold_3D=8,
+        num_par_softmax_segments=16,
+        softmax_segm_output=None,
+        softmax_segm_max=None,
+        softmax_segm_expsum=None,
+        causal=True,
+        mm_prefix_range_tensor=None,
+        rswa_prefix_lens=None,
+        rswa_window=None,
+        attpatt_num_decodes=0,
+    )
+    impl.forward(
+        layer, q_pre, None, None, kv_f16, md_pre, output=torch.zeros_like(q_pre)
+    )
+    assert [c[0] for c in calls] == ["unified"]
+
+    # 4. P2-B: ops.sw_prefill normalizes int64 metadata to contiguous int32.
+    seen_meta = []
+
+    class _SwCaptureOps:
+        def sw_prefill_fp16(
+            self, q, kc, vc, o, bt, cu, sk, m_max, scale, win, sc
+        ):
+            seen_meta.append((bt.dtype, bt.is_contiguous(), cu.dtype, sk.dtype))
+
+    monkeypatch.setattr(v100_ops, "sw_prefill", orig_sw_prefill)
+    monkeypatch.setattr(v100_ops, "_loaded", True)
+    monkeypatch.setattr(
+        torch.ops, "_attpatt_v100_ops", _SwCaptureOps(), raising=False
+    )
+    bt_i64 = torch.zeros(1, 4, dtype=torch.int64)
+    cu_i64 = torch.tensor([0, 16], dtype=torch.int64)
+    sk_i64 = torch.tensor([16], dtype=torch.int64)
+    qf = torch.zeros(16, 8, 128, dtype=torch.float16)
+    kf = torch.zeros(4, 16, 2, 128, dtype=torch.float16)
+    vf = torch.zeros(4, 16, 2, 128, dtype=torch.float16)
+    v100_ops.sw_prefill(
+        qf, kf, vf, torch.zeros_like(qf), bt_i64, cu_i64, sk_i64, 16, 128**-0.5
+    )
+    assert seen_meta == [(torch.int32, True, torch.int32, torch.int32)]

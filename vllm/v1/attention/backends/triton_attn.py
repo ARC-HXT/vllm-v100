@@ -103,6 +103,46 @@ def _attpatt_is_sm70_cuda(t: torch.Tensor) -> bool:
         and t.is_cuda
         and _attpatt_ops_mod.is_sm70(t.device)
     )
+
+
+def _attn_layout_ok(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    output: torch.Tensor,
+) -> bool:
+    """Return True when Q/KV/O satisfy SM70 16B alignment and 8-element strides."""
+    align_fn = (
+        _attpatt_ops_mod.is_16b_aligned
+        if _attpatt_ops_mod is not None
+        else (lambda t: torch.compiler.is_compiling() or (t.data_ptr() & 15) == 0)
+    )
+    return (
+        query.stride(2) == 1
+        and key_cache.stride(3) == 1
+        and value_cache.stride(3) == 1
+        and output.stride(2) == 1
+        and (
+            (
+                query.stride(0)
+                | query.stride(1)
+                | key_cache.stride(0)
+                | key_cache.stride(1)
+                | key_cache.stride(2)
+                | value_cache.stride(0)
+                | value_cache.stride(1)
+                | value_cache.stride(2)
+                | output.stride(0)
+                | output.stride(1)
+            )
+            & 7
+        )
+        == 0
+        and align_fn(query)
+        and align_fn(key_cache)
+        and align_fn(value_cache)
+        and align_fn(output)
+    )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVQuantMode,
@@ -237,41 +277,39 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         if _attpatt_ops_mod is not None and device.type == "cuda":
             if _attpatt_ops_mod.is_sm70(device) and _attpatt_ops_mod.available():
                 _attpatt_ops_mod.prewarm_attn_carveouts(device)
-            from vllm.attpatt_v100.bf16 import v100_bf16_enabled
+                from vllm.attpatt_v100.bf16 import v100_bf16_enabled
 
-            if (
-                v100_bf16_enabled()
-                and _attpatt_ops_mod.is_sm70(device)
-                and _attpatt_ops_mod.available()
-                and hasattr(torch.ops._attpatt_v100_ops, "decode_attn_bf16")
-                and (
-                    kv_cache_spec.dtype == torch.bfloat16
-                    or model_config.dtype == torch.bfloat16
-                )
-            ):
-                if _os.environ.get("ATTPATT_V100_MIXED") != "0":
-                    self._attpatt_bf16_mixed = True
-                bf16_max_rows = max(
-                    vllm_config.scheduler_config.max_num_seqs,
-                    vllm_config.compilation_config.max_cudagraph_capture_size or 0,
-                )
-                for hq, hkv, hd in _attpatt_decode_geometries(
-                    vllm_config,
-                    layer_names,
-                    self.num_heads_q,
-                    self.num_heads_kv,
-                    self.headdim,
-                    decode_dims=_attpatt_ops_mod.CUDA_AOT_HEAD_DIMS,
-                    decode_groups=_attpatt_ops_mod.CUDA_AOT_MAX_GROUPS,
-                    decode_softcap=True,
-                ):
-                    _attpatt_ops_mod.reserve_cuda_decode_scratch(
-                        device,
-                        bf16_max_rows,
-                        hq,
-                        head_dim=hd,
-                        num_kv_heads=hkv,
+                if (
+                    v100_bf16_enabled((7, 0))
+                    and hasattr(torch.ops._attpatt_v100_ops, "decode_attn_bf16")
+                    and (
+                        kv_cache_spec.dtype == torch.bfloat16
+                        or model_config.dtype == torch.bfloat16
                     )
+                ):
+                    if _os.environ.get("ATTPATT_V100_MIXED") != "0":
+                        self._attpatt_bf16_mixed = True
+                    bf16_max_rows = max(
+                        vllm_config.scheduler_config.max_num_seqs,
+                        vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+                    )
+                    for hq, hkv, hd in _attpatt_decode_geometries(
+                        vllm_config,
+                        layer_names,
+                        self.num_heads_q,
+                        self.num_heads_kv,
+                        self.headdim,
+                        decode_dims=_attpatt_ops_mod.CUDA_AOT_HEAD_DIMS,
+                        decode_groups=_attpatt_ops_mod.CUDA_AOT_MAX_GROUPS,
+                        decode_softcap=True,
+                    ):
+                        _attpatt_ops_mod.reserve_cuda_decode_scratch(
+                            device,
+                            bf16_max_rows,
+                            hq,
+                            head_dim=hd,
+                            num_kv_heads=hkv,
+                        )
         if _attpatt_mixed or self._attpatt_bf16_mixed:
             self._init_reorder_batch_threshold(1)
 
@@ -960,32 +998,7 @@ class TritonAttentionImpl(AttentionImpl):
                     bf16_kw,
                 )
             dec_bf16, pre_bf16, win_toks, bf16_kw = bf16_route
-            bf16_layout_ok = (
-                query.stride(2) == 1
-                and key_cache.stride(3) == 1
-                and value_cache.stride(3) == 1
-                and output.stride(2) == 1
-                and (
-                    (
-                        query.stride(0)
-                        | query.stride(1)
-                        | key_cache.stride(0)
-                        | key_cache.stride(1)
-                        | key_cache.stride(2)
-                        | value_cache.stride(0)
-                        | value_cache.stride(1)
-                        | value_cache.stride(2)
-                        | output.stride(0)
-                        | output.stride(1)
-                    )
-                    & 7
-                )
-                == 0
-                and _attpatt_ops_mod.is_16b_aligned(query)
-                and _attpatt_ops_mod.is_16b_aligned(key_cache)
-                and _attpatt_ops_mod.is_16b_aligned(value_cache)
-                and _attpatt_ops_mod.is_16b_aligned(output)
-            )
+            bf16_layout_ok = _attn_layout_ok(query, key_cache, value_cache, output)
             if (
                 bf16_layout_ok
                 and self._use_sm70_bf16_decode
@@ -1101,9 +1114,10 @@ class TritonAttentionImpl(AttentionImpl):
                     kw["softcap"] = self.logits_soft_cap
                 route = self._attpatt_route = (dec, pre, win_toks, kw)
             dec, pre, window, _attpatt_kw = route
+            fp16_layout_ok = _attn_layout_ok(query, key_cache, value_cache, output)
             # v0.33 KV layout: key_cache / value_cache are strided views [blocks, page, kv_heads, D] of the
             # [blocks, kv_heads, page, 2 * D] cache (the kernels take strides; head_dim stays contiguous)
-            if dec and max_seqlen_q == 1:
+            if fp16_layout_ok and dec and max_seqlen_q == 1:
                 q_in = query if num_actual_tokens == query.shape[0] else query[:num_actual_tokens]
                 o_in = output if num_actual_tokens == output.shape[0] else output[:num_actual_tokens]
                 _attpatt_v100_decode(q_in, key_cache, value_cache, o_in,
@@ -1123,7 +1137,7 @@ class TritonAttentionImpl(AttentionImpl):
                 # attpatt V100 prefill patch: prefill rows on tensor cores; decode rows [0, nd) on the CUDA decode
                 # kernel where it serves the geometry, otherwise on the stock kernel restricted to those rows
                 qsl_cpu = attn_metadata.attpatt_qsl_cpu
-                if nd > 0 and dec:
+                if nd > 0 and dec and fp16_layout_ok:
                     _attpatt_v100_decode(query[:nd], key_cache, value_cache, output[:nd], block_table[:nd],
                                          seqused_k[:nd], self.scale, **_attpatt_kw)
                 elif nd > 0:
@@ -1152,7 +1166,8 @@ class TritonAttentionImpl(AttentionImpl):
                         chunk_lookback=self.chunk_lookback, use_td=self.use_td,
                         mm_prefix_clamp_sliding_window=getattr(layer, "mm_prefix_clamp_sliding_window", False))
                 if (
-                    self._attpatt_sw_full
+                    fp16_layout_ok
+                    and self._attpatt_sw_full
                     and max_seqlen_q >= 128
                     and query.dtype == torch.float16
                     and self.head_size in (128, 256, 512)
@@ -1162,24 +1177,28 @@ class TritonAttentionImpl(AttentionImpl):
                 ):
                     q_in = query if (nd == 0 and num_actual_tokens == query.shape[0]) else query[nd:num_actual_tokens]
                     o_in = output if (nd == 0 and num_actual_tokens == output.shape[0]) else output[nd:num_actual_tokens]
-                    _attpatt_ops_mod.sw_prefill(
-                        q_in,
-                        key_cache,
-                        value_cache,
-                        o_in,
-                        block_table[nd:] if nd > 0 else block_table,
-                        (cu_seqlens_q[nd:] - nd) if nd > 0 else cu_seqlens_q,
-                        seqused_k[nd:] if nd > 0 else seqused_k,
-                        max_seqlen_q,
-                        self.scale,
-                        window=window,
-                        softcap=float(self.logits_soft_cap or 0.0),
-                    )
-                    return output
+                    if (
+                        _attpatt_ops_mod.is_16b_aligned(q_in)
+                        and _attpatt_ops_mod.is_16b_aligned(o_in)
+                    ):
+                        _attpatt_ops_mod.sw_prefill(
+                            q_in,
+                            key_cache,
+                            value_cache,
+                            o_in,
+                            block_table[nd:] if nd > 0 else block_table,
+                            (cu_seqlens_q[nd:] - nd) if nd > 0 else cu_seqlens_q,
+                            seqused_k[nd:] if nd > 0 else seqused_k,
+                            max_seqlen_q,
+                            self.scale,
+                            window=window,
+                            softcap=float(self.logits_soft_cap or 0.0),
+                        )
+                        return output
                 _attpatt_prefill(query, key_cache, value_cache, output, block_table, qsl_cpu, seq_lens_cpu, nd,
                                  qsl_cpu.shape[0] - 1, self.scale, **_attpatt_kw)
                 return output
-            if dec and nd > 0:
+            if fp16_layout_ok and dec and nd > 0:
                 # rows [0, nd) are decode requests with one query token each: CUDA kernel; the rest: stock kernel
                 _attpatt_v100_decode(query[:nd], key_cache, value_cache, output[:nd], block_table[:nd],
                                      seqused_k[:nd], self.scale, **_attpatt_kw)
@@ -1190,7 +1209,8 @@ class TritonAttentionImpl(AttentionImpl):
                 if isinstance(causal, torch.Tensor):
                     causal = causal[nd:]
             if (
-                self._attpatt_sw_en
+                fp16_layout_ok
+                and self._attpatt_sw_en
                 and max_seqlen_q >= 128
                 and attn_metadata.causal is True
                 and window is not None
@@ -1202,20 +1222,24 @@ class TritonAttentionImpl(AttentionImpl):
             ):
                 q_in = query if (q_lo == 0 and num_actual_tokens == query.shape[0]) else query[q_lo:num_actual_tokens]
                 o_in = output if (q_lo == 0 and num_actual_tokens == output.shape[0]) else output[q_lo:num_actual_tokens]
-                _attpatt_ops_mod.sw_prefill(
-                    q_in,
-                    key_cache,
-                    value_cache,
-                    o_in,
-                    block_table,
-                    cu_seqlens_q,
-                    seqused_k,
-                    max_seqlen_q,
-                    self.scale,
-                    window=window,
-                    softcap=float(self.logits_soft_cap or 0.0),
-                )
-                return output
+                if (
+                    _attpatt_ops_mod.is_16b_aligned(q_in)
+                    and _attpatt_ops_mod.is_16b_aligned(o_in)
+                ):
+                    _attpatt_ops_mod.sw_prefill(
+                        q_in,
+                        key_cache,
+                        value_cache,
+                        o_in,
+                        block_table,
+                        cu_seqlens_q,
+                        seqused_k,
+                        max_seqlen_q,
+                        self.scale,
+                        window=window,
+                        softcap=float(self.logits_soft_cap or 0.0),
+                    )
+                    return output
         if not self._is_per_token_head_quant:
             descale_shape = (
                 attn_metadata.query_start_loc.shape[0] - 1,

@@ -1111,6 +1111,8 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
 
     const bool fast_int =
         interior && (!IS_BF16 || (m0 != -INFINITY && m1 != -INFINITY));
+    const bool m0_ok = !IS_BF16 || (m0 != -INFINITY);
+    const bool m1_ok = !IS_BF16 || (m1 != -INFINITY);
     float lsum0 = 0.0f, lsum1 = 0.0f;
 #pragma unroll
     for (int j = 0; j < N_TILES; ++j) {
@@ -1120,14 +1122,16 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
         s_acc[j][2] = exp_s1(s_acc[j][2]); s_acc[j][3] = exp_s1(s_acc[j][3]);
         s_acc[j][6] = exp_s1(s_acc[j][6]); s_acc[j][7] = exp_s1(s_acc[j][7]);
       } else {
-        s_acc[j][0] = valid_s(s_acc[j][0]) ? exp_s0(s_acc[j][0]) : 0.0f;
-        s_acc[j][1] = valid_s(s_acc[j][1]) ? exp_s0(s_acc[j][1]) : 0.0f;
-        s_acc[j][4] = valid_s(s_acc[j][4]) ? exp_s0(s_acc[j][4]) : 0.0f;
-        s_acc[j][5] = valid_s(s_acc[j][5]) ? exp_s0(s_acc[j][5]) : 0.0f;
-        s_acc[j][2] = valid_s(s_acc[j][2]) ? exp_s1(s_acc[j][2]) : 0.0f;
-        s_acc[j][3] = valid_s(s_acc[j][3]) ? exp_s1(s_acc[j][3]) : 0.0f;
-        s_acc[j][6] = valid_s(s_acc[j][6]) ? exp_s1(s_acc[j][6]) : 0.0f;
-        s_acc[j][7] = valid_s(s_acc[j][7]) ? exp_s1(s_acc[j][7]) : 0.0f;
+        auto ok0 = [&](float v) { return (m0_ok && valid_s(v)) || (IS_BF16 && isnan(v)); };
+        auto ok1 = [&](float v) { return (m1_ok && valid_s(v)) || (IS_BF16 && isnan(v)); };
+        s_acc[j][0] = ok0(s_acc[j][0]) ? exp_s0(s_acc[j][0]) : 0.0f;
+        s_acc[j][1] = ok0(s_acc[j][1]) ? exp_s0(s_acc[j][1]) : 0.0f;
+        s_acc[j][4] = ok0(s_acc[j][4]) ? exp_s0(s_acc[j][4]) : 0.0f;
+        s_acc[j][5] = ok0(s_acc[j][5]) ? exp_s0(s_acc[j][5]) : 0.0f;
+        s_acc[j][2] = ok1(s_acc[j][2]) ? exp_s1(s_acc[j][2]) : 0.0f;
+        s_acc[j][3] = ok1(s_acc[j][3]) ? exp_s1(s_acc[j][3]) : 0.0f;
+        s_acc[j][6] = ok1(s_acc[j][6]) ? exp_s1(s_acc[j][6]) : 0.0f;
+        s_acc[j][7] = ok1(s_acc[j][7]) ? exp_s1(s_acc[j][7]) : 0.0f;
       }
       lsum0 += (s_acc[j][0] + s_acc[j][1]) + (s_acc[j][4] + s_acc[j][5]);
       lsum1 += (s_acc[j][2] + s_acc[j][3]) + (s_acc[j][6] + s_acc[j][7]);
@@ -1711,6 +1715,8 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
 
     const bool fast_int =
         interior && (!IS_BF16 || (m0 != -INFINITY && m1 != -INFINITY));
+    const bool m0_ok = !IS_BF16 || (m0 != -INFINITY);
+    const bool m1_ok = !IS_BF16 || (m1 != -INFINITY);
     float lsum0 = 0.0f, lsum1 = 0.0f;
 #pragma unroll
     for (int j = 0; j < N_TILES; ++j) {
@@ -1720,14 +1726,16 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
         s_acc[j][2] = exp_s1(s_acc[j][2]); s_acc[j][3] = exp_s1(s_acc[j][3]);
         s_acc[j][6] = exp_s1(s_acc[j][6]); s_acc[j][7] = exp_s1(s_acc[j][7]);
       } else {
-        s_acc[j][0] = valid_s(s_acc[j][0]) ? exp_s0(s_acc[j][0]) : 0.0f;
-        s_acc[j][1] = valid_s(s_acc[j][1]) ? exp_s0(s_acc[j][1]) : 0.0f;
-        s_acc[j][4] = valid_s(s_acc[j][4]) ? exp_s0(s_acc[j][4]) : 0.0f;
-        s_acc[j][5] = valid_s(s_acc[j][5]) ? exp_s0(s_acc[j][5]) : 0.0f;
-        s_acc[j][2] = valid_s(s_acc[j][2]) ? exp_s1(s_acc[j][2]) : 0.0f;
-        s_acc[j][3] = valid_s(s_acc[j][3]) ? exp_s1(s_acc[j][3]) : 0.0f;
-        s_acc[j][6] = valid_s(s_acc[j][6]) ? exp_s1(s_acc[j][6]) : 0.0f;
-        s_acc[j][7] = valid_s(s_acc[j][7]) ? exp_s1(s_acc[j][7]) : 0.0f;
+        auto ok0 = [&](float v) { return (m0_ok && valid_s(v)) || (IS_BF16 && isnan(v)); };
+        auto ok1 = [&](float v) { return (m1_ok && valid_s(v)) || (IS_BF16 && isnan(v)); };
+        s_acc[j][0] = ok0(s_acc[j][0]) ? exp_s0(s_acc[j][0]) : 0.0f;
+        s_acc[j][1] = ok0(s_acc[j][1]) ? exp_s0(s_acc[j][1]) : 0.0f;
+        s_acc[j][4] = ok0(s_acc[j][4]) ? exp_s0(s_acc[j][4]) : 0.0f;
+        s_acc[j][5] = ok0(s_acc[j][5]) ? exp_s0(s_acc[j][5]) : 0.0f;
+        s_acc[j][2] = ok1(s_acc[j][2]) ? exp_s1(s_acc[j][2]) : 0.0f;
+        s_acc[j][3] = ok1(s_acc[j][3]) ? exp_s1(s_acc[j][3]) : 0.0f;
+        s_acc[j][6] = ok1(s_acc[j][6]) ? exp_s1(s_acc[j][6]) : 0.0f;
+        s_acc[j][7] = ok1(s_acc[j][7]) ? exp_s1(s_acc[j][7]) : 0.0f;
       }
       lsum0 += (s_acc[j][0] + s_acc[j][1]) + (s_acc[j][4] + s_acc[j][5]);
       lsum1 += (s_acc[j][2] + s_acc[j][3]) + (s_acc[j][6] + s_acc[j][7]);
@@ -2486,6 +2494,8 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
       };
       const bool fast_int =
           interior && (!IS_BF16 || (cur_m0 != -INFINITY && cur_m1 != -INFINITY));
+      const bool m0_ok = !IS_BF16 || (cur_m0 != -INFINITY);
+      const bool m1_ok = !IS_BF16 || (cur_m1 != -INFINITY);
       float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
       for (int j = 0; j < N_TILES; ++j) {
@@ -2499,18 +2509,20 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
           s_acc[m][j][6] = exp_s(s_acc[m][j][6], sq1, cur_m1, neg_m1s);
           s_acc[m][j][7] = exp_s(s_acc[m][j][7], sq1, cur_m1, neg_m1s);
         } else {
-          auto ex = [&](float v, float sq, float m_cur, float nm) {
-            const bool ok = IS_BF16 ? (v != -INFINITY) : (v > -FLT_MAX * 0.5f);
+          auto ex = [&](float v, float sq, float m_cur, float nm, bool m_ok) {
+            const bool ok = IS_BF16
+                                ? ((m_ok && v != -INFINITY) || isnan(v))
+                                : (v > -FLT_MAX * 0.5f);
             return ok ? exp_s(v, sq, m_cur, nm) : 0.0f;
           };
-          s_acc[m][j][0] = ex(s_acc[m][j][0], sq0, cur_m0, neg_m0s);
-          s_acc[m][j][1] = ex(s_acc[m][j][1], sq0, cur_m0, neg_m0s);
-          s_acc[m][j][4] = ex(s_acc[m][j][4], sq0, cur_m0, neg_m0s);
-          s_acc[m][j][5] = ex(s_acc[m][j][5], sq0, cur_m0, neg_m0s);
-          s_acc[m][j][2] = ex(s_acc[m][j][2], sq1, cur_m1, neg_m1s);
-          s_acc[m][j][3] = ex(s_acc[m][j][3], sq1, cur_m1, neg_m1s);
-          s_acc[m][j][6] = ex(s_acc[m][j][6], sq1, cur_m1, neg_m1s);
-          s_acc[m][j][7] = ex(s_acc[m][j][7], sq1, cur_m1, neg_m1s);
+          s_acc[m][j][0] = ex(s_acc[m][j][0], sq0, cur_m0, neg_m0s, m0_ok);
+          s_acc[m][j][1] = ex(s_acc[m][j][1], sq0, cur_m0, neg_m0s, m0_ok);
+          s_acc[m][j][4] = ex(s_acc[m][j][4], sq0, cur_m0, neg_m0s, m0_ok);
+          s_acc[m][j][5] = ex(s_acc[m][j][5], sq0, cur_m0, neg_m0s, m0_ok);
+          s_acc[m][j][2] = ex(s_acc[m][j][2], sq1, cur_m1, neg_m1s, m1_ok);
+          s_acc[m][j][3] = ex(s_acc[m][j][3], sq1, cur_m1, neg_m1s, m1_ok);
+          s_acc[m][j][6] = ex(s_acc[m][j][6], sq1, cur_m1, neg_m1s, m1_ok);
+          s_acc[m][j][7] = ex(s_acc[m][j][7], sq1, cur_m1, neg_m1s, m1_ok);
         }
         s0 += (s_acc[m][j][0] + s_acc[m][j][1]) + (s_acc[m][j][4] + s_acc[m][j][5]);
         s1 += (s_acc[m][j][2] + s_acc[m][j][3]) + (s_acc[m][j][6] + s_acc[m][j][7]);

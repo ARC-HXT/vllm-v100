@@ -818,6 +818,8 @@ __global__ void __launch_bounds__(128, MIN_BLK) bidir_attn_d128_varlen_v3_kernel
       };
       const bool fast_full =
           full_k && (!IS_BF16 || (cur_m0 != -INFINITY && cur_m1 != -INFINITY));
+      const bool m0_ok = !IS_BF16 || (cur_m0 != -INFINITY);
+      const bool m1_ok = !IS_BF16 || (cur_m1 != -INFINITY);
       float lsum0 = 0.0f, lsum1 = 0.0f;
 #pragma unroll
       for (int j = 0; j < N_TILES; ++j) {
@@ -831,14 +833,16 @@ __global__ void __launch_bounds__(128, MIN_BLK) bidir_attn_d128_varlen_v3_kernel
           s_acc[m][j][6] = exp_s1(s_acc[m][j][6]);
           s_acc[m][j][7] = exp_s1(s_acc[m][j][7]);
         } else {
-          s_acc[m][j][0] = valid_s(s_acc[m][j][0]) ? exp_s0(s_acc[m][j][0]) : 0.0f;
-          s_acc[m][j][1] = valid_s(s_acc[m][j][1]) ? exp_s0(s_acc[m][j][1]) : 0.0f;
-          s_acc[m][j][4] = valid_s(s_acc[m][j][4]) ? exp_s0(s_acc[m][j][4]) : 0.0f;
-          s_acc[m][j][5] = valid_s(s_acc[m][j][5]) ? exp_s0(s_acc[m][j][5]) : 0.0f;
-          s_acc[m][j][2] = valid_s(s_acc[m][j][2]) ? exp_s1(s_acc[m][j][2]) : 0.0f;
-          s_acc[m][j][3] = valid_s(s_acc[m][j][3]) ? exp_s1(s_acc[m][j][3]) : 0.0f;
-          s_acc[m][j][6] = valid_s(s_acc[m][j][6]) ? exp_s1(s_acc[m][j][6]) : 0.0f;
-          s_acc[m][j][7] = valid_s(s_acc[m][j][7]) ? exp_s1(s_acc[m][j][7]) : 0.0f;
+          auto ok0 = [&](float v) { return (m0_ok && valid_s(v)) || (IS_BF16 && isnan(v)); };
+          auto ok1 = [&](float v) { return (m1_ok && valid_s(v)) || (IS_BF16 && isnan(v)); };
+          s_acc[m][j][0] = ok0(s_acc[m][j][0]) ? exp_s0(s_acc[m][j][0]) : 0.0f;
+          s_acc[m][j][1] = ok0(s_acc[m][j][1]) ? exp_s0(s_acc[m][j][1]) : 0.0f;
+          s_acc[m][j][4] = ok0(s_acc[m][j][4]) ? exp_s0(s_acc[m][j][4]) : 0.0f;
+          s_acc[m][j][5] = ok0(s_acc[m][j][5]) ? exp_s0(s_acc[m][j][5]) : 0.0f;
+          s_acc[m][j][2] = ok1(s_acc[m][j][2]) ? exp_s1(s_acc[m][j][2]) : 0.0f;
+          s_acc[m][j][3] = ok1(s_acc[m][j][3]) ? exp_s1(s_acc[m][j][3]) : 0.0f;
+          s_acc[m][j][6] = ok1(s_acc[m][j][6]) ? exp_s1(s_acc[m][j][6]) : 0.0f;
+          s_acc[m][j][7] = ok1(s_acc[m][j][7]) ? exp_s1(s_acc[m][j][7]) : 0.0f;
         }
         lsum0 += (s_acc[m][j][0] + s_acc[m][j][1]) + (s_acc[m][j][4] + s_acc[m][j][5]);
         lsum1 += (s_acc[m][j][2] + s_acc[m][j][3]) + (s_acc[m][j][6] + s_acc[m][j][7]);

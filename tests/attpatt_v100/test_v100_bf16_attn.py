@@ -891,3 +891,85 @@ def test_bf16_attn_first_call_inside_cuda_graph_without_prior_eager() -> None:
     )
     assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
     assert "FRESH_GRAPH_CAPTURE_OK" in res.stdout
+
+
+def test_bf16_attn_negative_dot_overflow_zero_and_two_tile_recovery():
+    """P1-B: ku_uni negative-overflow (Q=+2e18, K=-2e18) must never yield NaN."""
+    dev = torch.device("cuda")
+    page = 16
+    pos_mag = 2.0e18
+    neg_mag = -2.0e18
+
+    # 1. All keys negatively overflow Q*K -> -inf: consistent exact 0.0, zero NaN.
+    for d, m, hq, hkv in (
+        (128, 32, 8, 2),
+        (128, 128, 16, 4),  # sw_gqa4_d128_2m_bn32_kernel (USE_UNIFORM_TILE)
+        (256, 32, 8, 2),  # sw_prefill_d256_zeross_kernel (USE_UNIFORM_TILE)
+        (512, 32, 8, 2),  # sw_prefill_d512_wd2_kernel (USE_UNIFORM_TILE)
+    ):
+        q = torch.full((m, hq, d), pos_mag, dtype=torch.bfloat16, device=dev)
+        k = torch.full((m, hkv, d), neg_mag, dtype=torch.bfloat16, device=dev)
+        v = torch.ones((m, hkv, d), dtype=torch.bfloat16, device=dev)
+        kc, vc, bt = _make_paged_kv([k], [v], page, strided_vllm=True, seed=d)
+        cu = torch.tensor([0, m], dtype=torch.int32, device=dev)
+        sk = torch.tensor([m], dtype=torch.int32, device=dev)
+        out = torch.full_like(q, 5.0)
+        v100_ops.sw_prefill_bf16(
+            q, kc, vc, out, bt, cu, sk, m, d**-0.5, window=0, softcap=0.0
+        )
+        assert torch.isfinite(out).all(), f"Non-finite for D={d} m={m}"
+        assert torch.equal(out, torch.zeros_like(out)), (
+            f"Expected exact zeros for D={d} m={m}, got max={out.abs().max().item()}"
+        )
+
+    for seq_l, hq, hkv in ((32, 8, 2), (256, 16, 4)):
+        qb = torch.full((seq_l, hq, 128), pos_mag, dtype=torch.bfloat16, device=dev)
+        kb = torch.full((seq_l, hkv, 128), neg_mag, dtype=torch.bfloat16, device=dev)
+        vb = torch.ones((seq_l, hkv, 128), dtype=torch.bfloat16, device=dev)
+        ob = torch.full_like(qb, 5.0)
+        cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+        v100_ops.bidir_attn_d128_bf16(qb, kb, vb, ob, cu, seq_l, 128**-0.5)
+        assert torch.isfinite(ob).all(), f"Non-finite bidir seq_l={seq_l}"
+        assert torch.equal(ob, torch.zeros_like(ob))
+
+    # 2. Two-tile finite recovery across ALL 4 USE_UNIFORM_TILE kernels:
+    #    Tile 0 keys have K=-2e18, V=1.0 (dot -> -inf);
+    #    Tile 1 keys have K=+1e10, V=3.0 (finite positive dot -> exact 3.0!).
+    for d, m, hq, hkv, tile_bn in (
+        (256, 48, 8, 2, 16),  # D=256 BN=16: Tile 0 [0..15], Tile 1 [16..31]
+        (512, 64, 8, 2, 32),  # D=512 BN=32: Tile 0 [0..31], Tile 1 [32..63]
+        (128, 128, 16, 4, 32),  # GQA4-2M BN=32: Tile 0 [0..31], Tile 1 [32..63]
+    ):
+        q = torch.full((m, hq, d), pos_mag, dtype=torch.bfloat16, device=dev)
+        k = torch.full((m, hkv, d), 1.0e10, dtype=torch.bfloat16, device=dev)
+        v = torch.full((m, hkv, d), 3.0, dtype=torch.bfloat16, device=dev)
+        k[:tile_bn] = neg_mag
+        v[:tile_bn] = 1.0
+        kc, vc, bt = _make_paged_kv([k], [v], page, strided_vllm=True, seed=d + 9)
+        cu = torch.tensor([0, m], dtype=torch.int32, device=dev)
+        sk = torch.tensor([m], dtype=torch.int32, device=dev)
+        out = torch.empty_like(q)
+        v100_ops.sw_prefill_bf16(
+            q, kc, vc, out, bt, cu, sk, m, d**-0.5, window=0, softcap=0.0
+        )
+        # Rows < tile_bn only see Tile 0 (-inf -> 0.0); rows >= tile_bn see Tile 1 (3.0)
+        assert torch.isfinite(out).all(), f"NaN/Inf in two-tile recovery D={d} m={m}"
+        assert torch.equal(out[:tile_bn], torch.zeros_like(out[:tile_bn]))
+        ref = torch.full_like(out[tile_bn:], 3.0, dtype=torch.float32)
+        assert _rel_l2(out[tile_bn:], ref) < 2e-2, (
+            f"Two-tile recovery mismatch D={d} m={m}: "
+            f"got min={out[tile_bn:].min().item()} max={out[tile_bn:].max().item()}"
+        )
+
+    # Bidirectional 2M (USE_UNIFORM_TILE, BN=32): all rows see both Tile 0 and Tile 1.
+    seq_l = 256
+    qb = torch.full((seq_l, 16, 128), pos_mag, dtype=torch.bfloat16, device=dev)
+    kb = torch.full((seq_l, 4, 128), 1.0e10, dtype=torch.bfloat16, device=dev)
+    vb = torch.full((seq_l, 4, 128), 3.0, dtype=torch.bfloat16, device=dev)
+    kb[:32] = neg_mag
+    vb[:32] = 1.0
+    ob = torch.empty_like(qb)
+    cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+    v100_ops.bidir_attn_d128_bf16(qb, kb, vb, ob, cu, seq_l, 128**-0.5)
+    assert torch.isfinite(ob).all(), "NaN/Inf in bidir 2M two-tile recovery"
+    assert _rel_l2(ob, torch.full_like(ob, 3.0, dtype=torch.float32)) < 2e-2
