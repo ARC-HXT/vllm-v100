@@ -50,10 +50,29 @@ def test_v100_bf16_enabled_env_and_capabilities(monkeypatch):
     assert bf16.v100_bf16_enabled((7, 0)) is False
 
 
+def _import_cuda_platform_base(monkeypatch):
+    import sys
+    import types
+
+    if "vllm._C_stable_libtorch" not in sys.modules:
+        try:
+            import vllm._C_stable_libtorch  # noqa: F401
+        except ModuleNotFoundError:
+            monkeypatch.setitem(
+                sys.modules,
+                "vllm._C_stable_libtorch",
+                types.ModuleType("vllm._C_stable_libtorch"),
+            )
+    from vllm.platforms.cuda import CudaPlatformBase
+
+    return CudaPlatformBase
+
+
 def test_cuda_platform_bf16_gates(monkeypatch):
     from vllm.attpatt_v100 import bf16
-    from vllm.platforms.cuda import CudaPlatformBase
     from vllm.platforms.interface import DeviceCapability
+
+    CudaPlatformBase = _import_cuda_platform_base(monkeypatch)
 
     class _FakeCudaPlatform(CudaPlatformBase):
         _cap = DeviceCapability(7, 0)
@@ -416,8 +435,9 @@ def test_cuda_platform_apply_defaults_sets_eager_for_sm70_bf16(monkeypatch):
     from types import SimpleNamespace
 
     from vllm.attpatt_v100 import bf16
-    from vllm.platforms.cuda import CudaPlatformBase
     from vllm.platforms.interface import DeviceCapability
+
+    CudaPlatformBase = _import_cuda_platform_base(monkeypatch)
 
     monkeypatch.setattr(
         CudaPlatformBase,

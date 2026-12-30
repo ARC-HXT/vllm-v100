@@ -6,7 +6,6 @@
 #include "format.cuh"
 #include "kernels.cuh"
 
-#include <ATen/cuda/CUDAContext.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cublas_v2.h>
@@ -16,8 +15,10 @@
 #include <torch/all.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <tuple>
 
 namespace attpatt_v100 {
@@ -37,6 +38,28 @@ inline void check_bf16_cublas(cublasStatus_t st, const char* op) {
   TORCH_CHECK(
       st == CUBLAS_STATUS_SUCCESS,
       "attpatt_v100::", op, " cuBLAS error: ", static_cast<int>(st));
+}
+
+cublasHandle_t get_bf16_cublas_handle(int dev_idx, cudaStream_t stream) {
+  static std::mutex mu;
+  static std::array<cublasHandle_t, 64> handles{};
+  TORCH_CHECK(
+      dev_idx >= 0 && dev_idx < 64,
+      "attpatt_v100: invalid CUDA device index: ", dev_idx);
+  cublasHandle_t handle = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    handle = handles[dev_idx];
+    if (handle == nullptr) {
+      check_bf16_cublas(cublasCreate(&handle), "cublasCreate");
+      check_bf16_cublas(
+          cublasSetMathMode(handle, CUBLAS_TENSOR_OP_MATH),
+          "cublasSetMathMode");
+      handles[dev_idx] = handle;
+    }
+  }
+  check_bf16_cublas(cublasSetStream(handle, stream), "cublasSetStream");
+  return handle;
 }
 
 __device__ __forceinline__ float ro_fmax_finite_bf16x2(float amax, uint32_t b2_bits) {
@@ -318,7 +341,7 @@ at::Tensor bf16_linear_rowcol_impl(
   }
 
   at::Tensor scratch = at::empty({m_chunk, n_chunk}, x_bf16.options().dtype(torch::kFloat32));
-  cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+  cublasHandle_t handle = get_bf16_cublas_handle(dev.index(), stream);
   const __half* a_base = reinterpret_cast<const __half*>(a16.data_ptr());
   const __half* w_base = reinterpret_cast<const __half*>(w16.data_ptr());
   const int64_t ldw = w16.stride(0);
@@ -413,6 +436,8 @@ std::tuple<at::Tensor, int64_t, int64_t> bf16_pack_weight_inplace_auto(
 
   c10::DeviceGuard device_guard(dev);
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
+  // Pre-warm per-device cuBLAS handle at weight load time (never during graph capture).
+  (void)get_bf16_cublas_handle(dev.index(), stream);
 
   const int64_t N = w_buf.size(0);
   const int64_t K = w_buf.size(1);
