@@ -169,7 +169,7 @@ def bf16_prefill_ok(
     _ = softcap  # Softcap (0 or > 0) is supported natively in sw_prefill_bf16.
     w = window_tokens(sliding_window)
     return (
-        bool(causal)
+        causal is True
         and max_query_len >= 2
         and w is not None
         and head_dim in BF16_PREFILL_HEAD_DIMS

@@ -25,7 +25,9 @@
 #include <climits>
 #include <math.h>
 #include <atomic>
+#include <mutex>
 #include <stdint.h>
+#include <unordered_set>
 
 namespace attpatt_v100 {
 
@@ -148,9 +150,18 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
   if (q_tile_off >= M) return;
 
   const int L = __ldg(seqused_k + req);
-  if (L <= 0) return;
-
   const int valid_m = min(BM, M - q_tile_off);
+  if (L <= 0) {
+    const int64_t o_qh_off = static_cast<int64_t>(qh) * s_o1;
+    for (int idx = threadIdx.x; idx < valid_m * 64; idx += 128) {
+      const int r = idx >> 6;
+      const int c2 = (idx & 63) << 1;
+      *reinterpret_cast<uint32_t*>(
+          out + static_cast<int64_t>(q_start + q_tile_off + r) * s_o0 + o_qh_off + c2) = 0u;
+    }
+    return;
+  }
+
   const int q_abs_0 = (L - M) + q_tile_off;
   const int k_lo = (window > 0) ? max(0, q_abs_0 - window + 1) : 0;
   const int k_hi = min(L, q_abs_0 + valid_m);
@@ -497,10 +508,22 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
       const float neg_m0s = SOFTCAP ? -m0[m] : (-m0[m] * scale_log2);
       const float neg_m1s = SOFTCAP ? -m1[m] : (-m1[m] * scale_log2);
       auto exp_s0 = [&](float sv) -> float {
-        return SOFTCAP ? sw_exp2f(sv + neg_m0s) : sw_exp2f(fmaf(sv, scale_log2, neg_m0s));
+        if constexpr (SOFTCAP) {
+          return sw_exp2f(sv + neg_m0s);
+        } else if constexpr (IS_BF16) {
+          return sw_exp2f((sv - m0[m]) * scale_log2);
+        } else {
+          return sw_exp2f(fmaf(sv, scale_log2, neg_m0s));
+        }
       };
       auto exp_s1 = [&](float sv) -> float {
-        return SOFTCAP ? sw_exp2f(sv + neg_m1s) : sw_exp2f(fmaf(sv, scale_log2, neg_m1s));
+        if constexpr (SOFTCAP) {
+          return sw_exp2f(sv + neg_m1s);
+        } else if constexpr (IS_BF16) {
+          return sw_exp2f((sv - m1[m]) * scale_log2);
+        } else {
+          return sw_exp2f(fmaf(sv, scale_log2, neg_m1s));
+        }
       };
       auto valid_s = [&](float sv) -> bool {
         if constexpr (IS_BF16) {
@@ -510,10 +533,12 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
         }
       };
 
+      const bool fast_int =
+          interior && (!IS_BF16 || (m0[m] != -INFINITY && m1[m] != -INFINITY));
       float lsum0 = 0.0f, lsum1 = 0.0f;
 #pragma unroll
       for (int j = 0; j < N_TILES; ++j) {
-        if (interior) {
+        if (fast_int) {
           s_acc[m][j][0] = exp_s0(s_acc[m][j][0]); s_acc[m][j][1] = exp_s0(s_acc[m][j][1]);
           s_acc[m][j][4] = exp_s0(s_acc[m][j][4]); s_acc[m][j][5] = exp_s0(s_acc[m][j][5]);
           s_acc[m][j][2] = exp_s1(s_acc[m][j][2]); s_acc[m][j][3] = exp_s1(s_acc[m][j][3]);
@@ -682,9 +707,18 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
   if (q_tile_off >= M) return;
 
   const int L = __ldg(seqused_k + req);
-  if (L <= 0) return;
-
   const int valid_m = min(BM, M - q_tile_off);
+  if (L <= 0) {
+    const int64_t o_qh_off = static_cast<int64_t>(qh) * s_o1;
+    for (int idx = threadIdx.x; idx < valid_m * 128; idx += 128) {
+      const int r = idx >> 7;
+      const int c2 = (idx & 127) << 1;
+      *reinterpret_cast<uint32_t*>(
+          out + static_cast<int64_t>(q_start + q_tile_off + r) * s_o0 + o_qh_off + c2) = 0u;
+    }
+    return;
+  }
+
   const int q_abs_0 = (L - M) + q_tile_off;
   const int k_lo = (window > 0) ? max(0, q_abs_0 - window + 1) : 0;
   const int k_hi = min(L, q_abs_0 + valid_m);
@@ -1047,15 +1081,25 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
       }
     }
 
-    const float sc0 = (USE_UNIFORM_TILE && !SOFTCAP) ? (scale_log2 * sq0) : scale_log2;
-    const float sc1 = (USE_UNIFORM_TILE && !SOFTCAP) ? (scale_log2 * sq1) : scale_log2;
     const float neg_m0s = SOFTCAP ? -m0 : (-m0 * scale_log2);
     const float neg_m1s = SOFTCAP ? -m1 : (-m1 * scale_log2);
     auto exp_s0 = [&](float sv) -> float {
-      return SOFTCAP ? sw_exp2f(sv + neg_m0s) : sw_exp2f(fmaf(sv, sc0, neg_m0s));
+      if constexpr (SOFTCAP) {
+        return sw_exp2f(sv + neg_m0s);
+      } else if constexpr (IS_BF16) {
+        return sw_exp2f(fmaf(sv, sq0, -m0) * scale_log2);
+      } else {
+        return sw_exp2f(fmaf(sv, scale_log2, neg_m0s));
+      }
     };
     auto exp_s1 = [&](float sv) -> float {
-      return SOFTCAP ? sw_exp2f(sv + neg_m1s) : sw_exp2f(fmaf(sv, sc1, neg_m1s));
+      if constexpr (SOFTCAP) {
+        return sw_exp2f(sv + neg_m1s);
+      } else if constexpr (IS_BF16) {
+        return sw_exp2f(fmaf(sv, sq1, -m1) * scale_log2);
+      } else {
+        return sw_exp2f(fmaf(sv, scale_log2, neg_m1s));
+      }
     };
     auto valid_s = [&](float sv) -> bool {
       if constexpr (IS_BF16) {
@@ -1065,10 +1109,12 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
       }
     };
 
+    const bool fast_int =
+        interior && (!IS_BF16 || (m0 != -INFINITY && m1 != -INFINITY));
     float lsum0 = 0.0f, lsum1 = 0.0f;
 #pragma unroll
     for (int j = 0; j < N_TILES; ++j) {
-      if (interior) {
+      if (fast_int) {
         s_acc[j][0] = exp_s0(s_acc[j][0]); s_acc[j][1] = exp_s0(s_acc[j][1]);
         s_acc[j][4] = exp_s0(s_acc[j][4]); s_acc[j][5] = exp_s0(s_acc[j][5]);
         s_acc[j][2] = exp_s1(s_acc[j][2]); s_acc[j][3] = exp_s1(s_acc[j][3]);
@@ -1096,37 +1142,10 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
     l0 += lsum0; l1 += lsum1;
 
     if constexpr (USE_UNIFORM_TILE) {
-      float ao0 = 1.0f, ao1 = 1.0f;
-      if (vu_exp != kBf16NonUniformTile) {
-        const float ld0 = (lmax0 > -INFINITY && m0 > -INFINITY)
-                              ? (SOFTCAP ? (lmax0 - m0) : ((lmax0 - m0) * scale_log2))
-                              : -INFINITY;
-        const float ld1 = (lmax1 > -INFINITY && m1 > -INFINITY)
-                              ? (SOFTCAP ? (lmax1 - m1) : ((lmax1 - m1) * scale_log2))
-                              : -INFINITY;
-        float ws0 = 1.0f, ws1 = 1.0f;
-        ao0 = bf16_uniform_v_eo_update(eo0, m_diff0, ld0, static_cast<int16_t>(vu_exp), ws0);
-        ao1 = bf16_uniform_v_eo_update(eo1, m_diff1, ld1, static_cast<int16_t>(vu_exp), ws1);
-#pragma unroll
-        for (int j = 0; j < N_TILES; ++j) {
-          s_acc[j][0] *= ws0; s_acc[j][1] *= ws0; s_acc[j][4] *= ws0; s_acc[j][5] *= ws0;
-          s_acc[j][2] *= ws1; s_acc[j][3] *= ws1; s_acc[j][6] *= ws1; s_acc[j][7] *= ws1;
-        }
-      } else {
-        bf16_eo_cold_scale_p_inplace<N_TILES>(
-            s_acc, sE_KV, c_base, m_diff0, m_diff1, eo0, eo1, ao0, ao1);
-      }
-      if (k0 > k_lo && __any_sync(0xffffffffu, ao0 != 1.0f || ao1 != 1.0f)) {
-#pragma unroll
-        for (int d = 0; d < 16; ++d) {
-          o_acc[d][0] *= ao0; o_acc[d][1] *= ao0; o_acc[d][4] *= ao0; o_acc[d][5] *= ao0;
-          o_acc[d][2] *= ao1; o_acc[d][3] *= ao1; o_acc[d][6] *= ao1; o_acc[d][7] *= ao1;
-        }
-      }
-#pragma unroll
-      for (int j = 0; j < N_TILES; ++j) {
-        sw_pack_p_inreg_inplace(s_acc[j], s_acc[j], lane);
-      }
+      bf16_eo_uniform_or_cold_rescale_and_pack_p<N_TILES, 16, SOFTCAP>(
+          s_acc, o_acc, sE_KV, c_base, lane, vu_exp,
+          lmax0, lmax1, m0, m1, scale_log2, m_diff0, m_diff1, eo0, eo1,
+          k0 == k_lo);
       if (vu_exp != kBf16NonUniformTile) {
         __syncthreads();  // Hot path: sKV ready!
       }
@@ -1252,9 +1271,18 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
   if (q_tile_off >= M) return;
 
   const int L = __ldg(seqused_k + req);
-  if (L <= 0) return;
-
   const int valid_m = min(BM, M - q_tile_off);
+  if (L <= 0) {
+    const int64_t o_qh_off = static_cast<int64_t>(qh) * s_o1;
+    for (int idx = threadIdx.x; idx < valid_m * 256; idx += 256) {
+      const int r = idx >> 8;
+      const int c2 = (idx & 255) << 1;
+      *reinterpret_cast<uint32_t*>(
+          out + static_cast<int64_t>(q_start + q_tile_off + r) * s_o0 + o_qh_off + c2) = 0u;
+    }
+    return;
+  }
+
   const int q_abs_0 = (L - M) + q_tile_off;
   const int k_lo = (window > 0) ? max(0, q_abs_0 - window + 1) : 0;
   const int k_hi = min(L, q_abs_0 + valid_m);
@@ -1653,15 +1681,25 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
       }
     }
 
-    const float sc0 = (USE_UNIFORM_TILE && !SOFTCAP) ? (scale_log2 * sq0) : scale_log2;
-    const float sc1 = (USE_UNIFORM_TILE && !SOFTCAP) ? (scale_log2 * sq1) : scale_log2;
     const float neg_m0s = SOFTCAP ? -m0 : (-m0 * scale_log2);
     const float neg_m1s = SOFTCAP ? -m1 : (-m1 * scale_log2);
     auto exp_s0 = [&](float sv) -> float {
-      return SOFTCAP ? sw_exp2f(sv + neg_m0s) : sw_exp2f(fmaf(sv, sc0, neg_m0s));
+      if constexpr (SOFTCAP) {
+        return sw_exp2f(sv + neg_m0s);
+      } else if constexpr (IS_BF16) {
+        return sw_exp2f(fmaf(sv, sq0, -m0) * scale_log2);
+      } else {
+        return sw_exp2f(fmaf(sv, scale_log2, neg_m0s));
+      }
     };
     auto exp_s1 = [&](float sv) -> float {
-      return SOFTCAP ? sw_exp2f(sv + neg_m1s) : sw_exp2f(fmaf(sv, sc1, neg_m1s));
+      if constexpr (SOFTCAP) {
+        return sw_exp2f(sv + neg_m1s);
+      } else if constexpr (IS_BF16) {
+        return sw_exp2f(fmaf(sv, sq1, -m1) * scale_log2);
+      } else {
+        return sw_exp2f(fmaf(sv, scale_log2, neg_m1s));
+      }
     };
     auto valid_s = [&](float sv) -> bool {
       if constexpr (IS_BF16) {
@@ -1671,10 +1709,12 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
       }
     };
 
+    const bool fast_int =
+        interior && (!IS_BF16 || (m0 != -INFINITY && m1 != -INFINITY));
     float lsum0 = 0.0f, lsum1 = 0.0f;
 #pragma unroll
     for (int j = 0; j < N_TILES; ++j) {
-      if (interior) {
+      if (fast_int) {
         s_acc[j][0] = exp_s0(s_acc[j][0]); s_acc[j][1] = exp_s0(s_acc[j][1]);
         s_acc[j][4] = exp_s0(s_acc[j][4]); s_acc[j][5] = exp_s0(s_acc[j][5]);
         s_acc[j][2] = exp_s1(s_acc[j][2]); s_acc[j][3] = exp_s1(s_acc[j][3]);
@@ -1702,37 +1742,10 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
     l0 += lsum0; l1 += lsum1;
 
     if constexpr (USE_UNIFORM_TILE) {
-      float ao0 = 1.0f, ao1 = 1.0f;
-      if (vu_exp != kBf16NonUniformTile) {
-        const float ld0 = (lmax0 > -INFINITY && m0 > -INFINITY)
-                              ? (SOFTCAP ? (lmax0 - m0) : ((lmax0 - m0) * scale_log2))
-                              : -INFINITY;
-        const float ld1 = (lmax1 > -INFINITY && m1 > -INFINITY)
-                              ? (SOFTCAP ? (lmax1 - m1) : ((lmax1 - m1) * scale_log2))
-                              : -INFINITY;
-        float ws0 = 1.0f, ws1 = 1.0f;
-        ao0 = bf16_uniform_v_eo_update(eo0, m_diff0, ld0, static_cast<int16_t>(vu_exp), ws0);
-        ao1 = bf16_uniform_v_eo_update(eo1, m_diff1, ld1, static_cast<int16_t>(vu_exp), ws1);
-#pragma unroll
-        for (int j = 0; j < N_TILES; ++j) {
-          s_acc[j][0] *= ws0; s_acc[j][1] *= ws0; s_acc[j][4] *= ws0; s_acc[j][5] *= ws0;
-          s_acc[j][2] *= ws1; s_acc[j][3] *= ws1; s_acc[j][6] *= ws1; s_acc[j][7] *= ws1;
-        }
-      } else {
-        bf16_eo_cold_scale_p_inplace<N_TILES>(
-            s_acc, sE_KV, c_base, m_diff0, m_diff1, eo0, eo1, ao0, ao1);
-      }
-      if (k0 > k_lo && __any_sync(0xffffffffu, ao0 != 1.0f || ao1 != 1.0f)) {
-#pragma unroll
-        for (int d = 0; d < 16; ++d) {
-          o_acc[d][0] *= ao0; o_acc[d][1] *= ao0; o_acc[d][4] *= ao0; o_acc[d][5] *= ao0;
-          o_acc[d][2] *= ao1; o_acc[d][3] *= ao1; o_acc[d][6] *= ao1; o_acc[d][7] *= ao1;
-        }
-      }
-#pragma unroll
-      for (int j = 0; j < N_TILES; ++j) {
-        sw_pack_p_inreg_inplace(s_acc[j], s_acc[j], lane);
-      }
+      bf16_eo_uniform_or_cold_rescale_and_pack_p<N_TILES, 16, SOFTCAP>(
+          s_acc, o_acc, sE_KV, c_base, lane, vu_exp,
+          lmax0, lmax1, m0, m1, scale_log2, m_diff0, m_diff1, eo0, eo1,
+          k0 == k_lo);
       if (vu_exp != kBf16NonUniformTile) {
         __syncthreads();  // Hot path: sKV ready!
       }
@@ -1845,9 +1858,20 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_1m_bn64_kernel(
   const int q_tile_off = q_tile * BM_TOK;
   if (q_tile_off >= M) return;
   const int L = __ldg(seqused_k + req);
-  if (L <= 0) return;
-
   const int valid_m = min(BM_TOK, M - q_tile_off);
+  if (L <= 0) {
+    const int wm = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t o_qh_off = static_cast<int64_t>(kvh * 4 + wm) * s_o1;
+    for (int idx = lane; idx < valid_m * 64; idx += 32) {
+      const int r = idx >> 6;
+      const int c2 = (idx & 63) << 1;
+      *reinterpret_cast<uint32_t*>(
+          out + static_cast<int64_t>(q_start + q_tile_off + r) * s_o0 + o_qh_off + c2) = 0u;
+    }
+    return;
+  }
+
   const int q_abs_0 = (L - M) + q_tile_off;
   const int k_lo = (window > 0) ? max(0, q_abs_0 - window + 1) : 0;
   const int k_hi = min(L, q_abs_0 + valid_m);
@@ -2105,9 +2129,20 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
   const int q_tile_off = q_tile * BM_TOK;
   if (q_tile_off >= M) return;
   const int L = __ldg(seqused_k + req);
-  if (L <= 0) return;
-
   const int valid_m = min(BM_TOK, M - q_tile_off);
+  if (L <= 0) {
+    const int wm = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t o_qh_off = static_cast<int64_t>(qh_base + wm) * s_o1;
+    for (int idx = lane; idx < valid_m * 64; idx += 32) {
+      const int r = idx >> 6;
+      const int c2 = (idx & 63) << 1;
+      *reinterpret_cast<uint32_t*>(
+          out + static_cast<int64_t>(q_start + q_tile_off + r) * s_o0 + o_qh_off + c2) = 0u;
+    }
+    return;
+  }
+
   const int q_abs_0 = (L - M) + q_tile_off;
   const int k_lo = (window > 0) ? max(0, q_abs_0 - window + 1) : 0;
   const int k_hi = min(L, q_abs_0 + valid_m);
@@ -2441,30 +2476,41 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
         }
       }
 
-      const float sc0 = USE_UNIFORM_TILE ? (scale_log2 * sq0) : scale_log2;
-      const float sc1 = USE_UNIFORM_TILE ? (scale_log2 * sq1) : scale_log2;
       const float neg_m0s = -cur_m0 * scale_log2, neg_m1s = -cur_m1 * scale_log2;
+      auto exp_s = [&](float v, float sq, float m_cur, float nm) -> float {
+        if constexpr (IS_BF16) {
+          return sw_exp2f(fmaf(v, sq, -m_cur) * scale_log2);
+        } else {
+          return sw_exp2f(fmaf(v, scale_log2, nm));
+        }
+      };
+      const bool fast_int =
+          interior && (!IS_BF16 || (cur_m0 != -INFINITY && cur_m1 != -INFINITY));
       float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
       for (int j = 0; j < N_TILES; ++j) {
-        if (interior) {
-          s_acc[m][j][0] = sw_exp2f(fmaf(s_acc[m][j][0], sc0, neg_m0s));
-          s_acc[m][j][1] = sw_exp2f(fmaf(s_acc[m][j][1], sc0, neg_m0s));
-          s_acc[m][j][4] = sw_exp2f(fmaf(s_acc[m][j][4], sc0, neg_m0s));
-          s_acc[m][j][5] = sw_exp2f(fmaf(s_acc[m][j][5], sc0, neg_m0s));
-          s_acc[m][j][2] = sw_exp2f(fmaf(s_acc[m][j][2], sc1, neg_m1s));
-          s_acc[m][j][3] = sw_exp2f(fmaf(s_acc[m][j][3], sc1, neg_m1s));
-          s_acc[m][j][6] = sw_exp2f(fmaf(s_acc[m][j][6], sc1, neg_m1s));
-          s_acc[m][j][7] = sw_exp2f(fmaf(s_acc[m][j][7], sc1, neg_m1s));
+        if (fast_int) {
+          s_acc[m][j][0] = exp_s(s_acc[m][j][0], sq0, cur_m0, neg_m0s);
+          s_acc[m][j][1] = exp_s(s_acc[m][j][1], sq0, cur_m0, neg_m0s);
+          s_acc[m][j][4] = exp_s(s_acc[m][j][4], sq0, cur_m0, neg_m0s);
+          s_acc[m][j][5] = exp_s(s_acc[m][j][5], sq0, cur_m0, neg_m0s);
+          s_acc[m][j][2] = exp_s(s_acc[m][j][2], sq1, cur_m1, neg_m1s);
+          s_acc[m][j][3] = exp_s(s_acc[m][j][3], sq1, cur_m1, neg_m1s);
+          s_acc[m][j][6] = exp_s(s_acc[m][j][6], sq1, cur_m1, neg_m1s);
+          s_acc[m][j][7] = exp_s(s_acc[m][j][7], sq1, cur_m1, neg_m1s);
         } else {
-          auto ex = [&](float v, float sc, float nm) {
+          auto ex = [&](float v, float sq, float m_cur, float nm) {
             const bool ok = IS_BF16 ? (v != -INFINITY) : (v > -FLT_MAX * 0.5f);
-            return ok ? sw_exp2f(fmaf(v, sc, nm)) : 0.0f;
+            return ok ? exp_s(v, sq, m_cur, nm) : 0.0f;
           };
-          s_acc[m][j][0] = ex(s_acc[m][j][0], sc0, neg_m0s); s_acc[m][j][1] = ex(s_acc[m][j][1], sc0, neg_m0s);
-          s_acc[m][j][4] = ex(s_acc[m][j][4], sc0, neg_m0s); s_acc[m][j][5] = ex(s_acc[m][j][5], sc0, neg_m0s);
-          s_acc[m][j][2] = ex(s_acc[m][j][2], sc1, neg_m1s); s_acc[m][j][3] = ex(s_acc[m][j][3], sc1, neg_m1s);
-          s_acc[m][j][6] = ex(s_acc[m][j][6], sc1, neg_m1s); s_acc[m][j][7] = ex(s_acc[m][j][7], sc1, neg_m1s);
+          s_acc[m][j][0] = ex(s_acc[m][j][0], sq0, cur_m0, neg_m0s);
+          s_acc[m][j][1] = ex(s_acc[m][j][1], sq0, cur_m0, neg_m0s);
+          s_acc[m][j][4] = ex(s_acc[m][j][4], sq0, cur_m0, neg_m0s);
+          s_acc[m][j][5] = ex(s_acc[m][j][5], sq0, cur_m0, neg_m0s);
+          s_acc[m][j][2] = ex(s_acc[m][j][2], sq1, cur_m1, neg_m1s);
+          s_acc[m][j][3] = ex(s_acc[m][j][3], sq1, cur_m1, neg_m1s);
+          s_acc[m][j][6] = ex(s_acc[m][j][6], sq1, cur_m1, neg_m1s);
+          s_acc[m][j][7] = ex(s_acc[m][j][7], sq1, cur_m1, neg_m1s);
         }
         s0 += (s_acc[m][j][0] + s_acc[m][j][1]) + (s_acc[m][j][4] + s_acc[m][j][5]);
         s1 += (s_acc[m][j][2] + s_acc[m][j][3]) + (s_acc[m][j][6] + s_acc[m][j][7]);
@@ -2483,39 +2529,12 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
         sL[m * 2 + 1][tid] = cur_l1;
         int cur_eo0 = sEO[m * 2][tid];
         int cur_eo1 = sEO[m * 2 + 1][tid];
-        float ao0 = 1.0f, ao1 = 1.0f;
-        if (vu_exp != kBf16NonUniformTile) {
-          const float ld0 = (lmax0 > -INFINITY && cur_m0 > -INFINITY)
-                                ? ((lmax0 - cur_m0) * scale_log2) : -INFINITY;
-          const float ld1 = (lmax1 > -INFINITY && cur_m1 > -INFINITY)
-                                ? ((lmax1 - cur_m1) * scale_log2) : -INFINITY;
-          float ws0 = 1.0f, ws1 = 1.0f;
-          ao0 = bf16_uniform_v_eo_update(cur_eo0, md0, ld0, static_cast<int16_t>(vu_exp), ws0);
-          ao1 = bf16_uniform_v_eo_update(cur_eo1, md1, ld1, static_cast<int16_t>(vu_exp), ws1);
-#pragma unroll
-          for (int j = 0; j < N_TILES; ++j) {
-            s_acc[m][j][0] *= ws0; s_acc[m][j][1] *= ws0;
-            s_acc[m][j][4] *= ws0; s_acc[m][j][5] *= ws0;
-            s_acc[m][j][2] *= ws1; s_acc[m][j][3] *= ws1;
-            s_acc[m][j][6] *= ws1; s_acc[m][j][7] *= ws1;
-          }
-        } else {
-          bf16_eo_cold_scale_p_inplace<N_TILES>(
-              s_acc[m], sE_KV, c_base, md0, md1, cur_eo0, cur_eo1, ao0, ao1);
-        }
+        bf16_eo_uniform_or_cold_rescale_and_pack_p<N_TILES, 8, false>(
+            s_acc[m], o_acc[m], sE_KV, c_base, lane, vu_exp,
+            lmax0, lmax1, cur_m0, cur_m1, scale_log2, md0, md1, cur_eo0, cur_eo1,
+            k0 == k_lo);
         sEO[m * 2][tid] = cur_eo0;
         sEO[m * 2 + 1][tid] = cur_eo1;
-        if (k0 > k_lo && __any_sync(0xffffffffu, ao0 != 1.0f || ao1 != 1.0f)) {
-#pragma unroll
-          for (int d = 0; d < 8; ++d) {
-            o_acc[m][d][0] *= ao0; o_acc[m][d][1] *= ao0; o_acc[m][d][4] *= ao0; o_acc[m][d][5] *= ao0;
-            o_acc[m][d][2] *= ao1; o_acc[m][d][3] *= ao1; o_acc[m][d][6] *= ao1; o_acc[m][d][7] *= ao1;
-          }
-        }
-#pragma unroll
-        for (int j = 0; j < N_TILES; ++j) {
-          sw_pack_p_inreg_inplace(s_acc[m][j], s_acc[m][j], lane);
-        }
       } else {
         m0[m] = cur_m0; m1[m] = cur_m1; l0[m] = cur_l0; l1[m] = cur_l1;
       }
@@ -2639,9 +2658,20 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d256_kernel(
   const int q_tile_off = q_tile * BM_TOK;
   if (q_tile_off >= M) return;
   const int L = __ldg(seqused_k + req);
-  if (L <= 0) return;
-
   const int valid_m = min(BM_TOK, M - q_tile_off);
+  if (L <= 0) {
+    const int wm = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t o_qh_off = static_cast<int64_t>(qh_base + wm) * s_o1;
+    for (int idx = lane; idx < valid_m * 128; idx += 32) {
+      const int r = idx >> 7;
+      const int c2 = (idx & 127) << 1;
+      *reinterpret_cast<uint32_t*>(
+          out + static_cast<int64_t>(q_start + q_tile_off + r) * s_o0 + o_qh_off + c2) = 0u;
+    }
+    return;
+  }
+
   const int q_abs_0 = (L - M) + q_tile_off;
   const int k_lo = (window > 0) ? max(0, q_abs_0 - window + 1) : 0;
   const int k_hi = min(L, q_abs_0 + valid_m);
@@ -2902,9 +2932,22 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
   const int q_tile_off = q_tile * BM_TOK;
   if (q_tile_off >= M) return;
   const int L = __ldg(seqused_k + req);
-  if (L <= 0) return;
-
   const int valid_m = min(BM_TOK, M - q_tile_off);
+  if (L <= 0) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wm = warp >> 1;
+    const int wd = warp & 1;
+    const int64_t o_qh_off = static_cast<int64_t>(qh_base + wm) * s_o1 + wd * 256;
+    for (int idx = lane; idx < valid_m * 128; idx += 32) {
+      const int r = idx >> 7;
+      const int c2 = (idx & 127) << 1;
+      *reinterpret_cast<uint32_t*>(
+          out + static_cast<int64_t>(q_start + q_tile_off + r) * s_o0 + o_qh_off + c2) = 0u;
+    }
+    return;
+  }
+
   const int q_abs_0 = (L - M) + q_tile_off;
   const int k_lo = (window > 0) ? max(0, q_abs_0 - window + 1) : 0;
   const int k_hi = min(L, q_abs_0 + valid_m);
@@ -3165,7 +3208,105 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
   }
 }
 
-void sw_prefill_fp16(
+namespace {
+
+constexpr int kSwD128_1M_FP16_SMEM = 32768;  // 32 KiB -> 3 CTAs/SM
+constexpr int kSwD128_2M_FP16_SMEM = 49152;  // 48 KiB -> 2 CTAs/SM
+constexpr int kSwD256_FP16_SMEM    = 49152;  // 48 KiB -> 2 CTAs/SM
+constexpr int kSwD512_FP16_SMEM    = 98304;  // 96 KiB -> 1 CTA/SM
+
+// Shared sKV + int16 scale + uniform-tile budgets fitting Volta occupancy tiers:
+//   D=128 MTILES=1: 24.8 KiB <= 32 KiB -> 3 CTAs/SM
+//   D=128 MTILES=2: 46.5 KiB <= 48 KiB -> 2 CTAs/SM
+//   D=256 BN=16   : 40.2 KiB <= 48 KiB -> 2 CTAs/SM
+//   D=512 BN=16   : 80.5 KiB <= 96 KiB -> 1 CTA/SM
+constexpr int kSwD128_1M_BF16_SMEM = 25088;
+constexpr int kSwD128_2M_BF16_SMEM = 47616;
+constexpr int kSwD256_BF16_SMEM    = 41216;
+constexpr int kSwD512_BF16_SMEM    = 82432;
+
+std::mutex g_sw_carveout_mu;
+std::unordered_set<int> g_sw_carveout_devs;
+std::atomic<uint64_t> g_sw_carveout_fast_mask{0};
+
+}  // namespace
+
+void prewarm_bidir_attn_carveouts_for_device(int dev_idx);
+void prewarm_decode_attn_carveouts_for_device(int dev_idx);
+
+void prewarm_sw_prefill_carveouts_for_device(int dev_idx) {
+  if (dev_idx >= 0 && dev_idx < 64 &&
+      (g_sw_carveout_fast_mask.load(std::memory_order_acquire) &
+       (1ULL << dev_idx)) != 0ULL) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_sw_carveout_mu);
+  if (g_sw_carveout_devs.count(dev_idx) != 0) return;
+  c10::DeviceGuard device_guard(
+      c10::Device(c10::kCUDA, static_cast<c10::DeviceIndex>(dev_idx)));
+  auto cfg_dyn = [](auto fn, int smem) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+  };
+  cfg_dyn(sw_prefill_d128_kernel<1, false, true,  false>, kSwD128_1M_FP16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<1, false, false, false>, kSwD128_1M_FP16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<1, true,  true,  false>, kSwD128_1M_FP16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<1, true,  false, false>, kSwD128_1M_FP16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<2, false, true,  false>, kSwD128_2M_FP16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<2, false, false, false>, kSwD128_2M_FP16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<2, true,  true,  false>, kSwD128_2M_FP16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<2, true,  false, false>, kSwD128_2M_FP16_SMEM);
+  cfg_dyn(sw_prefill_d256_zeross_kernel<false, true,  false>, kSwD256_FP16_SMEM);
+  cfg_dyn(sw_prefill_d256_zeross_kernel<false, false, false>, kSwD256_FP16_SMEM);
+  cfg_dyn(sw_prefill_d256_zeross_kernel<true,  true,  false>, kSwD256_FP16_SMEM);
+  cfg_dyn(sw_prefill_d256_zeross_kernel<true,  false, false>, kSwD256_FP16_SMEM);
+  cfg_dyn(sw_prefill_d512_wd2_kernel<false, true,  false>, kSwD512_FP16_SMEM);
+  cfg_dyn(sw_prefill_d512_wd2_kernel<false, false, false>, kSwD512_FP16_SMEM);
+  cfg_dyn(sw_prefill_d512_wd2_kernel<true,  true,  false>, kSwD512_FP16_SMEM);
+  cfg_dyn(sw_prefill_d512_wd2_kernel<true,  false, false>, kSwD512_FP16_SMEM);
+  cfg_dyn(sw_gqa4_d128_1m_bn64_kernel, kSwD128_2M_FP16_SMEM);
+  cfg_dyn(sw_gqa4_d128_2m_bn32_kernel<false>, kSwD128_2M_FP16_SMEM);
+  cfg_dyn(sw_gqa4_d256_kernel, kSwD256_FP16_SMEM);
+  cfg_dyn(sw_gqa4_d512_kernel, kSwD512_FP16_SMEM);
+
+  cfg_dyn(sw_prefill_d128_kernel<1, false, true,  true>, kSwD128_1M_BF16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<1, false, false, true>, kSwD128_1M_BF16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<1, true,  true,  true>, kSwD128_1M_BF16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<1, true,  false, true>, kSwD128_1M_BF16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<2, false, true,  true>, kSwD128_2M_BF16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<2, false, false, true>, kSwD128_2M_BF16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<2, true,  true,  true>, kSwD128_2M_BF16_SMEM);
+  cfg_dyn(sw_prefill_d128_kernel<2, true,  false, true>, kSwD128_2M_BF16_SMEM);
+  cfg_dyn(sw_prefill_d256_zeross_kernel<false, true,  true>, kSwD256_BF16_SMEM);
+  cfg_dyn(sw_prefill_d256_zeross_kernel<false, false, true>, kSwD256_BF16_SMEM);
+  cfg_dyn(sw_prefill_d256_zeross_kernel<true,  true,  true>, kSwD256_BF16_SMEM);
+  cfg_dyn(sw_prefill_d256_zeross_kernel<true,  false, true>, kSwD256_BF16_SMEM);
+  cfg_dyn(sw_prefill_d512_wd2_kernel<false, true,  true>, kSwD512_BF16_SMEM);
+  cfg_dyn(sw_prefill_d512_wd2_kernel<false, false, true>, kSwD512_BF16_SMEM);
+  cfg_dyn(sw_prefill_d512_wd2_kernel<true,  true,  true>, kSwD512_BF16_SMEM);
+  cfg_dyn(sw_prefill_d512_wd2_kernel<true,  false, true>, kSwD512_BF16_SMEM);
+  cfg_dyn(sw_gqa4_d128_2m_bn32_kernel<true>, kSwD128_2M_BF16_SMEM);
+
+  g_sw_carveout_devs.insert(dev_idx);
+  if (dev_idx >= 0 && dev_idx < 64) {
+    g_sw_carveout_fast_mask.fetch_or(1ULL << dev_idx, std::memory_order_release);
+  }
+}
+
+void prewarm_attn_carveouts(int64_t device_index) {
+  int dev_idx = static_cast<int>(device_index);
+  if (dev_idx < 0) {
+    C10_CUDA_CHECK(cudaGetDevice(&dev_idx));
+  }
+  prewarm_sw_prefill_carveouts_for_device(dev_idx);
+  prewarm_bidir_attn_carveouts_for_device(dev_idx);
+  prewarm_decode_attn_carveouts_for_device(dev_idx);
+}
+
+template <bool IS_BF16>
+static void sw_prefill_impl(
     const at::Tensor& q,
     const at::Tensor& k_cache,
     const at::Tensor& v_cache,
@@ -3177,13 +3318,17 @@ void sw_prefill_fp16(
     double scale,
     int64_t window,
     double softcap) {
-  TORCH_CHECK(q.is_cuda() && q.dtype() == torch::kFloat16 && q.dim() == 3 && q.stride(2) == 1);
+  using ElemT = Bf16AttnElemT<IS_BF16>;
+  const auto expect_dtype = IS_BF16 ? torch::kBFloat16 : torch::kFloat16;
+  const char* op_name = IS_BF16 ? "sw_prefill_bf16" : "sw_prefill_fp16";
+
+  TORCH_CHECK(q.is_cuda() && q.dtype() == expect_dtype && q.dim() == 3 && q.stride(2) == 1);
   const auto dev = q.device();
-  TORCH_CHECK(k_cache.is_cuda() && k_cache.device() == dev && k_cache.dtype() == torch::kFloat16 &&
+  TORCH_CHECK(k_cache.is_cuda() && k_cache.device() == dev && k_cache.dtype() == expect_dtype &&
               k_cache.dim() == 4 && k_cache.stride(3) == 1);
-  TORCH_CHECK(v_cache.is_cuda() && v_cache.device() == dev && v_cache.dtype() == torch::kFloat16 &&
+  TORCH_CHECK(v_cache.is_cuda() && v_cache.device() == dev && v_cache.dtype() == expect_dtype &&
               v_cache.dim() == 4 && v_cache.stride(3) == 1);
-  TORCH_CHECK(out.is_cuda() && out.device() == dev && out.dtype() == torch::kFloat16 &&
+  TORCH_CHECK(out.is_cuda() && out.device() == dev && out.dtype() == expect_dtype &&
               out.dim() == 3 && out.stride(2) == 1);
   TORCH_CHECK(block_table.is_cuda() && block_table.device() == dev && block_table.dtype() == torch::kInt32 &&
               block_table.dim() == 2 && block_table.stride(1) == 1);
@@ -3192,30 +3337,54 @@ void sw_prefill_fp16(
   TORCH_CHECK(seqused_k.is_cuda() && seqused_k.device() == dev && seqused_k.dtype() == torch::kInt32 &&
               seqused_k.dim() == 1 && seqused_k.is_contiguous());
 
+  const int64_t num_reqs_64 = seqused_k.size(0);
   const int32_t Hq = static_cast<int32_t>(q.size(1));
   const int32_t D = static_cast<int32_t>(q.size(2));
   const int32_t page = static_cast<int32_t>(k_cache.size(1));
   const int32_t Hkv = static_cast<int32_t>(k_cache.size(2));
-  const int32_t num_reqs = static_cast<int32_t>(seqused_k.size(0));
-  TORCH_CHECK(D == 128 || D == 256 || D == 512, "sw_prefill_fp16 supports D in {128, 256, 512}");
-  TORCH_CHECK(page > 0, "sw_prefill_fp16 requires page > 0");
+  TORCH_CHECK(D == 128 || D == 256 || D == 512, op_name, " supports D in {128, 256, 512}");
+  TORCH_CHECK(page > 0, op_name, " requires page > 0");
   TORCH_CHECK(Hkv > 0 && Hq % Hkv == 0, "Hq must be divisible by Hkv");
   TORCH_CHECK(out.size(0) == q.size(0) && out.size(1) == Hq && out.size(2) == D,
-              "sw_prefill_fp16 out shape must match q");
+              op_name, " out shape must match q");
   TORCH_CHECK(k_cache.size(3) == D && v_cache.size(0) == k_cache.size(0) &&
               v_cache.size(1) == page && v_cache.size(2) == Hkv && v_cache.size(3) == D,
-              "sw_prefill_fp16 k_cache/v_cache shapes must match");
-  TORCH_CHECK(cu_seqlens_q.size(0) == num_reqs + 1 && block_table.size(0) >= num_reqs,
-              "sw_prefill_fp16 cu_seqlens_q/block_table length mismatch");
-  TORCH_CHECK((out.stride(0) & 1) == 0 && (out.stride(1) & 1) == 0, "out strides must be even");
-  if (num_reqs == 0 || max_seqlen_q <= 0 || q.size(0) == 0) return;
+              op_name, " k_cache/v_cache shapes must match");
+  TORCH_CHECK(cu_seqlens_q.size(0) == num_reqs_64 + 1 && block_table.size(0) >= num_reqs_64,
+              op_name, " cu_seqlens_q/block_table length mismatch");
+  TORCH_CHECK(((q.stride(0) | q.stride(1) |
+                k_cache.stride(0) | k_cache.stride(1) | k_cache.stride(2) |
+                v_cache.stride(0) | v_cache.stride(1) | v_cache.stride(2)) & 7) == 0,
+              op_name, " requires q/k_cache/v_cache strides to be multiples of 8");
+  TORCH_CHECK((out.stride(0) & 1) == 0 && (out.stride(1) & 1) == 0,
+              op_name, " out strides must be even");
+  TORCH_CHECK(q.stride(0) <= INT32_MAX && q.stride(1) <= INT32_MAX &&
+              out.stride(0) <= INT32_MAX && out.stride(1) <= INT32_MAX &&
+              block_table.stride(0) <= INT32_MAX &&
+              k_cache.stride(0) <= INT32_MAX && k_cache.stride(1) <= INT32_MAX &&
+              k_cache.stride(2) <= INT32_MAX &&
+              v_cache.stride(0) <= INT32_MAX && v_cache.stride(1) <= INT32_MAX &&
+              v_cache.stride(2) <= INT32_MAX,
+              op_name, " strides exceed int32");
+  if (num_reqs_64 == 0 || max_seqlen_q <= 0 || q.size(0) == 0) return;
+
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(q.data_ptr()) |
+                reinterpret_cast<uintptr_t>(k_cache.data_ptr()) |
+                reinterpret_cast<uintptr_t>(v_cache.data_ptr())) & 15u) == 0u,
+              op_name, " requires 16-byte aligned q/k_cache/v_cache pointers");
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(out.data_ptr()) & 3u) == 0u,
+              op_name, " requires 4-byte aligned out pointer");
 
   const int32_t gq = Hq / Hkv;
   const bool use_d128_2m =
       (D == 128) && (window <= 0 || window >= 1024) && (max_seqlen_q >= 1536) &&
-      (static_cast<int64_t>(Hq) * ((max_seqlen_q + 127) / 128) * num_reqs >= 320);
+      (static_cast<int64_t>(Hq) * ((max_seqlen_q + 127) / 128) * num_reqs_64 >= 320);
   const int32_t BM = use_d128_2m ? 128 : 64;
-  const int32_t num_q_tiles = static_cast<int32_t>((max_seqlen_q + BM - 1) / BM);
+  const int64_t num_q_tiles_64 = (max_seqlen_q + BM - 1) / BM;
+  TORCH_CHECK(num_q_tiles_64 <= 65535 && num_reqs_64 <= 65535,
+              op_name, " hardware grid.y/grid.z limit (65535) exceeded");
+  const int32_t num_q_tiles = static_cast<int32_t>(num_q_tiles_64);
+  const int32_t num_reqs = static_cast<int32_t>(num_reqs_64);
   const dim3 grid(Hq, num_q_tiles, num_reqs);
   const bool pow2 = (page > 0 && (page & (page - 1)) == 0);
   const int32_t page_shift = pow2 ? __builtin_ctz(page) : (31 - __builtin_clz(static_cast<uint32_t>(page)));
@@ -3224,10 +3393,10 @@ void sw_prefill_fp16(
                                                         static_cast<uint64_t>(page))
                                 : 0u;
 
-  const half* q_ptr = reinterpret_cast<const half*>(q.data_ptr<at::Half>());
-  const half* k_ptr = reinterpret_cast<const half*>(k_cache.data_ptr<at::Half>());
-  const half* v_ptr = reinterpret_cast<const half*>(v_cache.data_ptr<at::Half>());
-  half* o_ptr = reinterpret_cast<half*>(out.data_ptr<at::Half>());
+  const ElemT* q_ptr = reinterpret_cast<const ElemT*>(q.data_ptr());
+  const ElemT* k_ptr = reinterpret_cast<const ElemT*>(k_cache.data_ptr());
+  const ElemT* v_ptr = reinterpret_cast<const ElemT*>(v_cache.data_ptr());
+  ElemT* o_ptr = reinterpret_cast<ElemT*>(out.data_ptr());
   const int32_t* bt_ptr = block_table.data_ptr<int32_t>();
   const int32_t* cu_ptr = cu_seqlens_q.data_ptr<int32_t>();
   const int32_t* sk_ptr = seqused_k.data_ptr<int32_t>();
@@ -3235,40 +3404,12 @@ void sw_prefill_fp16(
   c10::DeviceGuard device_guard(dev);
   const int dev_idx = dev.index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
+  prewarm_sw_prefill_carveouts_for_device(dev_idx);
 
-  constexpr int D128_1M_SMEM = 32768;  // 32 KiB -> 3 CTAs/SM on Volta 96 KiB SMEM!
-  constexpr int D128_2M_SMEM = 49152;  // 48 KiB -> 2 CTAs/SM on Volta 96 KiB SMEM!
-  constexpr int D256_SMEM    = 49152;  // 48 KiB -> 2 CTAs/SM on Volta 96 KiB SMEM!
-  constexpr int D512_SMEM    = 98304;  // 96 KiB -> 1 CTA/SM  on Volta 96 KiB SMEM!
-  static std::atomic<uint32_t> carveout_mask{0};
-  const uint32_t dev_bit = 1u << (dev_idx & 31);
-  if ((carveout_mask.load(std::memory_order_relaxed) & dev_bit) == 0) {
-    auto cfg_dyn = [](auto fn, int smem) {
-      cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-      cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    };
-    cfg_dyn(sw_prefill_d128_kernel<1, false, true>,  D128_1M_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<1, false, false>, D128_1M_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<1, true,  true>,  D128_1M_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<1, true,  false>, D128_1M_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<2, false, true>,  D128_2M_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<2, false, false>, D128_2M_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<2, true,  true>,  D128_2M_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<2, true,  false>, D128_2M_SMEM);
-    cfg_dyn(sw_prefill_d256_zeross_kernel<false, true>,  D256_SMEM);
-    cfg_dyn(sw_prefill_d256_zeross_kernel<false, false>, D256_SMEM);
-    cfg_dyn(sw_prefill_d256_zeross_kernel<true,  true>,  D256_SMEM);
-    cfg_dyn(sw_prefill_d256_zeross_kernel<true,  false>, D256_SMEM);
-    cfg_dyn(sw_prefill_d512_wd2_kernel<false, true>,  D512_SMEM);
-    cfg_dyn(sw_prefill_d512_wd2_kernel<false, false>, D512_SMEM);
-    cfg_dyn(sw_prefill_d512_wd2_kernel<true,  true>,  D512_SMEM);
-    cfg_dyn(sw_prefill_d512_wd2_kernel<true,  false>, D512_SMEM);
-    cfg_dyn(sw_gqa4_d128_1m_bn64_kernel, D128_2M_SMEM);
-    cfg_dyn(sw_gqa4_d128_2m_bn32_kernel<false>, D128_2M_SMEM);
-    cfg_dyn(sw_gqa4_d256_kernel,         D256_SMEM);
-    cfg_dyn(sw_gqa4_d512_kernel,         D512_SMEM);
-    carveout_mask.fetch_or(dev_bit, std::memory_order_relaxed);
-  }
+  constexpr int D128_1M_SMEM = IS_BF16 ? kSwD128_1M_BF16_SMEM : kSwD128_1M_FP16_SMEM;
+  constexpr int D128_2M_SMEM = IS_BF16 ? kSwD128_2M_BF16_SMEM : kSwD128_2M_FP16_SMEM;
+  constexpr int D256_SMEM    = IS_BF16 ? kSwD256_BF16_SMEM    : kSwD256_FP16_SMEM;
+  constexpr int D512_SMEM    = IS_BF16 ? kSwD512_BF16_SMEM    : kSwD512_FP16_SMEM;
 
   const bool has_sc = (softcap > 0.0);
   const float sc_f = has_sc ? static_cast<float>(softcap) : 0.0f;
@@ -3278,24 +3419,31 @@ void sw_prefill_fp16(
   // V18 / Wave-3 GQA-4 Packed fast-paths (supports any gq % 4 == 0, 0/0 spills!)
   if ((gq % 4) == 0 && !has_sc && pow2) {
     const int32_t gq4_div = gq / 4;
-    if (D == 128 && gq == 4 && max_seqlen_q <= 768) {
-      const dim3 gqa_grid(Hkv, static_cast<int32_t>((max_seqlen_q + 15) / 16), num_reqs);
-      sw_gqa4_d128_1m_bn64_kernel<<<gqa_grid, 128, D128_2M_SMEM, stream>>>(
-          q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f,
-          static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
-          static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
-          static_cast<int32_t>(block_table.stride(0)),
-          static_cast<int32_t>(k_cache.stride(0)), static_cast<int32_t>(k_cache.stride(1)),
-          static_cast<int32_t>(k_cache.stride(2)),
-          static_cast<int32_t>(v_cache.stride(0)), static_cast<int32_t>(v_cache.stride(1)),
-          static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i);
-      return;
+    const int64_t gqa16_tiles = (max_seqlen_q + 15) / 16;
+    const int64_t gqa32_tiles = (max_seqlen_q + 31) / 32;
+    if constexpr (!IS_BF16) {
+      if (D == 128 && gq == 4 && max_seqlen_q <= 768 && gqa16_tiles <= 65535) {
+        const dim3 gqa_grid(Hkv, static_cast<uint32_t>(gqa16_tiles), num_reqs);
+        sw_gqa4_d128_1m_bn64_kernel<<<gqa_grid, 128, D128_2M_SMEM, stream>>>(
+            q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f,
+            static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
+            static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
+            static_cast<int32_t>(block_table.stride(0)),
+            static_cast<int32_t>(k_cache.stride(0)), static_cast<int32_t>(k_cache.stride(1)),
+            static_cast<int32_t>(k_cache.stride(2)),
+            static_cast<int32_t>(v_cache.stride(0)), static_cast<int32_t>(v_cache.stride(1)),
+            static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+      }
     }
-    if (D == 128 &&
-        ((window > 0 && max_seqlen_q >= 768) ||
-         (window <= 0 && max_seqlen_q >= 1024 && max_seqlen_q <= 3072))) {
-      const dim3 gqa2m_grid(Hq / 4, static_cast<int32_t>((max_seqlen_q + 31) / 32), num_reqs);
-      sw_gqa4_d128_2m_bn32_kernel<false><<<gqa2m_grid, 128, D128_2M_SMEM, stream>>>(
+    const bool use_gqa4_d128_2m = IS_BF16
+        ? (D == 128 && max_seqlen_q >= 512)
+        : (D == 128 && ((window > 0 && max_seqlen_q >= 768) ||
+                        (window <= 0 && max_seqlen_q >= 1024 && max_seqlen_q <= 3072)));
+    if (use_gqa4_d128_2m && gqa32_tiles <= 65535) {
+      const dim3 gqa2m_grid(Hq / 4, static_cast<uint32_t>(gqa32_tiles), num_reqs);
+      sw_gqa4_d128_2m_bn32_kernel<IS_BF16><<<gqa2m_grid, 128, D128_2M_SMEM, stream>>>(
           q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f,
           static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
           static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
@@ -3304,35 +3452,42 @@ void sw_prefill_fp16(
           static_cast<int32_t>(k_cache.stride(2)),
           static_cast<int32_t>(v_cache.stride(0)), static_cast<int32_t>(v_cache.stride(1)),
           static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i, gq4_div);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
       return;
     }
-    if (D == 256 && ((window > 0 && max_seqlen_q >= 1024) || max_seqlen_q >= 2560)) {
-      const dim3 gqa_grid(Hq / 4, static_cast<int32_t>((max_seqlen_q + 15) / 16), num_reqs);
-      sw_gqa4_d256_kernel<<<gqa_grid, 128, D256_SMEM, stream>>>(
-          q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f,
-          static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
-          static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
-          static_cast<int32_t>(block_table.stride(0)),
-          static_cast<int32_t>(k_cache.stride(0)), static_cast<int32_t>(k_cache.stride(1)),
-          static_cast<int32_t>(k_cache.stride(2)),
-          static_cast<int32_t>(v_cache.stride(0)), static_cast<int32_t>(v_cache.stride(1)),
-          static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i, gq4_div);
-      return;
-    }
-    if (D == 512 && max_seqlen_q >= 2560) {
-      const dim3 gqa_grid(Hq / 4, static_cast<int32_t>((max_seqlen_q + 15) / 16), num_reqs);
-      sw_gqa4_d512_kernel<<<gqa_grid, 256, D512_SMEM, stream>>>(
-          q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f,
-          static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
-          static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
-          static_cast<int32_t>(block_table.stride(0)),
-          static_cast<int32_t>(k_cache.stride(0)), static_cast<int32_t>(k_cache.stride(1)),
-          static_cast<int32_t>(k_cache.stride(2)),
-          static_cast<int32_t>(v_cache.stride(0)), static_cast<int32_t>(v_cache.stride(1)),
-          static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i, gq4_div);
-      return;
+    if constexpr (!IS_BF16) {
+      if (D == 256 && ((window > 0 && max_seqlen_q >= 1024) || max_seqlen_q >= 2560) &&
+          gqa16_tiles <= 65535) {
+        const dim3 gqa_grid(Hq / 4, static_cast<uint32_t>(gqa16_tiles), num_reqs);
+        sw_gqa4_d256_kernel<<<gqa_grid, 128, D256_SMEM, stream>>>(
+            q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f,
+            static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
+            static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
+            static_cast<int32_t>(block_table.stride(0)),
+            static_cast<int32_t>(k_cache.stride(0)), static_cast<int32_t>(k_cache.stride(1)),
+            static_cast<int32_t>(k_cache.stride(2)),
+            static_cast<int32_t>(v_cache.stride(0)), static_cast<int32_t>(v_cache.stride(1)),
+            static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i, gq4_div);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+      }
+      if (D == 512 && max_seqlen_q >= 2560 && gqa16_tiles <= 65535) {
+        const dim3 gqa_grid(Hq / 4, static_cast<uint32_t>(gqa16_tiles), num_reqs);
+        sw_gqa4_d512_kernel<<<gqa_grid, 256, D512_SMEM, stream>>>(
+            q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f,
+            static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
+            static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
+            static_cast<int32_t>(block_table.stride(0)),
+            static_cast<int32_t>(k_cache.stride(0)), static_cast<int32_t>(k_cache.stride(1)),
+            static_cast<int32_t>(k_cache.stride(2)),
+            static_cast<int32_t>(v_cache.stride(0)), static_cast<int32_t>(v_cache.stride(1)),
+            static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i, gq4_div);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+      }
     }
   }
+
 #define LAUNCH_SW_WIDE(KFN, THREADS, SMEM)                                               \
   KFN<<<grid, THREADS, SMEM, stream>>>(                                                  \
       q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f, sc_f,                 \
@@ -3346,39 +3501,57 @@ void sw_prefill_fp16(
   if (D == 128) {
     if (use_d128_2m) {
       if (has_sc) {
-        if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, true,  true>),  128, D128_2M_SMEM); }
-        else      { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, true,  false>), 128, D128_2M_SMEM); }
+        if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, true,  true,  IS_BF16>), 128, D128_2M_SMEM); }
+        else      { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, true,  false, IS_BF16>), 128, D128_2M_SMEM); }
       } else {
-        if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, false, true>),  128, D128_2M_SMEM); }
-        else      { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, false, false>), 128, D128_2M_SMEM); }
+        if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, false, true,  IS_BF16>), 128, D128_2M_SMEM); }
+        else      { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, false, false, IS_BF16>), 128, D128_2M_SMEM); }
       }
     } else {
       if (has_sc) {
-        if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, true,  true>),  128, D128_1M_SMEM); }
-        else      { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, true,  false>), 128, D128_1M_SMEM); }
+        if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, true,  true,  IS_BF16>), 128, D128_1M_SMEM); }
+        else      { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, true,  false, IS_BF16>), 128, D128_1M_SMEM); }
       } else {
-        if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, false, true>),  128, D128_1M_SMEM); }
-        else      { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, false, false>), 128, D128_1M_SMEM); }
+        if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, false, true,  IS_BF16>), 128, D128_1M_SMEM); }
+        else      { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, false, false, IS_BF16>), 128, D128_1M_SMEM); }
       }
     }
   } else if (D == 256) {
     if (has_sc) {
-      if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<true, true>), 128, D256_SMEM); }
-      else      { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<true, false>), 128, D256_SMEM); }
+      if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<true,  true,  IS_BF16>), 128, D256_SMEM); }
+      else      { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<true,  false, IS_BF16>), 128, D256_SMEM); }
     } else {
-      if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<false, true>), 128, D256_SMEM); }
-      else      { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<false, false>), 128, D256_SMEM); }
+      if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<false, true,  IS_BF16>), 128, D256_SMEM); }
+      else      { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<false, false, IS_BF16>), 128, D256_SMEM); }
     }
   } else {
     if (has_sc) {
-      if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<true, true>), 256, D512_SMEM); }
-      else      { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<true, false>), 256, D512_SMEM); }
+      if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<true,  true,  IS_BF16>), 256, D512_SMEM); }
+      else      { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<true,  false, IS_BF16>), 256, D512_SMEM); }
     } else {
-      if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<false, true>), 256, D512_SMEM); }
-      else      { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<false, false>), 256, D512_SMEM); }
+      if (pow2) { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<false, true,  IS_BF16>), 256, D512_SMEM); }
+      else      { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<false, false, IS_BF16>), 256, D512_SMEM); }
     }
   }
 #undef LAUNCH_SW_WIDE
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void sw_prefill_fp16(
+    const at::Tensor& q,
+    const at::Tensor& k_cache,
+    const at::Tensor& v_cache,
+    at::Tensor& out,
+    const at::Tensor& block_table,
+    const at::Tensor& cu_seqlens_q,
+    const at::Tensor& seqused_k,
+    int64_t max_seqlen_q,
+    double scale,
+    int64_t window,
+    double softcap) {
+  sw_prefill_impl<false>(
+      q, k_cache, v_cache, out, block_table, cu_seqlens_q, seqused_k,
+      max_seqlen_q, scale, window, softcap);
 }
 
 void sw_prefill_bf16(
@@ -3393,191 +3566,9 @@ void sw_prefill_bf16(
     double scale,
     int64_t window,
     double softcap) {
-  TORCH_CHECK(q.is_cuda() && q.dtype() == torch::kBFloat16 && q.dim() == 3 && q.stride(2) == 1);
-  const auto dev = q.device();
-  TORCH_CHECK(k_cache.is_cuda() && k_cache.device() == dev && k_cache.dtype() == torch::kBFloat16 &&
-              k_cache.dim() == 4 && k_cache.stride(3) == 1);
-  TORCH_CHECK(v_cache.is_cuda() && v_cache.device() == dev && v_cache.dtype() == torch::kBFloat16 &&
-              v_cache.dim() == 4 && v_cache.stride(3) == 1);
-  TORCH_CHECK(out.is_cuda() && out.device() == dev && out.dtype() == torch::kBFloat16 &&
-              out.dim() == 3 && out.stride(2) == 1);
-  TORCH_CHECK(block_table.is_cuda() && block_table.device() == dev && block_table.dtype() == torch::kInt32 &&
-              block_table.dim() == 2 && block_table.stride(1) == 1);
-  TORCH_CHECK(cu_seqlens_q.is_cuda() && cu_seqlens_q.device() == dev && cu_seqlens_q.dtype() == torch::kInt32 &&
-              cu_seqlens_q.dim() == 1 && cu_seqlens_q.is_contiguous());
-  TORCH_CHECK(seqused_k.is_cuda() && seqused_k.device() == dev && seqused_k.dtype() == torch::kInt32 &&
-              seqused_k.dim() == 1 && seqused_k.is_contiguous());
-
-  const int32_t Hq = static_cast<int32_t>(q.size(1));
-  const int32_t D = static_cast<int32_t>(q.size(2));
-  const int32_t page = static_cast<int32_t>(k_cache.size(1));
-  const int32_t Hkv = static_cast<int32_t>(k_cache.size(2));
-  const int32_t num_reqs = static_cast<int32_t>(seqused_k.size(0));
-  TORCH_CHECK(D == 128 || D == 256 || D == 512, "sw_prefill_bf16 supports D in {128, 256, 512}");
-  TORCH_CHECK(page > 0, "sw_prefill_bf16 requires page > 0");
-  TORCH_CHECK(Hkv > 0 && Hq % Hkv == 0, "Hq must be divisible by Hkv");
-  TORCH_CHECK(out.size(0) == q.size(0) && out.size(1) == Hq && out.size(2) == D,
-              "sw_prefill_bf16 out shape must match q");
-  TORCH_CHECK(k_cache.size(3) == D && v_cache.size(0) == k_cache.size(0) &&
-              v_cache.size(1) == page && v_cache.size(2) == Hkv && v_cache.size(3) == D,
-              "sw_prefill_bf16 k_cache/v_cache shapes must match");
-  TORCH_CHECK(cu_seqlens_q.size(0) == num_reqs + 1 && block_table.size(0) >= num_reqs,
-              "sw_prefill_bf16 cu_seqlens_q/block_table length mismatch");
-  TORCH_CHECK(((q.stride(0) | q.stride(1) |
-                k_cache.stride(0) | k_cache.stride(1) | k_cache.stride(2) |
-                v_cache.stride(0) | v_cache.stride(1) | v_cache.stride(2)) & 7) == 0,
-              "sw_prefill_bf16 requires q/k_cache/v_cache strides to be multiples of 8");
-  TORCH_CHECK((out.stride(0) & 1) == 0 && (out.stride(1) & 1) == 0,
-              "sw_prefill_bf16 out strides must be even");
-  TORCH_CHECK(q.stride(0) <= INT32_MAX && q.stride(1) <= INT32_MAX &&
-              out.stride(0) <= INT32_MAX && out.stride(1) <= INT32_MAX &&
-              block_table.stride(0) <= INT32_MAX &&
-              k_cache.stride(0) <= INT32_MAX && k_cache.stride(1) <= INT32_MAX &&
-              k_cache.stride(2) <= INT32_MAX &&
-              v_cache.stride(0) <= INT32_MAX && v_cache.stride(1) <= INT32_MAX &&
-              v_cache.stride(2) <= INT32_MAX,
-              "sw_prefill_bf16 strides exceed int32");
-  if (num_reqs == 0 || max_seqlen_q <= 0 || q.size(0) == 0) return;
-
-  TORCH_CHECK(((reinterpret_cast<uintptr_t>(q.data_ptr()) |
-                reinterpret_cast<uintptr_t>(k_cache.data_ptr()) |
-                reinterpret_cast<uintptr_t>(v_cache.data_ptr())) & 15u) == 0u,
-              "sw_prefill_bf16 requires 16-byte aligned q/k_cache/v_cache pointers");
-  TORCH_CHECK((reinterpret_cast<uintptr_t>(out.data_ptr()) & 3u) == 0u,
-              "sw_prefill_bf16 requires 4-byte aligned out pointer");
-
-  const int32_t gq = Hq / Hkv;
-  const bool use_d128_2m =
-      (D == 128) && (window <= 0 || window >= 1024) && (max_seqlen_q >= 1536) &&
-      (static_cast<int64_t>(Hq) * ((max_seqlen_q + 127) / 128) * num_reqs >= 320);
-  const int32_t BM = use_d128_2m ? 128 : 64;
-  const int32_t num_q_tiles = static_cast<int32_t>((max_seqlen_q + BM - 1) / BM);
-  const dim3 grid(Hq, num_q_tiles, num_reqs);
-  const bool pow2 = (page > 0 && (page & (page - 1)) == 0);
-  const int32_t page_shift = pow2 ? __builtin_ctz(page) : (31 - __builtin_clz(static_cast<uint32_t>(page)));
-  const uint32_t page_rcp = (!pow2 && page >= 3)
-                                ? static_cast<uint32_t>(((1ULL << (32 + page_shift)) + static_cast<uint64_t>(page) - 1ULL) /
-                                                        static_cast<uint64_t>(page))
-                                : 0u;
-
-  const __nv_bfloat16* q_ptr = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr<at::BFloat16>());
-  const __nv_bfloat16* k_ptr = reinterpret_cast<const __nv_bfloat16*>(k_cache.data_ptr<at::BFloat16>());
-  const __nv_bfloat16* v_ptr = reinterpret_cast<const __nv_bfloat16*>(v_cache.data_ptr<at::BFloat16>());
-  __nv_bfloat16* o_ptr = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
-  const int32_t* bt_ptr = block_table.data_ptr<int32_t>();
-  const int32_t* cu_ptr = cu_seqlens_q.data_ptr<int32_t>();
-  const int32_t* sk_ptr = seqused_k.data_ptr<int32_t>();
-
-  c10::DeviceGuard device_guard(dev);
-  const int dev_idx = dev.index();
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
-
-  // Shared sKV + int16 scale budgets fitting Volta SMEM occupancy tiers:
-  //   D=128 MTILES=1: 24.8 KiB <= 32 KiB -> 3 CTAs/SM
-  //   D=128 MTILES=2: 41.5 KiB <= 48 KiB -> 2 CTAs/SM
-  //   D=256 BN=16   : 41.2 KiB <= 48 KiB -> 2 CTAs/SM
-  //   D=512 BN=16   : 82.4 KiB <= 96 KiB -> 1 CTA/SM
-  constexpr int D128_1M_BF16_SMEM = 25088;
-  constexpr int D128_2M_BF16_SMEM = 47616;
-  constexpr int D256_BF16_SMEM    = 41216;
-  constexpr int D512_BF16_SMEM    = 82432;
-  static std::atomic<uint32_t> bf16_carveout_mask{0};
-  const uint32_t dev_bit = (dev_idx >= 0 && dev_idx < 32) ? (1u << dev_idx) : 0u;
-  if (!dev_bit || (bf16_carveout_mask.load(std::memory_order_acquire) & dev_bit) == 0) {
-    auto cfg_dyn = [](auto fn, int smem) {
-      C10_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      C10_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    };
-    cfg_dyn(sw_prefill_d128_kernel<1, false, true,  true>, D128_1M_BF16_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<1, false, false, true>, D128_1M_BF16_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<1, true,  true,  true>, D128_1M_BF16_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<1, true,  false, true>, D128_1M_BF16_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<2, false, true,  true>, D128_2M_BF16_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<2, false, false, true>, D128_2M_BF16_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<2, true,  true,  true>, D128_2M_BF16_SMEM);
-    cfg_dyn(sw_prefill_d128_kernel<2, true,  false, true>, D128_2M_BF16_SMEM);
-    cfg_dyn(sw_prefill_d256_zeross_kernel<false, true,  true>, D256_BF16_SMEM);
-    cfg_dyn(sw_prefill_d256_zeross_kernel<false, false, true>, D256_BF16_SMEM);
-    cfg_dyn(sw_prefill_d256_zeross_kernel<true,  true,  true>, D256_BF16_SMEM);
-    cfg_dyn(sw_prefill_d256_zeross_kernel<true,  false, true>, D256_BF16_SMEM);
-    cfg_dyn(sw_prefill_d512_wd2_kernel<false, true,  true>, D512_BF16_SMEM);
-    cfg_dyn(sw_prefill_d512_wd2_kernel<false, false, true>, D512_BF16_SMEM);
-    cfg_dyn(sw_prefill_d512_wd2_kernel<true,  true,  true>, D512_BF16_SMEM);
-    cfg_dyn(sw_prefill_d512_wd2_kernel<true,  false, true>, D512_BF16_SMEM);
-    cfg_dyn(sw_gqa4_d128_2m_bn32_kernel<true>, D128_2M_BF16_SMEM);
-    if (dev_bit) bf16_carveout_mask.fetch_or(dev_bit, std::memory_order_release);
-  }
-
-  const bool has_sc = (softcap > 0.0);
-  const float sc_f = has_sc ? static_cast<float>(softcap) : 0.0f;
-  const float scale_f = static_cast<float>(scale);
-  const int32_t win_i = static_cast<int32_t>(window);
-
-  // GQA-4 packed 2M fast path for D=128 (4x less K/V HBM traffic & diagonal waste).
-  if (D == 128 && (gq % 4) == 0 && !has_sc && pow2 &&
-      ((window > 0 && max_seqlen_q >= 512) || (window <= 0 && max_seqlen_q >= 512))) {
-    const int32_t gq4_div = gq / 4;
-    const dim3 gqa2m_grid(Hq / 4, static_cast<int32_t>((max_seqlen_q + 31) / 32), num_reqs);
-    sw_gqa4_d128_2m_bn32_kernel<true><<<gqa2m_grid, 128, D128_2M_BF16_SMEM, stream>>>(
-        q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f,
-        static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
-        static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
-        static_cast<int32_t>(block_table.stride(0)),
-        static_cast<int32_t>(k_cache.stride(0)), static_cast<int32_t>(k_cache.stride(1)),
-        static_cast<int32_t>(k_cache.stride(2)),
-        static_cast<int32_t>(v_cache.stride(0)), static_cast<int32_t>(v_cache.stride(1)),
-        static_cast<int32_t>(v_cache.stride(2)), page, page_shift, win_i, gq4_div);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return;
-  }
-
-#define LAUNCH_SW_BF16(KFN, THREADS, SMEM)                                               \
-  KFN<<<grid, THREADS, SMEM, stream>>>(                                                  \
-      q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f, sc_f,                 \
-      static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),              \
-      static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),          \
-      static_cast<int32_t>(block_table.stride(0)),                                       \
-      static_cast<int32_t>(k_cache.stride(0)), static_cast<int32_t>(k_cache.stride(1)),  \
-      static_cast<int32_t>(k_cache.stride(2)),                                           \
-      static_cast<int32_t>(v_cache.stride(0)), static_cast<int32_t>(v_cache.stride(1)),  \
-      static_cast<int32_t>(v_cache.stride(2)), page, page_shift, page_rcp, win_i, gq)
-  if (D == 128) {
-    if (use_d128_2m) {
-      if (has_sc) {
-        if (pow2) { LAUNCH_SW_BF16((sw_prefill_d128_kernel<2, true,  true,  true>), 128, D128_2M_BF16_SMEM); }
-        else      { LAUNCH_SW_BF16((sw_prefill_d128_kernel<2, true,  false, true>), 128, D128_2M_BF16_SMEM); }
-      } else {
-        if (pow2) { LAUNCH_SW_BF16((sw_prefill_d128_kernel<2, false, true,  true>), 128, D128_2M_BF16_SMEM); }
-        else      { LAUNCH_SW_BF16((sw_prefill_d128_kernel<2, false, false, true>), 128, D128_2M_BF16_SMEM); }
-      }
-    } else {
-      if (has_sc) {
-        if (pow2) { LAUNCH_SW_BF16((sw_prefill_d128_kernel<1, true,  true,  true>), 128, D128_1M_BF16_SMEM); }
-        else      { LAUNCH_SW_BF16((sw_prefill_d128_kernel<1, true,  false, true>), 128, D128_1M_BF16_SMEM); }
-      } else {
-        if (pow2) { LAUNCH_SW_BF16((sw_prefill_d128_kernel<1, false, true,  true>), 128, D128_1M_BF16_SMEM); }
-        else      { LAUNCH_SW_BF16((sw_prefill_d128_kernel<1, false, false, true>), 128, D128_1M_BF16_SMEM); }
-      }
-    }
-  } else if (D == 256) {
-    if (has_sc) {
-      if (pow2) { LAUNCH_SW_BF16((sw_prefill_d256_zeross_kernel<true,  true,  true>), 128, D256_BF16_SMEM); }
-      else      { LAUNCH_SW_BF16((sw_prefill_d256_zeross_kernel<true,  false, true>), 128, D256_BF16_SMEM); }
-    } else {
-      if (pow2) { LAUNCH_SW_BF16((sw_prefill_d256_zeross_kernel<false, true,  true>), 128, D256_BF16_SMEM); }
-      else      { LAUNCH_SW_BF16((sw_prefill_d256_zeross_kernel<false, false, true>), 128, D256_BF16_SMEM); }
-    }
-  } else {
-    if (has_sc) {
-      if (pow2) { LAUNCH_SW_BF16((sw_prefill_d512_wd2_kernel<true,  true,  true>), 256, D512_BF16_SMEM); }
-      else      { LAUNCH_SW_BF16((sw_prefill_d512_wd2_kernel<true,  false, true>), 256, D512_BF16_SMEM); }
-    } else {
-      if (pow2) { LAUNCH_SW_BF16((sw_prefill_d512_wd2_kernel<false, true,  true>), 256, D512_BF16_SMEM); }
-      else      { LAUNCH_SW_BF16((sw_prefill_d512_wd2_kernel<false, false, true>), 256, D512_BF16_SMEM); }
-    }
-  }
-#undef LAUNCH_SW_BF16
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  sw_prefill_impl<true>(
+      q, k_cache, v_cache, out, block_table, cu_seqlens_q, seqused_k,
+      max_seqlen_q, scale, window, softcap);
 }
 
 }  // namespace attpatt_v100

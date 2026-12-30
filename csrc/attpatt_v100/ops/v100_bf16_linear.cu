@@ -61,54 +61,88 @@ struct Bf16CublasEntry {
   cublasHandle_t handle = nullptr;
   void* workspace = nullptr;
   size_t workspace_bytes = 0;
+  uint64_t last_used = 0;
+  bool captured = false;
+};
+
+struct ScopedCudaPtr {
+  void* ptr = nullptr;
+  ~ScopedCudaPtr() {
+    if (ptr != nullptr) {
+      cudaFree(ptr);
+    }
+  }
+};
+
+struct ScopedCublasEntry {
+  Bf16CublasEntry entry;
+  ~ScopedCublasEntry() {
+    if (entry.handle != nullptr) {
+      cublasDestroy(entry.handle);
+    }
+    if (entry.workspace != nullptr) {
+      cudaFree(entry.workspace);
+    }
+  }
+  Bf16CublasEntry release() {
+    Bf16CublasEntry out = entry;
+    entry.handle = nullptr;
+    entry.workspace = nullptr;
+    entry.workspace_bytes = 0;
+    return out;
+  }
 };
 
 constexpr size_t kBf16CublasWorkspaceBytes = 4ULL * 1024ULL * 1024ULL;
 constexpr int kBf16CublasCaptureSparePool = 8;
+constexpr size_t kBf16CublasMaxStreamsPerDevice = 32;
 
 Bf16CublasEntry create_prewarmed_cublas_entry(int dev_idx, cudaStream_t stream) {
-  Bf16CublasEntry entry;
-  check_bf16_cublas(cublasCreate(&entry.handle), "cublasCreate");
+  (void)dev_idx;
+  ScopedCublasEntry guard;
+  check_bf16_cublas(cublasCreate(&guard.entry.handle), "cublasCreate");
   check_bf16_cublas(
-      cublasSetMathMode(entry.handle, CUBLAS_TENSOR_OP_MATH),
+      cublasSetMathMode(guard.entry.handle, CUBLAS_TENSOR_OP_MATH),
       "cublasSetMathMode");
   check_bf16_cuda(
-      cudaMalloc(&entry.workspace, kBf16CublasWorkspaceBytes),
+      cudaMalloc(&guard.entry.workspace, kBf16CublasWorkspaceBytes),
       "cudaMalloc cublas workspace");
-  entry.workspace_bytes = kBf16CublasWorkspaceBytes;
+  guard.entry.workspace_bytes = kBf16CublasWorkspaceBytes;
   check_bf16_cublas(
-      cublasSetWorkspace(entry.handle, entry.workspace, entry.workspace_bytes),
+      cublasSetWorkspace(
+          guard.entry.handle, guard.entry.workspace, guard.entry.workspace_bytes),
       "cublasSetWorkspace");
-  check_bf16_cublas(cublasSetStream(entry.handle, stream), "cublasSetStream");
+  check_bf16_cublas(cublasSetStream(guard.entry.handle, stream), "cublasSetStream");
 
   // Run a tiny 16x16x16 FP16->FP32 dummy GEMM outside graph capture so cuBLAS
   // finishes internal heuristic/plan init without touching cudaMalloc later.
-  __half* d_a = nullptr;
-  __half* d_b = nullptr;
-  float* d_c = nullptr;
+  ScopedCudaPtr d_a;
+  ScopedCudaPtr d_b;
+  ScopedCudaPtr d_c;
   const size_t ab_bytes = 16ULL * 16ULL * sizeof(__half);
   const size_t c_bytes = 16ULL * 16ULL * sizeof(float);
-  check_bf16_cuda(cudaMalloc(&d_a, ab_bytes), "cudaMalloc warmup a");
-  check_bf16_cuda(cudaMalloc(&d_b, ab_bytes), "cudaMalloc warmup b");
-  check_bf16_cuda(cudaMalloc(&d_c, c_bytes), "cudaMalloc warmup c");
-  check_bf16_cuda(cudaMemsetAsync(d_a, 0, ab_bytes, stream), "memset warmup a");
-  check_bf16_cuda(cudaMemsetAsync(d_b, 0, ab_bytes, stream), "memset warmup b");
-  check_bf16_cuda(cudaMemsetAsync(d_c, 0, c_bytes, stream), "memset warmup c");
+  check_bf16_cuda(cudaMalloc(&d_a.ptr, ab_bytes), "cudaMalloc warmup a");
+  check_bf16_cuda(cudaMalloc(&d_b.ptr, ab_bytes), "cudaMalloc warmup b");
+  check_bf16_cuda(cudaMalloc(&d_c.ptr, c_bytes), "cudaMalloc warmup c");
+  check_bf16_cuda(cudaMemsetAsync(d_a.ptr, 0, ab_bytes, stream), "memset warmup a");
+  check_bf16_cuda(cudaMemsetAsync(d_b.ptr, 0, ab_bytes, stream), "memset warmup b");
+  check_bf16_cuda(cudaMemsetAsync(d_c.ptr, 0, c_bytes, stream), "memset warmup c");
   check_bf16_cublas(
       volta_bf16::core::cublas_gemm_16f_to_32f(
-          entry.handle, false, true, 16, 16, 16, d_b, 16, d_a, 16, d_c, 16, 1.0f),
+          guard.entry.handle, false, true, 16, 16, 16,
+          reinterpret_cast<const __half*>(d_b.ptr), 16,
+          reinterpret_cast<const __half*>(d_a.ptr), 16,
+          reinterpret_cast<float*>(d_c.ptr), 16, 1.0f),
       "warmup cublas_gemm_16f_to_32f");
   check_bf16_cuda(cudaStreamSynchronize(stream), "sync warmup cublas");
-  cudaFree(d_a);
-  cudaFree(d_b);
-  cudaFree(d_c);
-  return entry;
+  return guard.release();
 }
 
 struct Bf16CublasPool {
   std::mutex mu;
   std::unordered_map<Bf16CublasKey, Bf16CublasEntry, Bf16CublasKeyHash> by_stream;
   std::array<std::vector<Bf16CublasEntry>, 64> spares;
+  uint64_t clock = 0;
 };
 
 Bf16CublasPool& bf16_cublas_pool() {
@@ -124,6 +158,31 @@ void refill_spares_locked(Bf16CublasPool& pool, int dev_idx, cudaStream_t stream
   }
 }
 
+bool try_recycle_lru_stream_entry_locked(
+    Bf16CublasPool& pool,
+    int dev_idx,
+    uintptr_t exclude_stream,
+    Bf16CublasEntry& out_entry) {
+  size_t dev_count = 0;
+  auto victim = pool.by_stream.end();
+  for (auto it = pool.by_stream.begin(); it != pool.by_stream.end(); ++it) {
+    if (it->first.dev_idx != dev_idx) continue;
+    ++dev_count;
+    if (it->first.stream == 0 || it->first.stream == exclude_stream) continue;
+    if (victim == pool.by_stream.end() ||
+        it->second.last_used < victim->second.last_used) {
+      victim = it;
+    }
+  }
+  if (dev_count < kBf16CublasMaxStreamsPerDevice ||
+      victim == pool.by_stream.end()) {
+    return false;
+  }
+  out_entry = victim->second;
+  pool.by_stream.erase(victim);
+  return true;
+}
+
 void prewarm_bf16_cublas_for_device(int dev_idx, cudaStream_t stream) {
   TORCH_CHECK(
       dev_idx >= 0 && dev_idx < 64,
@@ -137,7 +196,12 @@ void prewarm_bf16_cublas_for_device(int dev_idx, cudaStream_t stream) {
   std::lock_guard<std::mutex> lock(pool.mu);
   const Bf16CublasKey key{dev_idx, reinterpret_cast<uintptr_t>(stream)};
   if (pool.by_stream.find(key) == pool.by_stream.end()) {
-    pool.by_stream.emplace(key, create_prewarmed_cublas_entry(dev_idx, stream));
+    Bf16CublasEntry entry;
+    if (!try_recycle_lru_stream_entry_locked(pool, dev_idx, key.stream, entry)) {
+      entry = create_prewarmed_cublas_entry(dev_idx, stream);
+    }
+    entry.last_used = ++pool.clock;
+    pool.by_stream.emplace(key, entry);
   }
   refill_spares_locked(pool, dev_idx, stream);
 }
@@ -157,22 +221,43 @@ cublasHandle_t get_bf16_cublas_handle(int dev_idx, cudaStream_t stream) {
          cap != cudaStreamCaptureStatusNone);
     auto it = pool.by_stream.find(key);
     if (it != pool.by_stream.end()) {
+      it->second.last_used = ++pool.clock;
+      if (capturing) it->second.captured = true;
       handle = it->second.handle;
       if (!capturing) {
         refill_spares_locked(pool, dev_idx, stream);
       }
     } else if (capturing) {
-      TORCH_CHECK(
-          !pool.spares[dev_idx].empty(),
-          "attpatt_v100: exhausted pre-warmed cuBLAS handles during CUDA graph "
-          "capture on device ", dev_idx,
-          "; run at least one eager weight pack or forward pass on this stream first");
-      Bf16CublasEntry entry = pool.spares[dev_idx].back();
-      pool.spares[dev_idx].pop_back();
+      Bf16CublasEntry entry;
+      if (!pool.spares[dev_idx].empty()) {
+        entry = pool.spares[dev_idx].back();
+        pool.spares[dev_idx].pop_back();
+        Bf16CublasEntry evicted;
+        if (try_recycle_lru_stream_entry_locked(
+                pool, dev_idx, key.stream, evicted)) {
+          // Keep workspace alive (never cudaFree graph-referenced buffers);
+          // return handle to spare pool so ephemeral capture streams stay bounded.
+          pool.spares[dev_idx].push_back(evicted);
+        }
+      } else {
+        TORCH_CHECK(
+            try_recycle_lru_stream_entry_locked(
+                pool, dev_idx, key.stream, entry),
+            "attpatt_v100: exhausted pre-warmed cuBLAS handles during CUDA graph "
+            "capture on device ", dev_idx,
+            "; run at least one eager weight pack or forward pass on this stream first");
+      }
+      entry.last_used = ++pool.clock;
+      entry.captured = true;
       handle = entry.handle;
       pool.by_stream.emplace(key, entry);
     } else {
-      Bf16CublasEntry entry = create_prewarmed_cublas_entry(dev_idx, stream);
+      Bf16CublasEntry entry;
+      if (!try_recycle_lru_stream_entry_locked(
+              pool, dev_idx, key.stream, entry)) {
+        entry = create_prewarmed_cublas_entry(dev_idx, stream);
+      }
+      entry.last_used = ++pool.clock;
       handle = entry.handle;
       pool.by_stream.emplace(key, entry);
       refill_spares_locked(pool, dev_idx, stream);

@@ -271,6 +271,8 @@ void sw_prefill_bf16(
     int64_t window,
     double softcap);
 
+void prewarm_attn_carveouts(int64_t device_index);
+
 bool prefill_gemm_fp16(
     const at::Tensor& x,
     const at::Tensor& w,
@@ -681,6 +683,9 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "sw_prefill_bf16(Tensor q, Tensor k_cache, Tensor v_cache, Tensor(a!) out, "
       "Tensor block_table, Tensor cu_seqlens_q, Tensor seqused_k, "
       "int max_seqlen_q, float scale, int window, float softcap) -> ()");
+  m.def(
+      "prewarm_attn_carveouts(int device_index=-1) -> ()",
+      &attpatt_v100::prewarm_attn_carveouts);
   m.def(
       "prefill_gemm_fp16(Tensor x, Tensor w, Tensor? bias, Tensor(a!) y) -> bool");
   m.def(

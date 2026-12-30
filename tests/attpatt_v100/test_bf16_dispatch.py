@@ -318,6 +318,10 @@ def test_triton_attn_bf16_forward_routing(monkeypatch):
     calls = _Calls()
     monkeypatch.setattr(ta, "_attpatt_ops_mod", v100_ops)
     monkeypatch.setattr(
+        ta, "_attpatt_is_sm70_cuda", lambda t: True, raising=False
+    )
+    monkeypatch.setattr(v100_ops, "is_16b_aligned", lambda t: True)
+    monkeypatch.setattr(
         v100_ops, "decode_attention_bf16", calls.kernel("decode_bf16")
     )
     monkeypatch.setattr(
@@ -582,6 +586,7 @@ def test_bf16_attn_env_rollback_switches(monkeypatch):
     from vllm.attpatt_v100 import ops as v100_ops
 
     class _DummyOps:
+        bf16_pack_weight_inplace_auto = object()
         sw_prefill_bf16 = object()
         bidir_attn_d128_bf16 = object()
 
@@ -619,6 +624,9 @@ def test_triton_attn_bf16_unaligned_and_encoder_routing(monkeypatch):
 
     calls = _Calls()
     monkeypatch.setattr(ta, "_attpatt_ops_mod", v100_ops)
+    monkeypatch.setattr(
+        ta, "_attpatt_is_sm70_cuda", lambda t: True, raising=False
+    )
     monkeypatch.setattr(
         v100_ops, "sw_prefill_bf16", calls.kernel("sw_prefill_bf16"), raising=False
     )
@@ -831,3 +839,501 @@ def test_volta_bf16_linear_method_flags_and_logical_dtype():
     p.data = torch.zeros(4, 4, dtype=torch.bfloat16)
     assert bf16.is_packed_bf16_weight(p) is False
     assert bf16.get_logical_weight_dtype(p) == torch.bfloat16
+
+
+def _make_fake_builder_env(monkeypatch, ta, *, head_size, num_kv_heads, layers):
+    """Build lightweight CPU-runnable TritonAttentionMetadataBuilder mocks."""
+    from vllm.attpatt_v100 import bf16
+    from vllm.attpatt_v100 import ops as v100_ops
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.kv_cache_interface import KVQuantMode
+
+    reserved = []
+    prewarmed = []
+
+    class _DummyOps:
+        decode_attn_bf16 = object()
+        bf16_pack_weight_inplace_auto = object()
+
+    monkeypatch.setattr(ta, "_attpatt_ops_mod", v100_ops)
+    monkeypatch.setattr(ta, "_attpatt_v100_reserve", None)
+    monkeypatch.setattr(ta, "_attpatt_mixed", False)
+    monkeypatch.setattr(ta, "_attpatt_decode_dims", (128,))
+    monkeypatch.setattr(ta, "_attpatt_decode_groups", (4,))
+    monkeypatch.setattr(ta, "_attpatt_decode_softcap", False)
+    monkeypatch.setattr(bf16, "v100_bf16_enabled", lambda cap=None: True)
+    monkeypatch.setattr(v100_ops, "is_sm70", lambda dev=None: True)
+    monkeypatch.setattr(v100_ops, "available", lambda: True)
+    monkeypatch.setattr(torch.ops, "_attpatt_v100_ops", _DummyOps(), raising=False)
+    monkeypatch.setattr(
+        v100_ops,
+        "reserve_cuda_decode_scratch",
+        lambda dev, max_rows, hq, head_dim=128, num_kv_heads=None: reserved.append(
+            (hq, num_kv_heads, head_dim, max_rows)
+        ),
+    )
+    monkeypatch.setattr(
+        v100_ops,
+        "prewarm_attn_carveouts",
+        lambda dev=None: prewarmed.append(dev),
+        raising=False,
+    )
+    orig_empty = torch.empty
+
+    def _cpu_empty(*size, **kwargs):
+        kwargs = dict(kwargs)
+        if isinstance(kwargs.get("device"), torch.device) and (
+            kwargs["device"].type == "cuda"
+        ):
+            kwargs["device"] = torch.device("cpu")
+        return orig_empty(*size, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _cpu_empty)
+    monkeypatch.setattr(
+        ta,
+        "get_num_attention_heads_from_layers",
+        lambda cfg, names: next(iter(layers.values())).impl.num_heads,
+    )
+    import vllm.config as vllm_cfg
+
+    monkeypatch.setattr(
+        vllm_cfg,
+        "get_layers_from_vllm_config",
+        lambda cfg, cls, names: layers,
+    )
+
+    kv_spec = types.SimpleNamespace(
+        block_size=16,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=torch.bfloat16,
+        kv_quant_mode=KVQuantMode.NONE,
+    )
+    vllm_config = types.SimpleNamespace(
+        speculative_config=None,
+        model_config=types.SimpleNamespace(
+            dtype=torch.bfloat16,
+            max_model_len=4096,
+            rswa_window=None,
+            get_num_attention_heads=lambda pc: next(
+                iter(layers.values())
+            ).impl.num_heads,
+        ),
+        parallel_config=types.SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=types.SimpleNamespace(max_num_seqs=64),
+        compilation_config=types.SimpleNamespace(
+            max_cudagraph_capture_size=128,
+            cudagraph_mode=CUDAGraphMode.NONE,
+            cudagraph_capture_sizes=[],
+        ),
+    )
+    return kv_spec, vllm_config, reserved, prewarmed
+
+
+def test_metadata_builder_bf16_reserves_wide_geometries_without_legacy_flags(
+    monkeypatch,
+):
+    from vllm.v1.attention.backends import triton_attn as ta
+
+    # Mix D=256 G=2, D=128 G=7, and D=512 G=8 softcap=50 without legacy FP16 flags.
+    layers = {
+        "l0": types.SimpleNamespace(
+            impl=ta.TritonAttentionImpl(
+                num_heads=8,
+                head_size=256,
+                scale=256**-0.5,
+                num_kv_heads=4,
+                alibi_slopes=None,
+                sliding_window=1024,
+                kv_cache_dtype="auto",
+            )
+        ),
+        "l1": types.SimpleNamespace(
+            impl=ta.TritonAttentionImpl(
+                num_heads=28,
+                head_size=128,
+                scale=128**-0.5,
+                num_kv_heads=4,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="auto",
+            )
+        ),
+        "l2": types.SimpleNamespace(
+            impl=ta.TritonAttentionImpl(
+                num_heads=8,
+                head_size=512,
+                scale=512**-0.5,
+                num_kv_heads=1,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="auto",
+                logits_soft_cap=50.0,
+            )
+        ),
+    }
+    kv_spec, vllm_config, reserved, prewarmed = _make_fake_builder_env(
+        monkeypatch, ta, head_size=128, num_kv_heads=4, layers=layers
+    )
+    ta.TritonAttentionMetadataBuilder(
+        kv_spec,
+        list(layers.keys()),
+        vllm_config,
+        torch.device("cuda", 0),
+    )
+    got = {(hq, hkv, hd) for hq, hkv, hd, _ in reserved}
+    assert got == {(8, 4, 256), (28, 4, 128), (8, 1, 512)}
+    assert all(mr == 128 for _, _, _, mr in reserved)
+    assert len(prewarmed) == 1
+
+
+def test_metadata_builder_bf16_enables_mixed_batch_reorder_by_default(monkeypatch):
+    from vllm.v1.attention.backends import triton_attn as ta
+
+    layers = {
+        "l0": types.SimpleNamespace(
+            impl=ta.TritonAttentionImpl(
+                num_heads=32,
+                head_size=128,
+                scale=128**-0.5,
+                num_kv_heads=8,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="auto",
+            )
+        )
+    }
+    kv_spec, vllm_config, _, _ = _make_fake_builder_env(
+        monkeypatch, ta, head_size=128, num_kv_heads=8, layers=layers
+    )
+    monkeypatch.delenv("ATTPATT_V100_MIXED", raising=False)
+    builder = ta.TritonAttentionMetadataBuilder(
+        kv_spec, ["l0"], vllm_config, torch.device("cuda", 0)
+    )
+    assert builder.reorder_batch_threshold == 1
+
+    qsl = torch.tensor([0, 1, 2, 34], dtype=torch.int32)
+    common = types.SimpleNamespace(
+        num_reqs=3,
+        num_actual_tokens=34,
+        max_query_len=32,
+        max_seq_len=64,
+        query_start_loc=qsl,
+        query_start_loc_cpu=qsl,
+        seq_lens=torch.tensor([16, 24, 64], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([16, 24, 64], dtype=torch.int32),
+        block_table_tensor=torch.zeros(3, 4, dtype=torch.int32),
+        slot_mapping=torch.zeros(34, dtype=torch.int64),
+        causal=True,
+        mm_req_doc_ranges=None,
+        rswa_prefix_lens=None,
+    )
+    md = builder.build(0, common)
+    assert md.attpatt_num_decodes == 2
+
+    # Explicit opt-out via ATTPATT_V100_MIXED=0.
+    monkeypatch.setenv("ATTPATT_V100_MIXED", "0")
+    builder_off = ta.TritonAttentionMetadataBuilder(
+        kv_spec, ["l0"], vllm_config, torch.device("cuda", 0)
+    )
+    assert builder_off.reorder_batch_threshold is None
+    md_off = builder_off.build(0, common)
+    assert md_off.attpatt_num_decodes == 0
+
+
+def test_triton_attn_per_seq_causal_tensor_routing_and_mixed_slice(monkeypatch):
+    from vllm.attpatt_v100 import dispatch as D
+    from vllm.attpatt_v100 import ops as v100_ops
+    from vllm.v1.attention.backends import triton_attn as ta
+
+    # Pure predicate must not crash on multi-element causal tensor.
+    causal_t = torch.tensor([True, False, False])
+    assert (
+        D.bf16_prefill_ok(
+            num_q_heads=32,
+            num_kv_heads=8,
+            head_dim=128,
+            sliding_window=(-1, -1),
+            softcap=0.0,
+            alibi=False,
+            sinks=False,
+            causal=causal_t,
+            max_query_len=32,
+        )
+        is False
+    )
+
+    calls = _Calls()
+    monkeypatch.setattr(ta, "_attpatt_ops_mod", v100_ops)
+    monkeypatch.setattr(
+        ta, "_attpatt_is_sm70_cuda", lambda t: True, raising=False
+    )
+    monkeypatch.setattr(v100_ops, "is_16b_aligned", lambda t: True)
+    monkeypatch.setattr(
+        v100_ops, "decode_attention_bf16", calls.kernel("decode_bf16")
+    )
+    monkeypatch.setattr(
+        v100_ops, "sw_prefill_bf16", calls.kernel("sw_prefill_bf16"), raising=False
+    )
+    monkeypatch.setattr(ta, "unified_attention", calls.kernel("unified"))
+
+    impl = ta.TritonAttentionImpl(
+        num_heads=32,
+        head_size=128,
+        scale=128**-0.5,
+        num_kv_heads=8,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+    )
+    impl._use_sm70_bf16_decode = True
+    impl._attpatt_sw_bf16_en = True
+    layer = types.SimpleNamespace(
+        _k_scale=torch.ones(1),
+        _v_scale=torch.ones(1),
+        _q_scale=torch.ones(1),
+    )
+
+    # Pure prefill with per-sequence causal tensor -> unified without crash.
+    qsl = torch.tensor([0, 16, 32, 48], dtype=torch.int32)
+    md = types.SimpleNamespace(
+        num_actual_tokens=48,
+        query_start_loc=qsl,
+        max_query_len=16,
+        max_seq_len=32,
+        seq_lens=torch.tensor([16, 24, 32], dtype=torch.int32),
+        block_table=torch.zeros(3, 2, dtype=torch.int32),
+        seq_threshold_3D=8,
+        num_par_softmax_segments=16,
+        softmax_segm_output=None,
+        softmax_segm_max=None,
+        softmax_segm_expsum=None,
+        causal=causal_t,
+        mm_prefix_range_tensor=None,
+        rswa_prefix_lens=None,
+        rswa_window=None,
+        attpatt_num_decodes=0,
+    )
+    kv = torch.zeros(8, 8, 16, 256, dtype=torch.bfloat16)
+    q = torch.zeros(48, 32, 128, dtype=torch.bfloat16)
+    impl.forward(layer, q, None, None, kv, md, output=torch.zeros_like(q))
+    assert [c[0] for c in calls] == ["unified"]
+    assert torch.equal(calls[0][2]["causal"], causal_t)
+
+    # Mixed batch nd=2 + 1 prefill with per-seq causal tensor -> causal sliced [2:].
+    calls.clear()
+    causal_mix = torch.tensor([True, True, False])
+    qsl_m = torch.tensor([0, 1, 2, 34], dtype=torch.int32)
+    md_m = types.SimpleNamespace(
+        num_actual_tokens=34,
+        query_start_loc=qsl_m,
+        max_query_len=32,
+        max_seq_len=64,
+        seq_lens=torch.tensor([16, 24, 64], dtype=torch.int32),
+        block_table=torch.zeros(3, 4, dtype=torch.int32),
+        seq_threshold_3D=8,
+        num_par_softmax_segments=16,
+        softmax_segm_output=None,
+        softmax_segm_max=None,
+        softmax_segm_expsum=None,
+        causal=causal_mix,
+        mm_prefix_range_tensor=None,
+        rswa_prefix_lens=None,
+        rswa_window=None,
+        attpatt_num_decodes=2,
+    )
+    qm = torch.zeros(34, 32, 128, dtype=torch.bfloat16)
+    impl.forward(layer, qm, None, None, kv, md_m, output=torch.zeros_like(qm))
+    assert [c[0] for c in calls] == ["decode_bf16", "unified"]
+    assert torch.equal(calls[1][2]["causal"], torch.tensor([False]))
+
+
+def test_bf16_query_fp16_kv_mixed_precision_falls_back_to_unified(monkeypatch):
+    from vllm.attpatt_v100 import ops as v100_ops
+    from vllm.v1.attention.backends import triton_attn as ta
+
+    calls = _Calls()
+    monkeypatch.setattr(ta, "_attpatt_ops_mod", v100_ops)
+    monkeypatch.setattr(
+        ta, "_attpatt_is_sm70_cuda", lambda t: True, raising=False
+    )
+    monkeypatch.setattr(v100_ops, "is_16b_aligned", lambda t: True)
+    monkeypatch.setattr(ta, "_attpatt_v100_decode", calls.kernel("decode_fp16"))
+    monkeypatch.setattr(
+        v100_ops, "decode_attention_bf16", calls.kernel("decode_bf16")
+    )
+    monkeypatch.setattr(
+        v100_ops, "sw_prefill_bf16", calls.kernel("sw_prefill_bf16"), raising=False
+    )
+    monkeypatch.setattr(ta, "unified_attention", calls.kernel("unified"))
+
+    impl = ta.TritonAttentionImpl(
+        num_heads=32,
+        head_size=128,
+        scale=128**-0.5,
+        num_kv_heads=8,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+    )
+    impl._use_sm70_bf16_decode = True
+    impl._attpatt_sw_bf16_en = True
+    layer = types.SimpleNamespace(
+        _k_scale=torch.ones(1),
+        _v_scale=torch.ones(1),
+        _q_scale=torch.ones(1),
+    )
+    kv_fp16 = torch.zeros(8, 8, 16, 256, dtype=torch.float16)
+    q_bf16 = torch.zeros(2, 32, 128, dtype=torch.bfloat16)
+    md = types.SimpleNamespace(
+        num_actual_tokens=2,
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        max_query_len=1,
+        max_seq_len=32,
+        seq_lens=torch.tensor([16, 32], dtype=torch.int32),
+        block_table=torch.zeros(2, 2, dtype=torch.int32),
+        seq_threshold_3D=8,
+        num_par_softmax_segments=16,
+        softmax_segm_output=None,
+        softmax_segm_max=None,
+        softmax_segm_expsum=None,
+        causal=True,
+        mm_prefix_range_tensor=None,
+        rswa_prefix_lens=None,
+        rswa_window=None,
+        attpatt_num_decodes=2,
+    )
+    impl.forward(
+        layer, q_bf16, None, None, kv_fp16, md, output=torch.zeros_like(q_bf16)
+    )
+    assert [c[0] for c in calls] == ["unified"]
+
+    # ops.decode_attention must NOT route mixed bf16 q + fp16 kv to decode_bf16.
+    calls.clear()
+    monkeypatch.setattr(v100_ops, "available", lambda: False)
+    import vllm.attpatt_v100.decode_attention_triton as dtri
+
+    monkeypatch.setattr(dtri, "decode_attention", calls.kernel("dtri"))
+    k_v = kv_fp16.transpose(1, 2).split(128, dim=-1)
+    v100_ops.decode_attention(
+        q_bf16,
+        k_v[0],
+        k_v[1],
+        torch.zeros_like(q_bf16),
+        md.block_table,
+        md.seq_lens,
+        128**-0.5,
+    )
+    assert [c[0] for c in calls] == ["dtri"]
+
+
+def test_triton_attn_bf16_non_sm70_and_unaligned_decode_kv_fallback(monkeypatch):
+    from vllm.attpatt_v100 import ops as v100_ops
+    from vllm.v1.attention.backend import AttentionType
+    from vllm.v1.attention.backends import triton_attn as ta
+
+    calls = _Calls()
+    monkeypatch.setattr(ta, "_attpatt_ops_mod", v100_ops)
+    monkeypatch.setattr(v100_ops, "is_16b_aligned", lambda t: True)
+    monkeypatch.setattr(
+        v100_ops, "decode_attention_bf16", calls.kernel("decode_bf16")
+    )
+    monkeypatch.setattr(
+        v100_ops, "sw_prefill_bf16", calls.kernel("sw_prefill_bf16"), raising=False
+    )
+    monkeypatch.setattr(
+        v100_ops, "bidir_attn_d128_bf16", calls.kernel("bidir_bf16"), raising=False
+    )
+    monkeypatch.setattr(ta, "unified_attention", calls.kernel("unified"))
+    monkeypatch.setattr(ta, "context_attention_fwd", calls.kernel("enc_triton"))
+    monkeypatch.setattr(
+        ta, "triton_reshape_and_cache_flash", calls.kernel("kv_triton")
+    )
+
+    impl = ta.TritonAttentionImpl(
+        num_heads=32,
+        head_size=128,
+        scale=128**-0.5,
+        num_kv_heads=8,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+    )
+    impl._use_sm70_bf16_decode = True
+    impl._attpatt_sw_bf16_en = True
+    impl._use_sm70_kv_cache_update = True
+    layer = types.SimpleNamespace(
+        _k_scale=torch.ones(1),
+        _v_scale=torch.ones(1),
+        _q_scale=torch.ones(1),
+    )
+    kv = torch.zeros(4, 8, 16, 256, dtype=torch.bfloat16)
+    q_dec = torch.zeros(2, 32, 128, dtype=torch.bfloat16)
+    md_dec = types.SimpleNamespace(
+        num_actual_tokens=2,
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        max_query_len=1,
+        max_seq_len=32,
+        seq_lens=torch.tensor([16, 32], dtype=torch.int32),
+        block_table=torch.zeros(2, 2, dtype=torch.int32),
+        seq_threshold_3D=8,
+        num_par_softmax_segments=16,
+        softmax_segm_output=None,
+        softmax_segm_max=None,
+        softmax_segm_expsum=None,
+        causal=True,
+        mm_prefix_range_tensor=None,
+        rswa_prefix_lens=None,
+        rswa_window=None,
+        attpatt_num_decodes=2,
+    )
+
+    # 1. Non-CUDA / non-sm70 tensors MUST fall back to Triton on decode, prefill, bidir.
+    monkeypatch.setattr(v100_ops, "is_sm70", lambda dev=None: False)
+    impl.forward(layer, q_dec, None, None, kv, md_dec, output=torch.zeros_like(q_dec))
+    assert [c[0] for c in calls] == ["unified"]
+
+    calls.clear()
+    impl_enc = ta.TritonAttentionImpl(
+        num_heads=32,
+        head_size=128,
+        scale=128**-0.5,
+        num_kv_heads=8,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+        attn_type=AttentionType.ENCODER_ONLY,
+    )
+    impl_enc._attpatt_bidir_d128_bf16 = True
+    qe = torch.zeros(32, 32, 128, dtype=torch.bfloat16)
+    ke = torch.zeros(32, 8, 128, dtype=torch.bfloat16)
+    ve = torch.zeros(32, 8, 128, dtype=torch.bfloat16)
+    md_enc = types.SimpleNamespace(
+        num_actual_tokens=32,
+        query_start_loc=torch.tensor([0, 32], dtype=torch.int32),
+        max_query_len=32,
+        max_seq_len=32,
+        seq_lens=torch.tensor([32], dtype=torch.int32),
+        causal=False,
+    )
+    impl_enc.forward(
+        layer, qe, ke, ve, torch.empty(0, dtype=torch.bfloat16), md_enc,
+        output=torch.zeros_like(qe),
+    )
+    assert [c[0] for c in calls] == ["enc_triton"]
+
+    # 2. Unaligned pointer on sm70 MUST fall back on BF16 decode & kv-cache update.
+    calls.clear()
+    monkeypatch.setattr(
+        ta, "_attpatt_is_sm70_cuda", lambda t: True, raising=False
+    )
+    monkeypatch.setattr(v100_ops, "is_16b_aligned", lambda t: False)
+    impl.forward(layer, q_dec, None, None, kv, md_dec, output=torch.zeros_like(q_dec))
+    assert [c[0] for c in calls] == ["unified"]
+
+    calls.clear()
+    slot_map = types.SimpleNamespace(is_cuda=True, is_contiguous=lambda: True)
+    k_u = torch.zeros(2, 8, 128, dtype=torch.bfloat16)
+    v_u = torch.zeros(2, 8, 128, dtype=torch.bfloat16)
+    impl.do_kv_cache_update(layer, k_u, v_u, kv, slot_map)
+    assert [c[0] for c in calls] == ["kv_triton"]

@@ -13,6 +13,7 @@
 //      TP=8, Qwen3-32B/72B, Qwen3.5-35B TP=1, Gemma-4 G=8!).
 #include <torch/all.h>
 #include <c10/core/DeviceGuard.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -25,6 +26,7 @@
 #include <stdint.h>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace attpatt_v100 {
 
@@ -1835,6 +1837,42 @@ static void dispatch_g(
   }
 }
 
+namespace {
+
+std::mutex g_decode_carveout_mu;
+std::unordered_set<int> g_decode_carveout_devs;
+std::atomic<uint64_t> g_decode_carveout_fast_mask{0};
+
+}  // namespace
+
+void prewarm_decode_attn_carveouts_for_device(int dev_idx) {
+  if (dev_idx >= 0 && dev_idx < 64 &&
+      (g_decode_carveout_fast_mask.load(std::memory_order_acquire) &
+       (1ULL << dev_idx)) != 0ULL) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_decode_carveout_mu);
+  if (g_decode_carveout_devs.count(dev_idx) != 0) return;
+  c10::DeviceGuard device_guard(
+      c10::Device(c10::kCUDA, static_cast<c10::DeviceIndex>(dev_idx)));
+  auto cfg = [](auto fn) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+  };
+  cfg(attn_split_kernel<256, 4, 128, false, true,  false>);
+  cfg(attn_split_kernel<256, 4, 128, true,  true,  false>);
+  cfg(attn_split_kernel<256, 4, 128, false, false, false>);
+  cfg(attn_split_kernel<256, 4, 128, true,  false, false>);
+  cfg(attn_split_kernel<256, 4, 128, false, true,  true>);
+  cfg(attn_split_kernel<256, 4, 128, true,  true,  true>);
+  cfg(attn_split_kernel<256, 4, 128, false, false, true>);
+  cfg(attn_split_kernel<256, 4, 128, true,  false, true>);
+  g_decode_carveout_devs.insert(dev_idx);
+  if (dev_idx >= 0 && dev_idx < 64) {
+    g_decode_carveout_fast_mask.fetch_or(1ULL << dev_idx, std::memory_order_release);
+  }
+}
+
 template <bool IS_BF16>
 static at::Tensor decode_attn_impl(
     const at::Tensor& q,
@@ -1875,7 +1913,19 @@ static at::Tensor decode_attn_impl(
               "decode_attn k_cache/v_cache shape mismatch");
   TORCH_CHECK(seq_lens.size(0) >= B && block_table.size(0) >= B,
               "decode_attn seq_lens/block_table batch size too small");
+  TORCH_CHECK(((q.stride(0) | q.stride(1) |
+                k_cache.stride(0) | k_cache.stride(1) | k_cache.stride(2) |
+                v_cache.stride(0) | v_cache.stride(1) | v_cache.stride(2)) & 7) == 0,
+              "decode_attn requires q/k_cache/v_cache strides to be multiples of 8");
+  TORCH_CHECK(((out.stride(0) | out.stride(1)) & 1) == 0,
+              "decode_attn out strides must be even");
   if (B == 0) return out;
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(q.data_ptr()) |
+                reinterpret_cast<uintptr_t>(k_cache.data_ptr()) |
+                reinterpret_cast<uintptr_t>(v_cache.data_ptr())) & 15u) == 0u,
+              "decode_attn requires 16-byte aligned q/k_cache/v_cache pointers");
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(out.data_ptr()) & 3u) == 0u,
+              "decode_attn requires 4-byte aligned out pointer");
   const int32_t gq = nq / hkv;
   TORCH_CHECK(gq >= 1 && gq <= 8, "decode_attn supports G in 1..8");
 
@@ -1958,15 +2008,7 @@ static at::Tensor decode_attn_impl(
                     v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
                     page, page_shift, page_rcp, static_cast<int32_t>(window), gq, B, hkv, max_items, target, min_seg, plan_mode, fused_locks, stream);
   } else if (D == 256) {
-    static std::atomic<uint32_t> d256_carveout_mask{0};
-    const uint32_t bit = (dev_idx >= 0 && dev_idx < 32) ? (1u << dev_idx) : 0u;
-    if (bit && !(d256_carveout_mask.load(std::memory_order_relaxed) & bit)) {
-      cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, false, true, IS_BF16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, true, true, IS_BF16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, false, false, IS_BF16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      cudaFuncSetAttribute(attn_split_kernel<256, 4, 128, true, false, IS_BF16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      d256_carveout_mask.fetch_or(bit, std::memory_order_relaxed);
-    }
+    prewarm_decode_attn_carveouts_for_device(dev_idx);
     dispatch_g<256, IS_BF16>(o_ptr, tmp_out, max_logits, exp_sums, q_ptr, k_ptr, v_ptr,
                     block_table.data_ptr<int32_t>(), seq_lens.data_ptr<int32_t>(), meta,
                     static_cast<float>(scale), static_cast<float>(softcap),
@@ -2091,6 +2133,10 @@ static void reshape_and_cache_16bit_impl(
               (value.stride(0) & 7) == 0 && (value.stride(1) & 7) == 0 &&
               (kv_cache.stride(0) & 7) == 0 && (kv_cache.stride(1) & 7) == 0 && (kv_cache.stride(2) & 7) == 0);
   if (num_tokens == 0 || hkv == 0) return;
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(key.data_ptr()) |
+                reinterpret_cast<uintptr_t>(value.data_ptr()) |
+                reinterpret_cast<uintptr_t>(kv_cache.data_ptr())) & 15u) == 0u,
+              "reshape_and_cache requires 16-byte aligned key/value/kv_cache pointers");
 
   c10::DeviceGuard device_guard(dev);
   const int64_t total_slots = static_cast<int64_t>(kv_cache.size(0)) * page;

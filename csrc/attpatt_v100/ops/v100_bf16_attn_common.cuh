@@ -41,8 +41,10 @@ __device__ __forceinline__ float bf16_exp2f_ftz(float x) {
   return y;
 }
 
-// Branchless exact IEEE-754 power-of-2 scaling (bit-identical to ldexpf with --ftz=false,
-// zero branches, zero integer division, zero stack frame).
+// Branchless 3-step power-of-2 scaling (zero branches, zero integer division,
+// zero stack frame). Exact (bit-identical to ldexpf with --ftz=false) for all
+// normal FP32 results; at most 1 FP32 ULP double-rounding in the FP32 subnormal
+// range (0 ULP deviation after rounding to BF16 output).
 __device__ __forceinline__ float bf16_ldexp_3step(float x, int exp) {
   const int e = max(-378, min(378, exp));
   const int e1 = max(-126, min(126, e >> 1));
@@ -455,7 +457,7 @@ __device__ __forceinline__ float bf16_eo_step(
   if (w_max_exp == kNegInf) {
     if (e_o > kNegInf) {
       if (m_diff_log2 == 0.0f) return 1.0f;
-      if (m_diff_log2 <= -126.0f && m_diff_log2 > -1e6f) {
+      if (m_diff_log2 <= -126.0f && m_diff_log2 > -400.0f) {
         const int dm = static_cast<int>(ceilf(m_diff_log2));
         e_o += dm;
         return bf16_exp2f_ftz(m_diff_log2 - static_cast<float>(dm));
@@ -477,7 +479,7 @@ __device__ __forceinline__ float bf16_eo_step(
   if (m_diff_log2 == 0.0f) {
     return 1.0f;
   }
-  if (m_diff_log2 <= -126.0f) {
+  if (m_diff_log2 <= -126.0f && m_diff_log2 > -400.0f) {
     const int dm = static_cast<int>(ceilf(m_diff_log2));
     e_o += dm;
     return bf16_exp2f_ftz(m_diff_log2 - static_cast<float>(dm));
@@ -636,6 +638,62 @@ __device__ __forceinline__ void bf16_eo_rescale_and_pack_p(
     }
   }
 
+#pragma unroll
+  for (int j = 0; j < N_TILES; ++j) {
+    bf16_pack_p_inreg_inplace(s_acc_m[j], s_acc_m[j], lane);
+  }
+}
+
+// Shared uniform-V / cold per-row e_o update + in-place o_acc rescale + W_hat + P-pack.
+template <int N_TILES, int D_TILES, bool SOFTCAP>
+__device__ __forceinline__ void bf16_eo_uniform_or_cold_rescale_and_pack_p(
+    float (&s_acc_m)[N_TILES][8],
+    float (&o_acc_m)[D_TILES][8],
+    const int16_t* sE_KV,
+    int c_base,
+    int lane,
+    int vu_exp,
+    float lmax0,
+    float lmax1,
+    float m0,
+    float m1,
+    float scale_log2,
+    float m_diff0,
+    float m_diff1,
+    int& eo0,
+    int& eo1,
+    bool skip_o_rescale) {
+  float ao0 = 1.0f, ao1 = 1.0f;
+  if (vu_exp != kBf16NonUniformTile) {
+    const float ld0 = (lmax0 > -INFINITY && m0 > -INFINITY)
+                          ? (SOFTCAP ? (lmax0 - m0) : ((lmax0 - m0) * scale_log2))
+                          : -INFINITY;
+    const float ld1 = (lmax1 > -INFINITY && m1 > -INFINITY)
+                          ? (SOFTCAP ? (lmax1 - m1) : ((lmax1 - m1) * scale_log2))
+                          : -INFINITY;
+    float ws0 = 1.0f, ws1 = 1.0f;
+    ao0 = bf16_uniform_v_eo_update(eo0, m_diff0, ld0, static_cast<int16_t>(vu_exp), ws0);
+    ao1 = bf16_uniform_v_eo_update(eo1, m_diff1, ld1, static_cast<int16_t>(vu_exp), ws1);
+#pragma unroll
+    for (int j = 0; j < N_TILES; ++j) {
+      s_acc_m[j][0] *= ws0; s_acc_m[j][1] *= ws0;
+      s_acc_m[j][4] *= ws0; s_acc_m[j][5] *= ws0;
+      s_acc_m[j][2] *= ws1; s_acc_m[j][3] *= ws1;
+      s_acc_m[j][6] *= ws1; s_acc_m[j][7] *= ws1;
+    }
+  } else {
+    bf16_eo_cold_scale_p_inplace<N_TILES>(
+        s_acc_m, sE_KV, c_base, m_diff0, m_diff1, eo0, eo1, ao0, ao1);
+  }
+  if (!skip_o_rescale && __any_sync(0xffffffffu, ao0 != 1.0f || ao1 != 1.0f)) {
+#pragma unroll
+    for (int d = 0; d < D_TILES; ++d) {
+      o_acc_m[d][0] *= ao0; o_acc_m[d][1] *= ao0;
+      o_acc_m[d][4] *= ao0; o_acc_m[d][5] *= ao0;
+      o_acc_m[d][2] *= ao1; o_acc_m[d][3] *= ao1;
+      o_acc_m[d][6] *= ao1; o_acc_m[d][7] *= ao1;
+    }
+  }
 #pragma unroll
   for (int j = 0; j < N_TILES; ++j) {
     bf16_pack_p_inreg_inplace(s_acc_m[j], s_acc_m[j], lane);

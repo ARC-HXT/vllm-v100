@@ -39,6 +39,8 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
+#include <unordered_set>
 
 namespace attpatt_v100 {
 
@@ -787,10 +789,26 @@ __global__ void __launch_bounds__(128, MIN_BLK) bidir_attn_d128_varlen_v3_kernel
         }
       }
 
-      const float sc0 = USE_UNIFORM_TILE ? (scale_log2 * sq0) : scale_log2;
-      const float sc1 = USE_UNIFORM_TILE ? (scale_log2 * sq1) : scale_log2;
       const float neg_m0s = -cur_m0 * scale_log2;
       const float neg_m1s = -cur_m1 * scale_log2;
+      auto exp_s0 = [&](float sv) -> float {
+        if constexpr (USE_UNIFORM_TILE) {
+          return dlm_exp2f(fmaf(sv, sq0, -cur_m0) * scale_log2);
+        } else if constexpr (IS_BF16) {
+          return dlm_exp2f((sv - cur_m0) * scale_log2);
+        } else {
+          return dlm_exp2f(fmaf(sv, scale_log2, neg_m0s));
+        }
+      };
+      auto exp_s1 = [&](float sv) -> float {
+        if constexpr (USE_UNIFORM_TILE) {
+          return dlm_exp2f(fmaf(sv, sq1, -cur_m1) * scale_log2);
+        } else if constexpr (IS_BF16) {
+          return dlm_exp2f((sv - cur_m1) * scale_log2);
+        } else {
+          return dlm_exp2f(fmaf(sv, scale_log2, neg_m1s));
+        }
+      };
       auto valid_s = [&](float sv) -> bool {
         if constexpr (IS_BF16) {
           return sv != -INFINITY;
@@ -798,27 +816,29 @@ __global__ void __launch_bounds__(128, MIN_BLK) bidir_attn_d128_varlen_v3_kernel
           return sv > -FLT_MAX * 0.5f;
         }
       };
+      const bool fast_full =
+          full_k && (!IS_BF16 || (cur_m0 != -INFINITY && cur_m1 != -INFINITY));
       float lsum0 = 0.0f, lsum1 = 0.0f;
 #pragma unroll
       for (int j = 0; j < N_TILES; ++j) {
-        if (full_k) {
-          s_acc[m][j][0] = dlm_exp2f(fmaf(s_acc[m][j][0], sc0, neg_m0s));
-          s_acc[m][j][1] = dlm_exp2f(fmaf(s_acc[m][j][1], sc0, neg_m0s));
-          s_acc[m][j][4] = dlm_exp2f(fmaf(s_acc[m][j][4], sc0, neg_m0s));
-          s_acc[m][j][5] = dlm_exp2f(fmaf(s_acc[m][j][5], sc0, neg_m0s));
-          s_acc[m][j][2] = dlm_exp2f(fmaf(s_acc[m][j][2], sc1, neg_m1s));
-          s_acc[m][j][3] = dlm_exp2f(fmaf(s_acc[m][j][3], sc1, neg_m1s));
-          s_acc[m][j][6] = dlm_exp2f(fmaf(s_acc[m][j][6], sc1, neg_m1s));
-          s_acc[m][j][7] = dlm_exp2f(fmaf(s_acc[m][j][7], sc1, neg_m1s));
+        if (fast_full) {
+          s_acc[m][j][0] = exp_s0(s_acc[m][j][0]);
+          s_acc[m][j][1] = exp_s0(s_acc[m][j][1]);
+          s_acc[m][j][4] = exp_s0(s_acc[m][j][4]);
+          s_acc[m][j][5] = exp_s0(s_acc[m][j][5]);
+          s_acc[m][j][2] = exp_s1(s_acc[m][j][2]);
+          s_acc[m][j][3] = exp_s1(s_acc[m][j][3]);
+          s_acc[m][j][6] = exp_s1(s_acc[m][j][6]);
+          s_acc[m][j][7] = exp_s1(s_acc[m][j][7]);
         } else {
-          s_acc[m][j][0] = valid_s(s_acc[m][j][0]) ? dlm_exp2f(fmaf(s_acc[m][j][0], sc0, neg_m0s)) : 0.0f;
-          s_acc[m][j][1] = valid_s(s_acc[m][j][1]) ? dlm_exp2f(fmaf(s_acc[m][j][1], sc0, neg_m0s)) : 0.0f;
-          s_acc[m][j][4] = valid_s(s_acc[m][j][4]) ? dlm_exp2f(fmaf(s_acc[m][j][4], sc0, neg_m0s)) : 0.0f;
-          s_acc[m][j][5] = valid_s(s_acc[m][j][5]) ? dlm_exp2f(fmaf(s_acc[m][j][5], sc0, neg_m0s)) : 0.0f;
-          s_acc[m][j][2] = valid_s(s_acc[m][j][2]) ? dlm_exp2f(fmaf(s_acc[m][j][2], sc1, neg_m1s)) : 0.0f;
-          s_acc[m][j][3] = valid_s(s_acc[m][j][3]) ? dlm_exp2f(fmaf(s_acc[m][j][3], sc1, neg_m1s)) : 0.0f;
-          s_acc[m][j][6] = valid_s(s_acc[m][j][6]) ? dlm_exp2f(fmaf(s_acc[m][j][6], sc1, neg_m1s)) : 0.0f;
-          s_acc[m][j][7] = valid_s(s_acc[m][j][7]) ? dlm_exp2f(fmaf(s_acc[m][j][7], sc1, neg_m1s)) : 0.0f;
+          s_acc[m][j][0] = valid_s(s_acc[m][j][0]) ? exp_s0(s_acc[m][j][0]) : 0.0f;
+          s_acc[m][j][1] = valid_s(s_acc[m][j][1]) ? exp_s0(s_acc[m][j][1]) : 0.0f;
+          s_acc[m][j][4] = valid_s(s_acc[m][j][4]) ? exp_s0(s_acc[m][j][4]) : 0.0f;
+          s_acc[m][j][5] = valid_s(s_acc[m][j][5]) ? exp_s0(s_acc[m][j][5]) : 0.0f;
+          s_acc[m][j][2] = valid_s(s_acc[m][j][2]) ? exp_s1(s_acc[m][j][2]) : 0.0f;
+          s_acc[m][j][3] = valid_s(s_acc[m][j][3]) ? exp_s1(s_acc[m][j][3]) : 0.0f;
+          s_acc[m][j][6] = valid_s(s_acc[m][j][6]) ? exp_s1(s_acc[m][j][6]) : 0.0f;
+          s_acc[m][j][7] = valid_s(s_acc[m][j][7]) ? exp_s1(s_acc[m][j][7]) : 0.0f;
         }
         lsum0 += (s_acc[m][j][0] + s_acc[m][j][1]) + (s_acc[m][j][4] + s_acc[m][j][5]);
         lsum1 += (s_acc[m][j][2] + s_acc[m][j][3]) + (s_acc[m][j][6] + s_acc[m][j][7]);
@@ -840,39 +860,12 @@ __global__ void __launch_bounds__(128, MIN_BLK) bidir_attn_d128_varlen_v3_kernel
         sL[m * 2 + 1][tid] = cur_l1;
         int cur_eo0 = sEO[m * 2][tid];
         int cur_eo1 = sEO[m * 2 + 1][tid];
-        float ao0 = 1.0f, ao1 = 1.0f;
-        if (vu_exp != kBf16NonUniformTile) {
-          const float ld0 = (lmax0 > -INFINITY && cur_m0 > -INFINITY)
-                                ? ((lmax0 - cur_m0) * scale_log2) : -INFINITY;
-          const float ld1 = (lmax1 > -INFINITY && cur_m1 > -INFINITY)
-                                ? ((lmax1 - cur_m1) * scale_log2) : -INFINITY;
-          float ws0 = 1.0f, ws1 = 1.0f;
-          ao0 = bf16_uniform_v_eo_update(cur_eo0, md0, ld0, static_cast<int16_t>(vu_exp), ws0);
-          ao1 = bf16_uniform_v_eo_update(cur_eo1, md1, ld1, static_cast<int16_t>(vu_exp), ws1);
-#pragma unroll
-          for (int j = 0; j < N_TILES; ++j) {
-            s_acc[m][j][0] *= ws0; s_acc[m][j][1] *= ws0;
-            s_acc[m][j][4] *= ws0; s_acc[m][j][5] *= ws0;
-            s_acc[m][j][2] *= ws1; s_acc[m][j][3] *= ws1;
-            s_acc[m][j][6] *= ws1; s_acc[m][j][7] *= ws1;
-          }
-        } else {
-          bf16_eo_cold_scale_p_inplace<N_TILES>(
-              s_acc[m], sE_KV, c_base, md0, md1, cur_eo0, cur_eo1, ao0, ao1);
-        }
+        bf16_eo_uniform_or_cold_rescale_and_pack_p<N_TILES, 8, false>(
+            s_acc[m], o_acc[m], sE_KV, c_base, lane, vu_exp,
+            lmax0, lmax1, cur_m0, cur_m1, scale_log2, md0, md1, cur_eo0, cur_eo1,
+            k0 == 0);
         sEO[m * 2][tid] = cur_eo0;
         sEO[m * 2 + 1][tid] = cur_eo1;
-        if (k0 > 0 && __any_sync(0xffffffffu, ao0 != 1.0f || ao1 != 1.0f)) {
-#pragma unroll
-          for (int d = 0; d < 8; ++d) {
-            o_acc[m][d][0] *= ao0; o_acc[m][d][1] *= ao0; o_acc[m][d][4] *= ao0; o_acc[m][d][5] *= ao0;
-            o_acc[m][d][2] *= ao1; o_acc[m][d][3] *= ao1; o_acc[m][d][6] *= ao1; o_acc[m][d][7] *= ao1;
-          }
-        }
-#pragma unroll
-        for (int j = 0; j < N_TILES; ++j) {
-          dlm_pack_p_inreg_inplace(s_acc[m][j], s_acc[m][j], lane);
-        }
       } else {
         m0[m] = cur_m0;
         m1[m] = cur_m1;
@@ -2641,6 +2634,164 @@ __global__ void __launch_bounds__(256, 1) gu_act_128x256x32_k5_kernel(
 // Host Entrypoints
 // ---------------------------------------------------------------------------
 
+namespace {
+
+constexpr int kBidir1M_FP16_SMEM = 32768;
+constexpr int kBidir2M_FP16_SMEM = 49152;
+// Shared sKV + int16 scale + uniform-tile state SMEM budgets:
+//   <1, 32, 3, true>: 25088 B <= 32 KiB -> 3 CTAs/SM
+//   <2, 32, 2, true>: 47616 B <= 48 KiB -> 2 CTAs/SM
+constexpr int kBidir1M_BF16_SMEM = 25088;
+constexpr int kBidir2M_BF16_SMEM = 47616;
+
+std::mutex g_bidir_carveout_mu;
+std::unordered_set<int> g_bidir_carveout_devs;
+std::atomic<uint64_t> g_bidir_carveout_fast_mask{0};
+
+}  // namespace
+
+void prewarm_bidir_attn_carveouts_for_device(int dev_idx) {
+  if (dev_idx >= 0 && dev_idx < 64 &&
+      (g_bidir_carveout_fast_mask.load(std::memory_order_acquire) &
+       (1ULL << dev_idx)) != 0ULL) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_bidir_carveout_mu);
+  if (g_bidir_carveout_devs.count(dev_idx) != 0) return;
+  c10::DeviceGuard device_guard(
+      c10::Device(c10::kCUDA, static_cast<c10::DeviceIndex>(dev_idx)));
+  auto cfg_dyn = [](auto fn, int smem) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+  };
+  cfg_dyn(bidir_attn_d128_varlen_v3_kernel<1, 32, 3, false>, kBidir1M_FP16_SMEM);
+  cfg_dyn(bidir_attn_d128_varlen_v3_kernel<1, 64, 2, false>, kBidir2M_FP16_SMEM);
+  cfg_dyn(bidir_attn_d128_varlen_v3_kernel<2, 32, 2, false>, kBidir2M_FP16_SMEM);
+  cfg_dyn(bidir_attn_d128_varlen_v3_kernel<1, 32, 3, true>,  kBidir1M_BF16_SMEM);
+  cfg_dyn(bidir_attn_d128_varlen_v3_kernel<2, 32, 2, true>,  kBidir2M_BF16_SMEM);
+  g_bidir_carveout_devs.insert(dev_idx);
+  if (dev_idx >= 0 && dev_idx < 64) {
+    g_bidir_carveout_fast_mask.fetch_or(1ULL << dev_idx, std::memory_order_release);
+  }
+}
+
+template <bool IS_BF16>
+static void bidir_attn_d128_impl(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    at::Tensor& out,
+    const at::Tensor& cu_seqlens,
+    int64_t max_seqlen,
+    double scale) {
+  using ElemT = Bf16AttnElemT<IS_BF16>;
+  const auto expect_dtype = IS_BF16 ? torch::kBFloat16 : torch::kFloat16;
+  const char* op_name = IS_BF16 ? "bidir_attn_d128_bf16" : "bidir_attn_d128_fp16";
+
+  TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() && out.is_cuda() && cu_seqlens.is_cuda());
+  const auto dev = q.device();
+  TORCH_CHECK(k.device() == dev && v.device() == dev && out.device() == dev && cu_seqlens.device() == dev,
+              op_name, " requires all tensors on the same CUDA device");
+  TORCH_CHECK(q.dtype() == expect_dtype && k.dtype() == expect_dtype &&
+              v.dtype() == expect_dtype && out.dtype() == expect_dtype);
+  TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3 && out.dim() == 3);
+  TORCH_CHECK(q.size(0) == k.size(0) && q.size(0) == v.size(0) && q.size(0) == out.size(0) &&
+              q.size(1) == out.size(1) && k.size(1) == v.size(1));
+  TORCH_CHECK(q.size(2) == 128 && k.size(2) == 128 && v.size(2) == 128 && out.size(2) == 128);
+  TORCH_CHECK(q.stride(2) == 1 && k.stride(2) == 1 && v.stride(2) == 1 && out.stride(2) == 1);
+  TORCH_CHECK(((q.stride(0) | q.stride(1) | k.stride(0) | k.stride(1) |
+                v.stride(0) | v.stride(1) | out.stride(0) | out.stride(1)) & 7) == 0);
+  TORCH_CHECK(cu_seqlens.dtype() == torch::kInt32 && cu_seqlens.dim() == 1 && cu_seqlens.is_contiguous());
+
+  const int64_t num_seqs_64 = cu_seqlens.size(0) - 1;
+  const int64_t nh_64 = q.size(1);
+  const int64_t nkv_64 = k.size(1);
+  TORCH_CHECK(nh_64 > 0 && nkv_64 > 0 && nh_64 % nkv_64 == 0);
+  TORCH_CHECK(num_seqs_64 <= 65535 && nkv_64 <= 65535 && nh_64 <= INT32_MAX,
+              op_name, " grid.y/z bounds exceeded");
+  const int32_t num_seqs = static_cast<int32_t>(num_seqs_64);
+  const int32_t nh = static_cast<int32_t>(nh_64);
+  const int32_t nkv = static_cast<int32_t>(nkv_64);
+  if (num_seqs <= 0 || max_seqlen <= 0 || q.size(0) == 0) return;
+
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(q.data_ptr()) |
+                reinterpret_cast<uintptr_t>(k.data_ptr()) |
+                reinterpret_cast<uintptr_t>(v.data_ptr()) |
+                reinterpret_cast<uintptr_t>(out.data_ptr())) & 15u) == 0u,
+              op_name, " requires 16-byte aligned q/k/v/out pointers");
+
+  const int32_t gq = nh / nkv;
+  c10::DeviceGuard device_guard(dev);
+  const int dev_idx = dev.index();
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
+  prewarm_bidir_attn_carveouts_for_device(dev_idx);
+
+  const ElemT* qp = reinterpret_cast<const ElemT*>(q.data_ptr());
+  const ElemT* kp = reinterpret_cast<const ElemT*>(k.data_ptr());
+  const ElemT* vp = reinterpret_cast<const ElemT*>(v.data_ptr());
+  ElemT* op = reinterpret_cast<ElemT*>(out.data_ptr());
+  const int32_t* cu = cu_seqlens.data_ptr<int32_t>();
+
+  const int64_t max_m_eff = max_seqlen * static_cast<int64_t>(gq);
+  TORCH_CHECK(max_m_eff <= INT32_MAX, op_name, " max_seqlen*gq exceeds int32");
+  const int64_t tiles_64_64 = (max_m_eff + 63) / 64;
+  const int64_t tiles_128_64 = (max_m_eff + 127) / 128;
+  TORCH_CHECK(tiles_64_64 <= INT32_MAX && tiles_128_64 <= INT32_MAX,
+              op_name, " grid.x exceeds int32");
+  const int32_t tiles_64 = static_cast<int32_t>(tiles_64_64);
+  const int32_t tiles_128 = static_cast<int32_t>(tiles_128_64);
+  const int64_t ctas_64 = static_cast<int64_t>(num_seqs) * nkv * tiles_64;
+  const int64_t ctas_128 = static_cast<int64_t>(num_seqs) * nkv * tiles_128;
+
+  if constexpr (!IS_BF16) {
+    // Wave-optimal Volta sm_70 FP16 dispatch:
+    //   1) ctas_64 <= 160 & L > 32: 64x64 2 CTA/SM (1 wave, half softmax passes)
+    //   2) ctas_128 <= 160 & ctas_64 > 160: 128x32 2M 2 CTA/SM (1 wave vs 2 waves)
+    //   3) otherwise: 64x32 3 CTA/SM (12 warps/SM overlaps SFU softmax & HMMA)
+    if (ctas_64 <= 160 && max_seqlen > 32) {
+      const dim3 grid(static_cast<uint32_t>(tiles_64), static_cast<uint32_t>(nkv), static_cast<uint32_t>(num_seqs));
+      bidir_attn_d128_varlen_v3_kernel<1, 64, 2, false><<<grid, 128, kBidir2M_FP16_SMEM, stream>>>(
+          qp, kp, vp, op, cu,
+          q.stride(0), q.stride(1), k.stride(0), k.stride(1),
+          v.stride(0), v.stride(1), out.stride(0), out.stride(1),
+          static_cast<float>(scale), num_seqs, gq);
+    } else if (ctas_128 <= 160 && ctas_64 > 160) {
+      const dim3 grid(static_cast<uint32_t>(tiles_128), static_cast<uint32_t>(nkv), static_cast<uint32_t>(num_seqs));
+      bidir_attn_d128_varlen_v3_kernel<2, 32, 2, false><<<grid, 128, kBidir2M_FP16_SMEM, stream>>>(
+          qp, kp, vp, op, cu,
+          q.stride(0), q.stride(1), k.stride(0), k.stride(1),
+          v.stride(0), v.stride(1), out.stride(0), out.stride(1),
+          static_cast<float>(scale), num_seqs, gq);
+    } else {
+      const dim3 grid(static_cast<uint32_t>(tiles_64), static_cast<uint32_t>(nkv), static_cast<uint32_t>(num_seqs));
+      bidir_attn_d128_varlen_v3_kernel<1, 32, 3, false><<<grid, 128, kBidir1M_FP16_SMEM, stream>>>(
+          qp, kp, vp, op, cu,
+          q.stride(0), q.stride(1), k.stride(0), k.stride(1),
+          v.stride(0), v.stride(1), out.stride(0), out.stride(1),
+          static_cast<float>(scale), num_seqs, gq);
+    }
+  } else {
+    if ((ctas_128 <= 160 && ctas_64 > 160) || (ctas_128 >= 160 && max_seqlen >= 512)) {
+      const dim3 grid(static_cast<uint32_t>(tiles_128), static_cast<uint32_t>(nkv), static_cast<uint32_t>(num_seqs));
+      bidir_attn_d128_varlen_v3_kernel<2, 32, 2, true><<<grid, 128, kBidir2M_BF16_SMEM, stream>>>(
+          qp, kp, vp, op, cu,
+          q.stride(0), q.stride(1), k.stride(0), k.stride(1),
+          v.stride(0), v.stride(1), out.stride(0), out.stride(1),
+          static_cast<float>(scale), num_seqs, gq);
+    } else {
+      const dim3 grid(static_cast<uint32_t>(tiles_64), static_cast<uint32_t>(nkv), static_cast<uint32_t>(num_seqs));
+      bidir_attn_d128_varlen_v3_kernel<1, 32, 3, true><<<grid, 128, kBidir1M_BF16_SMEM, stream>>>(
+          qp, kp, vp, op, cu,
+          q.stride(0), q.stride(1), k.stride(0), k.stride(1),
+          v.stride(0), v.stride(1), out.stride(0), out.stride(1),
+          static_cast<float>(scale), num_seqs, gq);
+    }
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void bidir_attn_d128_fp16(
     const at::Tensor& q,
     const at::Tensor& k,
@@ -2649,97 +2800,7 @@ void bidir_attn_d128_fp16(
     const at::Tensor& cu_seqlens,
     int64_t max_seqlen,
     double scale) {
-  TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() && out.is_cuda() && cu_seqlens.is_cuda());
-  const auto dev = q.device();
-  TORCH_CHECK(k.device() == dev && v.device() == dev && out.device() == dev && cu_seqlens.device() == dev,
-              "bidir_attn_d128_fp16 requires all tensors on the same CUDA device");
-  TORCH_CHECK(q.dtype() == torch::kFloat16 && k.dtype() == torch::kFloat16 &&
-              v.dtype() == torch::kFloat16 && out.dtype() == torch::kFloat16);
-  TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3 && out.dim() == 3);
-  TORCH_CHECK(q.size(0) == k.size(0) && q.size(0) == v.size(0) && q.size(0) == out.size(0) &&
-              q.size(1) == out.size(1) && k.size(1) == v.size(1));
-  TORCH_CHECK(q.size(2) == 128 && k.size(2) == 128 && v.size(2) == 128 && out.size(2) == 128);
-  TORCH_CHECK(q.stride(2) == 1 && k.stride(2) == 1 && v.stride(2) == 1 && out.stride(2) == 1);
-  TORCH_CHECK(((q.stride(0) | q.stride(1) | k.stride(0) | k.stride(1) |
-                v.stride(0) | v.stride(1) | out.stride(0) | out.stride(1)) & 7) == 0);
-  TORCH_CHECK(((reinterpret_cast<uintptr_t>(q.data_ptr()) |
-                reinterpret_cast<uintptr_t>(k.data_ptr()) |
-                reinterpret_cast<uintptr_t>(v.data_ptr()) |
-                reinterpret_cast<uintptr_t>(out.data_ptr())) & 15u) == 0u,
-              "bidir_attn_d128_fp16 requires 16-byte aligned q/k/v/out pointers");
-  TORCH_CHECK(cu_seqlens.dtype() == torch::kInt32 && cu_seqlens.dim() == 1 && cu_seqlens.is_contiguous());
-
-  const int64_t num_seqs_64 = cu_seqlens.size(0) - 1;
-  const int64_t nh_64 = q.size(1);
-  const int64_t nkv_64 = k.size(1);
-  TORCH_CHECK(nh_64 > 0 && nkv_64 > 0 && nh_64 % nkv_64 == 0);
-  TORCH_CHECK(num_seqs_64 <= 65535 && nkv_64 <= 65535 && nh_64 <= INT32_MAX,
-              "bidir_attn_d128_fp16 grid.y/z bounds exceeded");
-  const int32_t num_seqs = static_cast<int32_t>(num_seqs_64);
-  const int32_t nh = static_cast<int32_t>(nh_64);
-  const int32_t nkv = static_cast<int32_t>(nkv_64);
-  if (num_seqs <= 0 || max_seqlen <= 0 || q.size(0) == 0) return;
-
-  const int32_t gq = nh / nkv;
-  c10::DeviceGuard device_guard(dev);
-  const int dev_idx = dev.index();
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
-
-  static std::atomic<uint32_t> cfg_mask{0};
-  const uint32_t bit = (dev_idx >= 0 && dev_idx < 32) ? (1u << dev_idx) : 0u;
-  if (!bit || !(cfg_mask.load(std::memory_order_acquire) & bit)) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(bidir_attn_d128_varlen_v3_kernel<1, 32, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, 32768));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(bidir_attn_d128_varlen_v3_kernel<1, 32, 3>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(bidir_attn_d128_varlen_v3_kernel<1, 64, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(bidir_attn_d128_varlen_v3_kernel<1, 64, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(bidir_attn_d128_varlen_v3_kernel<2, 32, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(bidir_attn_d128_varlen_v3_kernel<2, 32, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    if (bit) cfg_mask.fetch_or(bit, std::memory_order_release);
-  }
-
-  const half* qp = reinterpret_cast<const half*>(q.data_ptr<at::Half>());
-  const half* kp = reinterpret_cast<const half*>(k.data_ptr<at::Half>());
-  const half* vp = reinterpret_cast<const half*>(v.data_ptr<at::Half>());
-  half* op = reinterpret_cast<half*>(out.data_ptr<at::Half>());
-  const int32_t* cu = cu_seqlens.data_ptr<int32_t>();
-
-  const int64_t max_m_eff = max_seqlen * static_cast<int64_t>(gq);
-  TORCH_CHECK(max_m_eff <= INT32_MAX, "bidir_attn_d128_fp16 max_seqlen*gq exceeds int32");
-  const int64_t tiles_64_64 = (max_m_eff + 63) / 64;
-  const int64_t tiles_128_64 = (max_m_eff + 127) / 128;
-  TORCH_CHECK(tiles_64_64 <= INT32_MAX && tiles_128_64 <= INT32_MAX,
-              "bidir_attn_d128_fp16 grid.x exceeds int32");
-  const int32_t tiles_64 = static_cast<int32_t>(tiles_64_64);
-  const int32_t tiles_128 = static_cast<int32_t>(tiles_128_64);
-  const int64_t ctas_64 = static_cast<int64_t>(num_seqs) * nkv * tiles_64;
-  const int64_t ctas_128 = static_cast<int64_t>(num_seqs) * nkv * tiles_128;
-  // Wave-optimal Volta sm_70 dispatch:
-  //   1) ctas_64 <= 160 & L > 32: 64x64 2 CTA/SM (1 wave, half softmax passes, e.g. LLaDA B1 L=312)
-  //   2) ctas_128 <= 160 & ctas_64 > 160: 128x32 2M 2 CTA/SM (1 wave vs 2 waves, e.g. B1 L=568)
-  //   3) otherwise: 64x32 3 CTA/SM (12 warps/SM overlaps SFU softmax & HMMA, e.g. B4 L=568 / L=1024)
-  if (ctas_64 <= 160 && max_seqlen > 32) {
-    const dim3 grid(static_cast<uint32_t>(tiles_64), static_cast<uint32_t>(nkv), static_cast<uint32_t>(num_seqs));
-    bidir_attn_d128_varlen_v3_kernel<1, 64, 2><<<grid, 128, 49152, stream>>>(
-        qp, kp, vp, op, cu,
-        q.stride(0), q.stride(1), k.stride(0), k.stride(1),
-        v.stride(0), v.stride(1), out.stride(0), out.stride(1),
-        static_cast<float>(scale), num_seqs, gq);
-  } else if (ctas_128 <= 160 && ctas_64 > 160) {
-    const dim3 grid(static_cast<uint32_t>(tiles_128), static_cast<uint32_t>(nkv), static_cast<uint32_t>(num_seqs));
-    bidir_attn_d128_varlen_v3_kernel<2, 32, 2><<<grid, 128, 49152, stream>>>(
-        qp, kp, vp, op, cu,
-        q.stride(0), q.stride(1), k.stride(0), k.stride(1),
-        v.stride(0), v.stride(1), out.stride(0), out.stride(1),
-        static_cast<float>(scale), num_seqs, gq);
-  } else {
-    const dim3 grid(static_cast<uint32_t>(tiles_64), static_cast<uint32_t>(nkv), static_cast<uint32_t>(num_seqs));
-    bidir_attn_d128_varlen_v3_kernel<1, 32, 3><<<grid, 128, 32768, stream>>>(
-        qp, kp, vp, op, cu,
-        q.stride(0), q.stride(1), k.stride(0), k.stride(1),
-        v.stride(0), v.stride(1), out.stride(0), out.stride(1),
-        static_cast<float>(scale), num_seqs, gq);
-  }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  bidir_attn_d128_impl<false>(q, k, v, out, cu_seqlens, max_seqlen, scale);
 }
 
 void bidir_attn_d128_bf16(
@@ -2750,99 +2811,7 @@ void bidir_attn_d128_bf16(
     const at::Tensor& cu_seqlens,
     int64_t max_seqlen,
     double scale) {
-  TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() && out.is_cuda() && cu_seqlens.is_cuda());
-  const auto dev = q.device();
-  TORCH_CHECK(k.device() == dev && v.device() == dev && out.device() == dev && cu_seqlens.device() == dev,
-              "bidir_attn_d128_bf16 requires all tensors on the same CUDA device");
-  TORCH_CHECK(q.dtype() == torch::kBFloat16 && k.dtype() == torch::kBFloat16 &&
-              v.dtype() == torch::kBFloat16 && out.dtype() == torch::kBFloat16);
-  TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3 && out.dim() == 3);
-  TORCH_CHECK(q.size(0) == k.size(0) && q.size(0) == v.size(0) && q.size(0) == out.size(0) &&
-              q.size(1) == out.size(1) && k.size(1) == v.size(1));
-  TORCH_CHECK(q.size(2) == 128 && k.size(2) == 128 && v.size(2) == 128 && out.size(2) == 128);
-  TORCH_CHECK(q.stride(2) == 1 && k.stride(2) == 1 && v.stride(2) == 1 && out.stride(2) == 1);
-  TORCH_CHECK(((q.stride(0) | q.stride(1) | k.stride(0) | k.stride(1) |
-                v.stride(0) | v.stride(1) | out.stride(0) | out.stride(1)) & 7) == 0);
-  TORCH_CHECK(cu_seqlens.dtype() == torch::kInt32 && cu_seqlens.dim() == 1 && cu_seqlens.is_contiguous());
-
-  const int64_t num_seqs_64 = cu_seqlens.size(0) - 1;
-  const int64_t nh_64 = q.size(1);
-  const int64_t nkv_64 = k.size(1);
-  TORCH_CHECK(nh_64 > 0 && nkv_64 > 0 && nh_64 % nkv_64 == 0);
-  TORCH_CHECK(num_seqs_64 <= 65535 && nkv_64 <= 65535 && nh_64 <= INT32_MAX,
-              "bidir_attn_d128_bf16 grid.y/z bounds exceeded");
-  const int32_t num_seqs = static_cast<int32_t>(num_seqs_64);
-  const int32_t nh = static_cast<int32_t>(nh_64);
-  const int32_t nkv = static_cast<int32_t>(nkv_64);
-  if (num_seqs <= 0 || max_seqlen <= 0 || q.size(0) == 0) return;
-
-  TORCH_CHECK(((reinterpret_cast<uintptr_t>(q.data_ptr()) |
-                reinterpret_cast<uintptr_t>(k.data_ptr()) |
-                reinterpret_cast<uintptr_t>(v.data_ptr()) |
-                reinterpret_cast<uintptr_t>(out.data_ptr())) & 15u) == 0u,
-              "bidir_attn_d128_bf16 requires 16-byte aligned q/k/v/out pointers");
-
-  const int32_t gq = nh / nkv;
-  c10::DeviceGuard device_guard(dev);
-  const int dev_idx = dev.index();
-  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
-
-  // Shared sKV + int16 scale + uniform-tile state SMEM budgets:
-  //   <1, 32, 3, true>: 25088 B <= 32 KiB -> 3 CTAs/SM
-  //   <2, 32, 2, true>: 47616 B <= 48 KiB -> 2 CTAs/SM
-  constexpr int BIDIR_1M_BF16_SMEM = 25088;
-  constexpr int BIDIR_2M_BF16_SMEM = 47616;
-  static std::atomic<uint32_t> bf16_cfg_mask{0};
-  const uint32_t bit = (dev_idx >= 0 && dev_idx < 32) ? (1u << dev_idx) : 0u;
-  if (!bit || !(bf16_cfg_mask.load(std::memory_order_acquire) & bit)) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(
-        bidir_attn_d128_varlen_v3_kernel<1, 32, 3, true>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, BIDIR_1M_BF16_SMEM));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(
-        bidir_attn_d128_varlen_v3_kernel<1, 32, 3, true>,
-        cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(
-        bidir_attn_d128_varlen_v3_kernel<2, 32, 2, true>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, BIDIR_2M_BF16_SMEM));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(
-        bidir_attn_d128_varlen_v3_kernel<2, 32, 2, true>,
-        cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    if (bit) bf16_cfg_mask.fetch_or(bit, std::memory_order_release);
-  }
-
-  const __nv_bfloat16* qp = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr<at::BFloat16>());
-  const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(k.data_ptr<at::BFloat16>());
-  const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(v.data_ptr<at::BFloat16>());
-  __nv_bfloat16* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
-  const int32_t* cu = cu_seqlens.data_ptr<int32_t>();
-
-  const int64_t max_m_eff = max_seqlen * static_cast<int64_t>(gq);
-  TORCH_CHECK(max_m_eff <= INT32_MAX, "bidir_attn_d128_bf16 max_seqlen*gq exceeds int32");
-  const int64_t tiles_64_64 = (max_m_eff + 63) / 64;
-  const int64_t tiles_128_64 = (max_m_eff + 127) / 128;
-  TORCH_CHECK(tiles_64_64 <= INT32_MAX && tiles_128_64 <= INT32_MAX,
-              "bidir_attn_d128_bf16 grid.x exceeds int32");
-  const int32_t tiles_64 = static_cast<int32_t>(tiles_64_64);
-  const int32_t tiles_128 = static_cast<int32_t>(tiles_128_64);
-  const int64_t ctas_64 = static_cast<int64_t>(num_seqs) * nkv * tiles_64;
-  const int64_t ctas_128 = static_cast<int64_t>(num_seqs) * nkv * tiles_128;
-
-  if ((ctas_128 <= 160 && ctas_64 > 160) || (ctas_128 >= 160 && max_seqlen >= 512)) {
-    const dim3 grid(static_cast<uint32_t>(tiles_128), static_cast<uint32_t>(nkv), static_cast<uint32_t>(num_seqs));
-    bidir_attn_d128_varlen_v3_kernel<2, 32, 2, true><<<grid, 128, BIDIR_2M_BF16_SMEM, stream>>>(
-        qp, kp, vp, op, cu,
-        q.stride(0), q.stride(1), k.stride(0), k.stride(1),
-        v.stride(0), v.stride(1), out.stride(0), out.stride(1),
-        static_cast<float>(scale), num_seqs, gq);
-  } else {
-    const dim3 grid(static_cast<uint32_t>(tiles_64), static_cast<uint32_t>(nkv), static_cast<uint32_t>(num_seqs));
-    bidir_attn_d128_varlen_v3_kernel<1, 32, 3, true><<<grid, 128, BIDIR_1M_BF16_SMEM, stream>>>(
-        qp, kp, vp, op, cu,
-        q.stride(0), q.stride(1), k.stride(0), k.stride(1),
-        v.stride(0), v.stride(1), out.stride(0), out.stride(1),
-        static_cast<float>(scale), num_seqs, gq);
-  }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  bidir_attn_d128_impl<true>(q, k, v, out, cu_seqlens, max_seqlen, scale);
 }
 
 std::tuple<at::Tensor, at::Tensor> dlm_argmax_conf(

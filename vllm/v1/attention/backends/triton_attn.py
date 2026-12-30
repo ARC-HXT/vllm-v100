@@ -34,6 +34,7 @@ from vllm.v1.attention.backends.utils import (
     compute_mm_prefix_range_tensor,
     get_num_attention_heads_from_layers,
     set_triton_ptr_range,
+    split_decodes_and_prefills as _attpatt_split,
 )
 from vllm.v1.attention.ops.triton_prefill_attention import context_attention_fwd
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
@@ -72,8 +73,6 @@ if _os.environ.get("ATTPATT_V100_DECODE") == "1":  # attpatt V100 decode patch
         from vllm.attpatt_v100.decode_attention import _load as _attpatt_load, decode_attention as _attpatt_v100_decode
     _attpatt_load()  # build / load the extension now, never inside CUDA graph capture
 _attpatt_mixed = _attpatt_v100_decode is not None and _os.environ.get("ATTPATT_V100_MIXED") == "1"  # attpatt V100 mixed-batch patch
-if _attpatt_mixed:
-    from vllm.v1.attention.backends.utils import split_decodes_and_prefills as _attpatt_split
 # attpatt V100 prefill patch: prefill rows of mixed / prefill batches on tensor cores; 1 = 1Cat flash-attention-v100
 # paged prefill kernel (JIT), 2 = torch cutlass memory-efficient attention on gathered KV; needs the mixed-batch patch
 _attpatt_prefill = None
@@ -95,6 +94,15 @@ try:
     from vllm.attpatt_v100 import ops as _attpatt_ops_mod
 except Exception:  # noqa: BLE001
     _attpatt_ops_mod = None
+
+
+def _attpatt_is_sm70_cuda(t: torch.Tensor) -> bool:
+    """Return True iff `t` resides on an SM70 (V100) CUDA device."""
+    return (
+        _attpatt_ops_mod is not None
+        and t.is_cuda
+        and _attpatt_ops_mod.is_sm70(t.device)
+    )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVQuantMode,
@@ -144,12 +152,25 @@ class TritonAttentionMetadata:
     rswa_window: int | None = None
 
 
-def _attpatt_decode_geometries(vllm_config, layer_names, num_heads_q, num_heads_kv, head_dim):
+def _attpatt_decode_geometries(
+    vllm_config,
+    layer_names,
+    num_heads_q,
+    num_heads_kv,
+    head_dim,
+    *,
+    decode_dims=None,
+    decode_groups=None,
+    decode_softcap=None,
+):
     """(q heads, KV heads, head dim) of every layer of a cache group the V100 decode kernel serves (dispatch.decode_ok
     with the layer's window, softcap, alibi, sinks and chunking), deduplicated; layers that cannot be looked up are
     taken with the group's geometry"""
     from vllm.config import get_layers_from_vllm_config
     from vllm.model_executor.layers.attention import Attention
+    dims = _attpatt_decode_dims if decode_dims is None else decode_dims
+    groups = _attpatt_decode_groups if decode_groups is None else decode_groups
+    softcap_ok = _attpatt_decode_softcap if decode_softcap is None else decode_softcap
     try:
         layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
     except Exception:  # noqa: BLE001 - no layer objects (e.g. a builder created without a model)
@@ -167,9 +188,9 @@ def _attpatt_decode_geometries(vllm_config, layer_names, num_heads_q, num_heads_
                 sliding_window=tuple(impl.sliding_window) if impl is not None else (-1, -1),
                 softcap=impl.logits_soft_cap if impl is not None else 0,
                 alibi=impl is not None and impl.alibi_slopes is not None,
-                sinks=impl is not None and impl.sinks is not None, decode_dims=_attpatt_decode_dims,
+                sinks=impl is not None and impl.sinks is not None, decode_dims=dims,
                 split_kernel=True, chunk_lookback=impl.chunk_lookback if impl is not None else -1,
-                decode_groups=_attpatt_decode_groups, decode_softcap=_attpatt_decode_softcap):
+                decode_groups=groups, decode_softcap=softcap_ok):
             out.add((hq, hkv, hd))
     return sorted(out)
 
@@ -189,8 +210,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
 
         self.block_size = kv_cache_spec.block_size
-        if _attpatt_mixed:  # attpatt V100 mixed-batch patch: decode requests first in every batch
-            self._init_reorder_batch_threshold(1)
+        self._attpatt_bf16_mixed = False
         # attpatt V100 prefill patch: the host lengths (seq_lens_cpu_upper_bound) are exact only without speculative
         # decoding (gpu/model_runner.py: num_computed_tokens_np is an upper bound when drafts can be rejected)
         self._attpatt_prefill_ok = _attpatt_prefill is not None and vllm_config.speculative_config is None
@@ -215,12 +235,22 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 _attpatt_v100_reserve(device, vllm_config.scheduler_config.max_num_seqs, hq,
                                       model_config.max_model_len, self.block_size, head_dim=hd, num_kv_heads=hkv)
         if _attpatt_ops_mod is not None and device.type == "cuda":
+            if _attpatt_ops_mod.is_sm70(device) and _attpatt_ops_mod.available():
+                _attpatt_ops_mod.prewarm_attn_carveouts(device)
             from vllm.attpatt_v100.bf16 import v100_bf16_enabled
 
-            if v100_bf16_enabled() and (
-                kv_cache_spec.dtype == torch.bfloat16
-                or model_config.dtype == torch.bfloat16
+            if (
+                v100_bf16_enabled()
+                and _attpatt_ops_mod.is_sm70(device)
+                and _attpatt_ops_mod.available()
+                and hasattr(torch.ops._attpatt_v100_ops, "decode_attn_bf16")
+                and (
+                    kv_cache_spec.dtype == torch.bfloat16
+                    or model_config.dtype == torch.bfloat16
+                )
             ):
+                if _os.environ.get("ATTPATT_V100_MIXED") != "0":
+                    self._attpatt_bf16_mixed = True
                 bf16_max_rows = max(
                     vllm_config.scheduler_config.max_num_seqs,
                     vllm_config.compilation_config.max_cudagraph_capture_size or 0,
@@ -231,20 +261,19 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                     self.num_heads_q,
                     self.num_heads_kv,
                     self.headdim,
+                    decode_dims=_attpatt_ops_mod.CUDA_AOT_HEAD_DIMS,
+                    decode_groups=_attpatt_ops_mod.CUDA_AOT_MAX_GROUPS,
+                    decode_softcap=True,
                 ):
-                    if (
-                        hd in _attpatt_ops_mod.CUDA_AOT_HEAD_DIMS
-                        and hkv > 0
-                        and hq % hkv == 0
-                        and (hq // hkv) in _attpatt_ops_mod.CUDA_AOT_MAX_GROUPS
-                    ):
-                        _attpatt_ops_mod.reserve_cuda_decode_scratch(
-                            device,
-                            bf16_max_rows,
-                            hq,
-                            head_dim=hd,
-                            num_kv_heads=hkv,
-                        )
+                    _attpatt_ops_mod.reserve_cuda_decode_scratch(
+                        device,
+                        bf16_max_rows,
+                        hq,
+                        head_dim=hd,
+                        num_kv_heads=hkv,
+                    )
+        if _attpatt_mixed or self._attpatt_bf16_mixed:
+            self._init_reorder_batch_threshold(1)
 
         # Check if CUDA Graphs are enabled for decode
         self.decode_cudagraph_enabled = (
@@ -427,7 +456,11 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             attn_metadata.rswa_window = self.rswa_window
 
         # attpatt V100 mixed-batch patch: number of leading decode requests (query length 1)
-        attn_metadata.attpatt_num_decodes = _attpatt_split(common_attn_metadata, 1)[0] if _attpatt_mixed else 0
+        attn_metadata.attpatt_num_decodes = (
+            _attpatt_split(common_attn_metadata, 1)[0]
+            if (_attpatt_mixed or self._attpatt_bf16_mixed)
+            else 0
+        )
         if self._attpatt_prefill_ok or self._attpatt_encoder_prefill_ok:  # attpatt V100 prefill / encoder patches
             attn_metadata.attpatt_qsl_cpu = common_attn_metadata.query_start_loc_cpu
             attn_metadata.attpatt_seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
@@ -871,9 +904,12 @@ class TritonAttentionImpl(AttentionImpl):
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
         q_lo = 0
+        causal = attn_metadata.causal
         if (
             (self._use_sm70_bf16_decode or self._attpatt_sw_bf16_en)
+            and _attpatt_is_sm70_cuda(query)
             and key_cache.dtype == torch.bfloat16
+            and value_cache.dtype == torch.bfloat16
             and query.dtype == torch.bfloat16
             and output.dtype == torch.bfloat16
             and _attpatt_dispatch.call_ok(
@@ -924,7 +960,38 @@ class TritonAttentionImpl(AttentionImpl):
                     bf16_kw,
                 )
             dec_bf16, pre_bf16, win_toks, bf16_kw = bf16_route
-            if self._use_sm70_bf16_decode and dec_bf16 and max_seqlen_q == 1:
+            bf16_layout_ok = (
+                query.stride(2) == 1
+                and key_cache.stride(3) == 1
+                and value_cache.stride(3) == 1
+                and output.stride(2) == 1
+                and (
+                    (
+                        query.stride(0)
+                        | query.stride(1)
+                        | key_cache.stride(0)
+                        | key_cache.stride(1)
+                        | key_cache.stride(2)
+                        | value_cache.stride(0)
+                        | value_cache.stride(1)
+                        | value_cache.stride(2)
+                        | output.stride(0)
+                        | output.stride(1)
+                    )
+                    & 7
+                )
+                == 0
+                and _attpatt_ops_mod.is_16b_aligned(query)
+                and _attpatt_ops_mod.is_16b_aligned(key_cache)
+                and _attpatt_ops_mod.is_16b_aligned(value_cache)
+                and _attpatt_ops_mod.is_16b_aligned(output)
+            )
+            if (
+                bf16_layout_ok
+                and self._use_sm70_bf16_decode
+                and dec_bf16
+                and max_seqlen_q == 1
+            ):
                 q_in = (
                     query
                     if num_actual_tokens == query.shape[0]
@@ -947,7 +1014,12 @@ class TritonAttentionImpl(AttentionImpl):
                 )
                 return output
             nd = getattr(attn_metadata, "attpatt_num_decodes", 0)
-            if self._use_sm70_bf16_decode and dec_bf16 and nd > 0:
+            if (
+                bf16_layout_ok
+                and self._use_sm70_bf16_decode
+                and dec_bf16
+                and nd > 0
+            ):
                 _attpatt_ops_mod.decode_attention_bf16(
                     query[:nd],
                     key_cache,
@@ -962,32 +1034,15 @@ class TritonAttentionImpl(AttentionImpl):
                 cu_seqlens_q = cu_seqlens_q[nd:] - nd
                 seqused_k = seqused_k[nd:]
                 block_table = block_table[nd:]
+                if isinstance(causal, torch.Tensor):
+                    causal = causal[nd:]
             if (
-                self._attpatt_sw_bf16_en
+                bf16_layout_ok
+                and self._attpatt_sw_bf16_en
                 and pre_bf16
-                and attn_metadata.causal
+                and attn_metadata.causal is True
                 and max_seqlen_q >= 2
                 and num_actual_tokens > q_lo
-                and query.stride(2) == 1
-                and key_cache.stride(3) == 1
-                and value_cache.stride(3) == 1
-                and output.stride(2) == 1
-                and (
-                    (
-                        query.stride(0)
-                        | query.stride(1)
-                        | key_cache.stride(0)
-                        | key_cache.stride(1)
-                        | key_cache.stride(2)
-                        | value_cache.stride(0)
-                        | value_cache.stride(1)
-                        | value_cache.stride(2)
-                        | output.stride(0)
-                        | output.stride(1)
-                    )
-                    & 7
-                )
-                == 0
             ):
                 q_in = (
                     query
@@ -1001,8 +1056,6 @@ class TritonAttentionImpl(AttentionImpl):
                 )
                 if (
                     _attpatt_ops_mod.is_16b_aligned(q_in)
-                    and _attpatt_ops_mod.is_16b_aligned(key_cache)
-                    and _attpatt_ops_mod.is_16b_aligned(value_cache)
                     and _attpatt_ops_mod.is_16b_aligned(o_in)
                 ):
                     _attpatt_ops_mod.sw_prefill_bf16(
@@ -1020,7 +1073,12 @@ class TritonAttentionImpl(AttentionImpl):
                     )
                     return output
         elif _attpatt_v100_decode is not None and _attpatt_dispatch.call_ok(  # attpatt V100 decode / prefill patches
-                kv_fp16=key_cache.dtype == torch.float16, output_scale=output_scale,
+                kv_fp16=(
+                    key_cache.dtype == torch.float16
+                    and value_cache.dtype == torch.float16
+                    and query.dtype == torch.float16
+                    and output.dtype == torch.float16
+                ), output_scale=output_scale,
                 mm_prefix=mm_prefix_range_tensor, rswa=attn_metadata.rswa_window,
                 chunk_lookback=self.chunk_lookback):
             # decode rows and prefill rows are decided independently (vllm/attpatt_v100/dispatch.py)
@@ -1053,8 +1111,12 @@ class TritonAttentionImpl(AttentionImpl):
                 return output
             nd = getattr(attn_metadata, "attpatt_num_decodes", 0)
             seq_lens_cpu = getattr(attn_metadata, "attpatt_seq_lens_cpu", None)
-            if (pre and max_seqlen_q > 1 and seq_lens_cpu is not None and attn_metadata.causal
-                    and _attpatt_dispatch.prefill_kernel(
+            if (
+                pre
+                and max_seqlen_q > 1
+                and seq_lens_cpu is not None
+                and attn_metadata.causal is True
+                and _attpatt_dispatch.prefill_kernel(
                         kind=_attpatt_prefill_kind, head_dim=query.shape[2],
                         sliding_window=tuple(self.sliding_window), max_query_len=max_seqlen_q,
                         splitd=_attpatt_prefill_kind == "cutlass" and _attpatt_splitd_available()) != "triton"):
@@ -1125,10 +1187,12 @@ class TritonAttentionImpl(AttentionImpl):
                 cu_seqlens_q = cu_seqlens_q[nd:] - nd
                 seqused_k = seqused_k[nd:]
                 block_table = block_table[nd:]
+                if isinstance(causal, torch.Tensor):
+                    causal = causal[nd:]
             if (
                 self._attpatt_sw_en
                 and max_seqlen_q >= 128
-                and attn_metadata.causal
+                and attn_metadata.causal is True
                 and window is not None
                 and (window > 0 or (self.logits_soft_cap or 0.0) > 0.0)
                 and query.dtype == torch.float16
@@ -1185,7 +1249,7 @@ class TritonAttentionImpl(AttentionImpl):
             seqused_k=seqused_k,
             max_seqlen_k=max_seqlen_k,
             softmax_scale=self.scale,
-            causal=attn_metadata.causal,
+            causal=causal,
             alibi_slopes=self.alibi_slopes,
             use_alibi_sqrt=self.use_alibi_sqrt,
             window_size=self.sliding_window,
@@ -1342,6 +1406,7 @@ class TritonAttentionImpl(AttentionImpl):
                         return output
         elif (
             self._attpatt_bidir_d128_bf16
+            and _attpatt_is_sm70_cuda(query)
             and query.dtype == torch.bfloat16
             and key.dtype == torch.bfloat16
             and value.dtype == torch.bfloat16
@@ -1448,8 +1513,7 @@ class TritonAttentionImpl(AttentionImpl):
         # Fast SM70 native CUDA 16-bit KV-cache scatter (FP16 & BF16, zero Triton overhead!)
         if (
             self._use_sm70_kv_cache_update
-            and key.is_cuda
-            and _attpatt_ops_mod.is_sm70(key.device)
+            and _attpatt_is_sm70_cuda(key)
             and key.dtype == value.dtype == kv_cache.dtype
             and (
                 key.dtype == torch.float16
@@ -1466,6 +1530,9 @@ class TritonAttentionImpl(AttentionImpl):
                 and vs2 == 1
                 and cs3 == 1
                 and ((ks0 | ks1 | vs0 | vs1 | cs0 | cs1 | cs2) & 7) == 0
+                and _attpatt_ops_mod.is_16b_aligned(key)
+                and _attpatt_ops_mod.is_16b_aligned(value)
+                and _attpatt_ops_mod.is_16b_aligned(kv_cache)
             ):
                 if key.dtype == torch.bfloat16:
                     torch.ops._attpatt_v100_ops.reshape_and_cache_bf16(

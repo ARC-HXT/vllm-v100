@@ -116,7 +116,7 @@ _has_sigmoid_gate_mul: bool | None = None
 _has_bidir_attn_d128: bool | None = None
 _has_sw_prefill_bf16: bool | None = None
 _has_bidir_attn_d128_bf16: bool | None = None
-_BF16_OFF_VALUES = frozenset({"0", "false", "no", "off"})
+_prewarmed_attn_devs: set[int] = set()
 _has_dlm_argmax_conf: bool | None = None
 _has_dlm_masked_lm_head: bool | None = None
 _has_qkv_rope_inplace: bool | None = None
@@ -158,11 +158,13 @@ def available() -> bool:
             _loaded = hasattr(torch.ops, "_attpatt_v100_ops")
             if _loaded:
                 _log(f"loaded standalone ops from {override}")
-            return _loaded
         except Exception as e:  # noqa: BLE001
             _log(f"failed to load ATTPATT_V100_OPS_SO={override}: {e}")
             _loaded = False
             return False
+        if _loaded and torch.cuda.is_initialized():
+            prewarm_attn_carveouts()
+        return _loaded
     try:
         try:
             import nvidia.cublas as _nv_cublas
@@ -178,7 +180,27 @@ def available() -> bool:
         _loaded = hasattr(torch.ops, "_attpatt_v100_ops")
     except Exception:  # noqa: BLE001
         _loaded = False
+    if _loaded and torch.cuda.is_initialized():
+        prewarm_attn_carveouts()
     return _loaded
+
+
+def prewarm_attn_carveouts(device=None) -> None:
+    """Pre-configure SM70 attention dynamic SMEM carveouts outside graph capture."""
+    if not (available() and torch.cuda.is_available()):
+        return
+    if not is_sm70(device):
+        return
+    if torch.cuda.is_current_stream_capturing():
+        return
+    i = torch.cuda.current_device() if device is None else _dev_idx(device)
+    if i in _prewarmed_attn_devs:
+        return
+    fn = getattr(torch.ops._attpatt_v100_ops, "prewarm_attn_carveouts", None)
+    if fn is None:
+        return
+    fn(i)
+    _prewarmed_attn_devs.add(i)
 
 
 def is_sm70(device=None) -> bool:
@@ -558,7 +580,8 @@ def skinny_gemm(
 def _load(head_dim: int = 128) -> None:
     if head_dim not in SUPPORTED_HEAD_DIMS:
         raise ValueError(f"attpatt V100 decode supports head dims {SUPPORTED_HEAD_DIMS}")
-    available()
+    if available() and torch.cuda.is_initialized():
+        prewarm_attn_carveouts()
 
 
 def reserve_cuda_decode_scratch(
@@ -635,7 +658,12 @@ def decode_attention_bf16(
 
 
 def decode_attention(q, k_cache, v_cache, out, block_table, seq_lens, scale, window=0, softcap=0.0):
-    if q.dtype == torch.bfloat16:
+    if (
+        q.dtype == torch.bfloat16
+        and k_cache.dtype == torch.bfloat16
+        and v_cache.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+    ):
         return decode_attention_bf16(
             q, k_cache, v_cache, out, block_table, seq_lens, scale,
             window=window, softcap=softcap,
@@ -1194,17 +1222,16 @@ def sw_prefill_enabled(device=None) -> bool:
     return is_sm70(device) and available() and hasattr(torch.ops._attpatt_v100_ops, "sw_prefill_fp16")
 
 
-def _bf16_env_disabled() -> bool:
-    raw = os.environ.get("ATTPATT_V100_BF16")
-    return raw is not None and raw.strip().lower() in _BF16_OFF_VALUES
-
-
 def sw_prefill_bf16_enabled(device=None) -> bool:
     """True when SM70 native BF16 paged causal/SW/softcap prefill is enabled."""
     global _has_sw_prefill_bf16
-    if _bf16_env_disabled() or os.environ.get("ATTPATT_V100_SW_PREFILL", "1") == "0":
+    if os.environ.get("ATTPATT_V100_SW_PREFILL", "1") == "0":
         return False
     if not (is_sm70(device) and available()):
+        return False
+    from vllm.attpatt_v100.bf16 import v100_bf16_enabled
+
+    if not v100_bf16_enabled((7, 0)):
         return False
     if _has_sw_prefill_bf16 is None:
         _has_sw_prefill_bf16 = hasattr(
@@ -1353,6 +1380,12 @@ def sw_prefill_bf16(
     """Volta HMMA.884 native BF16 paged causal/SW/softcap prefill (D=128/256/512)."""
     if _loaded is None:
         available()
+    if cu_seqlens_q.dtype != torch.int32 or not cu_seqlens_q.is_contiguous():
+        cu_seqlens_q = cu_seqlens_q.to(torch.int32).contiguous()
+    if seqused_k.dtype != torch.int32 or not seqused_k.is_contiguous():
+        seqused_k = seqused_k.to(torch.int32).contiguous()
+    if block_table.dtype != torch.int32 or block_table.stride(-1) != 1:
+        block_table = block_table.to(torch.int32).contiguous()
     torch.ops._attpatt_v100_ops.sw_prefill_bf16(
         query,
         key_cache,
@@ -1730,9 +1763,13 @@ def bidir_attn_d128(
 def bidir_attn_d128_bf16_enabled(device=None) -> bool:
     """True when SM70 native BF16 bidirectional attention (D=128) is enabled."""
     global _has_bidir_attn_d128_bf16
-    if _bf16_env_disabled() or os.environ.get("ATTPATT_V100_BIDIR_ATTN", "1") == "0":
+    if os.environ.get("ATTPATT_V100_BIDIR_ATTN", "1") == "0":
         return False
     if not (is_sm70(device) and available()):
+        return False
+    from vllm.attpatt_v100.bf16 import v100_bf16_enabled
+
+    if not v100_bf16_enabled((7, 0)):
         return False
     if _has_bidir_attn_d128_bf16 is None:
         _has_bidir_attn_d128_bf16 = hasattr(
@@ -1930,4 +1967,5 @@ def _reset_for_tests() -> None:
     _dlm_lm_logits_f32.clear()
     _dlm_lm_cnt_i32.clear()
     _attn_locked.clear()
+    _prewarmed_attn_devs.clear()
     _retired.clear()

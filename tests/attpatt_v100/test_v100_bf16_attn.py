@@ -655,3 +655,239 @@ def test_bidir_attn_d128_bf16_2m_uniform_and_outlier_fallback() -> None:
     assert torch.isfinite(out).all()
     for row in (0, 31, 34, 35, 95, 255, 511):
         assert _rel_l2(out[row], ref[row]) < 2.5e-2
+
+
+@pytest.mark.parametrize("mag", [1e3, 1e4, 1e5, 1e6])
+def test_bf16_attn_large_finite_dot_products_no_fma_cancellation(mag: float) -> None:
+    """P0-1: All 5 BF16 attention kernels remain exact & finite at Q=K=1e3..1e6."""
+    dev = torch.device("cuda")
+    page = 16
+
+    def _build_large_qkv(seq_l: int, hq: int, hkv: int, d: int):
+        # Uniform large finite magnitudes with a clear argmax key (key 0 slightly
+        # larger) so Q*K ~ d * mag^2 hits >= 1e8..1e14 while finite in FP32.
+        q = torch.full((seq_l, hq, d), mag, dtype=torch.bfloat16, device=dev)
+        k = torch.full((seq_l, hkv, d), mag * 0.99, dtype=torch.bfloat16, device=dev)
+        k[0] = mag
+        v = torch.linspace(
+            0.5, 1.5, d, dtype=torch.float32, device=dev
+        ).view(1, 1, d).expand(seq_l, hkv, d).to(torch.bfloat16).contiguous()
+        v[0] = 2.0
+        return q, k, v
+
+    # 1. sw_prefill_d128 (1M), sw_prefill_d256, sw_prefill_d512
+    for d in (128, 256, 512):
+        seq_l, hq, hkv = 64, 4, 2
+        q, ks, vs = _build_large_qkv(seq_l, hq, hkv, d)
+        kc, vc, bt = _make_paged_kv([ks], [vs], page, strided_vllm=True, seed=d)
+        cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+        sk = torch.tensor([seq_l], dtype=torch.int32, device=dev)
+        out = torch.empty_like(q)
+        scale = 1.0 / math.sqrt(d)
+        v100_ops.sw_prefill_bf16(q, kc, vc, out, bt, cu, sk, seq_l, scale, 0, 0.0)
+        assert torch.isfinite(out).all(), f"Non-finite output for D={d} mag={mag}"
+        # Key 0 dominates completely -> output must equal v[0] = 2.0 (NOT 0.0 or NaN!).
+        assert _rel_l2(out, torch.full_like(out, 2.0, dtype=torch.float32)) < 2e-2
+
+    # 2. sw_gqa4_d128_2m_bn32_kernel<true> (D=128, G=4, L=512)
+    q, ks, vs = _build_large_qkv(512, 8, 2, 128)
+    kc, vc, bt = _make_paged_kv([ks], [vs], page, strided_vllm=True, seed=512)
+    cu = torch.tensor([0, 512], dtype=torch.int32, device=dev)
+    sk = torch.tensor([512], dtype=torch.int32, device=dev)
+    out = torch.empty_like(q)
+    v100_ops.sw_prefill_bf16(
+        q, kc, vc, out, bt, cu, sk, 512, 1.0 / math.sqrt(128), 0, 0.0
+    )
+    assert torch.isfinite(out).all(), f"Non-finite sw_gqa4_2m at mag={mag}"
+    assert _rel_l2(out, torch.full_like(out, 2.0, dtype=torch.float32)) < 2e-2
+
+    # 3. sw_prefill_d128_kernel<2, false, true, true> (D=128, G=2, L=2048 -> 2M)
+    q2, k2, v2 = _build_large_qkv(2048, 32, 16, 128)
+    kc2, vc2, bt2 = _make_paged_kv([k2], [v2], page, strided_vllm=True, seed=2048)
+    cu2 = torch.tensor([0, 2048], dtype=torch.int32, device=dev)
+    sk2 = torch.tensor([2048], dtype=torch.int32, device=dev)
+    out2 = torch.empty_like(q2)
+    v100_ops.sw_prefill_bf16(
+        q2, kc2, vc2, out2, bt2, cu2, sk2, 2048, 1.0 / math.sqrt(128), 0, 0.0
+    )
+    assert torch.isfinite(out2).all(), f"Non-finite sw_d128_2m at mag={mag}"
+    assert _rel_l2(out2, torch.full_like(out2, 2.0, dtype=torch.float32)) < 2e-2
+
+    # 4. bidir_attn_d128_varlen_v3_kernel<1, 32, 3, true> (1M) & <2, 32, 2, true> (2M)
+    for seq_l, hq, hkv in ((64, 8, 2), (512, 32, 8)):
+        qb, kb, vb = _build_large_qkv(seq_l, hq, hkv, 128)
+        ob = torch.empty_like(qb)
+        cub = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+        v100_ops.bidir_attn_d128_bf16(
+            qb, kb, vb, ob, cub, seq_l, 1.0 / math.sqrt(128)
+        )
+        assert torch.isfinite(ob).all(), f"Non-finite bidir L={seq_l} mag={mag}"
+        assert _rel_l2(ob, torch.full_like(ob, 2.0, dtype=torch.float32)) < 2e-2
+
+
+@pytest.mark.parametrize("hq,hkv", [(32, 16), (28, 4)])
+def test_sw_prefill_bf16_d128_2m_non_gqa4_long_seq(hq: int, hkv: int) -> None:
+    """Explicitly tests sw_prefill_d128_kernel<2, ..., true> (G=2 and G=7, L=2048)."""
+    dev = torch.device("cuda")
+    seq_l, d, page = 2048, 128, 16
+    g = torch.Generator(device=dev).manual_seed(7700 + hq * 7 + hkv)
+    q = torch.randn(seq_l, hq, d, generator=g, device=dev, dtype=torch.bfloat16)
+    ks = torch.randn(seq_l, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+    vs = torch.randn(seq_l, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+    kc, vc, bt = _make_paged_kv([ks], [vs], page, strided_vllm=True, seed=hq)
+    cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+    sk = torch.tensor([seq_l], dtype=torch.int32, device=dev)
+    out = torch.empty_like(q)
+    scale = 1.0 / math.sqrt(d)
+
+    v100_ops.sw_prefill_bf16(q, kc, vc, out, bt, cu, sk, seq_l, scale, 0, 0.0)
+    assert torch.isfinite(out).all()
+    gq = hq // hkv
+    mask = torch.triu(
+        torch.ones(seq_l, seq_l, device=dev, dtype=torch.bool), diagonal=1
+    )
+    kf, vf, qf = ks.float(), vs.float(), q.float()
+    for h in (0, hq // 2, hq - 1):
+        kvh = h // gq
+        scores = (qf[:, h, :] @ kf[:, kvh, :].t()) * scale
+        scores = scores.masked_fill(mask, float("-inf"))
+        ref_h = torch.softmax(scores, dim=-1) @ vf[:, kvh, :]
+        assert _cos_sim(out[:, h, :], ref_h) > 0.9997
+        assert _rel_l2(out[:, h, :], ref_h) < 1.5e-2
+
+
+def test_sw_prefill_l0_zero_write_and_bidir_all_neginf_consistency() -> None:
+    """P2-2: L==0 && M>0 zeroes valid out rows; bidir all -inf matches L<32 & L>=32."""
+    dev = torch.device("cuda")
+    page = 16
+
+    # 1. L == 0 && M > 0 across D=128 (1M & GQA4-2M), D=256, D=512
+    for d, m, hq, hkv in (
+        (128, 32, 8, 2),
+        (128, 512, 8, 2),
+        (256, 32, 8, 2),
+        (512, 32, 8, 2),
+    ):
+        q = torch.randn(m, hq, d, device=dev, dtype=torch.bfloat16)
+        kc = torch.zeros(1, page, hkv, d, device=dev, dtype=torch.bfloat16)
+        vc = torch.zeros(1, page, hkv, d, device=dev, dtype=torch.bfloat16)
+        bt = torch.zeros(1, 1, dtype=torch.int32, device=dev)
+        cu = torch.tensor([0, m], dtype=torch.int32, device=dev)
+        sk = torch.tensor([0], dtype=torch.int32, device=dev)
+        out = torch.full_like(q, 123.0)
+        v100_ops.sw_prefill_bf16(
+            q, kc, vc, out, bt, cu, sk, m, 1.0 / math.sqrt(d), 0, 0.0
+        )
+        assert torch.equal(out, torch.zeros_like(out)), (
+            f"L==0 left dirty out for D={d} M={m}"
+        )
+
+    # 2. bidir_attn_d128_bf16 all -INFINITY scores (Q=+1e25, K=-1e25 -> dot=-Inf)
+    #    must behave identically for L < 32 (16), L >= 32 (64), and 2M (512).
+    for seq_l, hq, hkv in ((16, 8, 2), (64, 8, 2), (512, 32, 8)):
+        q = torch.full((seq_l, hq, 128), 1e25, dtype=torch.bfloat16, device=dev)
+        k = torch.full((seq_l, hkv, 128), -1e25, dtype=torch.bfloat16, device=dev)
+        v = torch.ones((seq_l, hkv, 128), dtype=torch.bfloat16, device=dev)
+        out = torch.full_like(q, 7.0)
+        cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+        v100_ops.bidir_attn_d128_bf16(q, k, v, out, cu, seq_l, 1.0 / math.sqrt(128))
+        assert torch.equal(out, torch.zeros_like(out)), (
+            f"bidir all -inf inconsistency at L={seq_l}"
+        )
+
+
+def test_bf16_attn_int64_metadata_and_alignment_checks() -> None:
+    """P1-3: sw_prefill_bf16 normalizes int64 metadata; decode/kv reject unaligned."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(9911)
+    m, hq, hkv, d, page = 32, 8, 2, 128, 16
+    scale = 1.0 / math.sqrt(d)
+    q = torch.randn(m, hq, d, generator=g, device=dev, dtype=torch.bfloat16)
+    ks = torch.randn(m, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+    vs = torch.randn(m, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+    kc, vc, bt32 = _make_paged_kv([ks], [vs], page, strided_vllm=True, seed=11)
+    cu32 = torch.tensor([0, m], dtype=torch.int32, device=dev)
+    sk32 = torch.tensor([m], dtype=torch.int32, device=dev)
+    o32 = torch.empty_like(q)
+    v100_ops.sw_prefill_bf16(q, kc, vc, o32, bt32, cu32, sk32, m, scale, 0, 0.0)
+
+    o64 = torch.empty_like(q)
+    v100_ops.sw_prefill_bf16(
+        q, kc, vc, o64, bt32.to(torch.int64), cu32.to(torch.int64),
+        sk32.to(torch.int64), m, scale, 0, 0.0,
+    )
+    assert torch.equal(o64.view(torch.uint16), o32.view(torch.uint16))
+
+    # Misaligned 2-byte offset must trigger clean TORCH_CHECK in decode & kv-cache.
+    raw_q = torch.zeros(1, hq, d + 1, dtype=torch.bfloat16, device=dev)
+    q_bad = raw_q[:, :, 1:]  # 2-byte misaligned pointer
+    o_dec = torch.empty(1, hq, d, dtype=torch.bfloat16, device=dev)
+    with pytest.raises(RuntimeError):
+        v100_ops.decode_attention_bf16(
+            q_bad, kc, vc, o_dec, bt32, sk32, scale
+        )
+
+    raw_k = torch.zeros(1, hkv, d + 1, dtype=torch.bfloat16, device=dev)
+    k_bad = raw_k[:, :, 1:]
+    v_ok = torch.zeros(1, hkv, d, dtype=torch.bfloat16, device=dev)
+    kv_raw = torch.zeros(2, hkv, page, 2 * d, dtype=torch.bfloat16, device=dev)
+    slots = torch.tensor([0], dtype=torch.int64, device=dev)
+    with pytest.raises(RuntimeError):
+        torch.ops._attpatt_v100_ops.reshape_and_cache_bf16(k_bad, v_ok, kv_raw, slots)
+
+
+def test_bf16_attn_first_call_inside_cuda_graph_without_prior_eager() -> None:
+    """P1-4: First call directly inside CUDA Graph capture (zero eager warmup)."""
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import math, torch\n"
+        "from vllm.attpatt_v100 import ops as v100_ops\n"
+        "dev = torch.device('cuda')\n"
+        "assert v100_ops.available()\n"
+        "v100_ops.prewarm_attn_carveouts(dev)\n"
+        "for d in (128, 256, 512):\n"
+        "    m, hq, hkv, page = 32, 8, 2, 16\n"
+        "    q = torch.randn(m, hq, d, device=dev, dtype=torch.bfloat16)\n"
+        "    raw = torch.randn(4, hkv, page, 2 * d, device=dev, dtype=torch.bfloat16)\n"
+        "    kc = raw[..., :d].permute(0, 2, 1, 3)\n"
+        "    vc = raw[..., d:].permute(0, 2, 1, 3)\n"
+        "    bt = torch.tensor([[0, 1]], dtype=torch.int32, device=dev)\n"
+        "    cu = torch.tensor([0, m], dtype=torch.int32, device=dev)\n"
+        "    sk = torch.tensor([m], dtype=torch.int32, device=dev)\n"
+        "    out = torch.empty_like(q)\n"
+        "    g = torch.cuda.CUDAGraph()\n"
+        "    with torch.cuda.graph(g):\n"
+        "        v100_ops.sw_prefill_bf16(\n"
+        "            q, kc, vc, out, bt, cu, sk, m, d**-0.5, 0, 0.0\n"
+        "        )\n"
+        "    out.zero_()\n"
+        "    g.replay()\n"
+        "    torch.cuda.synchronize()\n"
+        "    assert torch.isfinite(out).all() and out.abs().sum().item() > 0\n"
+        "for seq_l, hq, hkv in ((64, 8, 2), (512, 32, 8)):\n"
+        "    qb = torch.randn(seq_l, hq, 128, device=dev, dtype=torch.bfloat16)\n"
+        "    kb = torch.randn(seq_l, hkv, 128, device=dev, dtype=torch.bfloat16)\n"
+        "    vb = torch.randn(seq_l, hkv, 128, device=dev, dtype=torch.bfloat16)\n"
+        "    ob = torch.empty_like(qb)\n"
+        "    cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)\n"
+        "    gb = torch.cuda.CUDAGraph()\n"
+        "    with torch.cuda.graph(gb):\n"
+        "        v100_ops.bidir_attn_d128_bf16(qb, kb, vb, ob, cu, seq_l, 128**-0.5)\n"
+        "    ob.zero_()\n"
+        "    gb.replay()\n"
+        "    torch.cuda.synchronize()\n"
+        "    assert torch.isfinite(ob).all() and ob.abs().sum().item() > 0\n"
+        "print('FRESH_GRAPH_CAPTURE_OK')\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        env=dict(os.environ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
+    assert "FRESH_GRAPH_CAPTURE_OK" in res.stdout
