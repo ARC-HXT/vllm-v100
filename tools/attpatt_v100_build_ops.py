@@ -207,10 +207,16 @@ def main():
         print(f"LINK FAILED:\n{lr.stderr}\n{lr.stdout}", file=sys.stderr)
         return 1
 
+    def _cleanup_unqualified_so() -> None:
+        for p in (so_path, os.path.join(args.out_dir, "SHA256SUMS")):
+            if os.path.exists(p):
+                os.remove(p)
+
     # Verify sm_70 cubin embedded
     elf = subprocess.run(["cuobjdump", "--list-elf", so_path], capture_output=True, text=True)
     if elf.returncode != 0 or "sm_70" not in elf.stdout:
         print(f"SM70 VERIFY FAILED:\n{elf.stdout}\n{elf.stderr}", file=sys.stderr)
+        _cleanup_unqualified_so()
         return 1
     with open(os.path.join(args.out_dir, "elf.txt"), "w") as f:
         f.write(elf.stdout)
@@ -238,6 +244,7 @@ def main():
         print(sa.stdout, end="")
         if sa.returncode != 0:
             print(f"SASS AUDIT FAILED:\n{sa.stderr}\n{sa.stdout}", file=sys.stderr)
+            _cleanup_unqualified_so()
             return 1
     else:
         print(
@@ -246,18 +253,19 @@ def main():
             file=sys.stderr,
         )
 
-    # Record SHA256 and clean temp objects
+    shutil.rmtree(obj_dir, ignore_errors=True)
+    if viols:
+        for s, fn, v in viols:
+            print(f"GATE FAILED {s} {fn}: {'; '.join(v)}", file=sys.stderr)
+        _cleanup_unqualified_so()
+        return 1
+
+    # Record SHA256 only after all gates pass
     with open(so_path, "rb") as f:
         sha = hashlib.sha256(f.read()).hexdigest()
     with open(os.path.join(args.out_dir, "SHA256SUMS"), "w") as f:
         f.write(f"{sha}  {args.lib_name}\n")
-    shutil.rmtree(obj_dir, ignore_errors=True)
     print(f"Built {so_path} sha256={sha}")
-
-    if viols:
-        for s, fn, v in viols:
-            print(f"GATE FAILED {s} {fn}: {'; '.join(v)}", file=sys.stderr)
-        return 1
     return 0
 
 

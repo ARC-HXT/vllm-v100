@@ -114,6 +114,9 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
+      - name: Checkout third_party/volta-bf16 submodule
+        run: git submodule update --init --depth 1 third_party/volta-bf16
+
       - name: Free disk space, configure swap/tmp, and install build tools
         run: |
           mkdir -p dist
@@ -307,6 +310,9 @@ jobs:
       MAX_JOBS: '2'
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Checkout third_party/volta-bf16 submodule
+        run: git submodule update --init --depth 1 third_party/volta-bf16
 
       - name: Free disk space, configure swap/tmp, and install build tools
         run: |

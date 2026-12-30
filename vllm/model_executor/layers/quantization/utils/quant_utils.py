@@ -543,10 +543,14 @@ def get_and_maybe_dequant_weights(
 
     weight = get_attribute_fallback(layer, ["weight", "qweight", "weight_packed"])
 
-    # Unquantized layer: just return base weights
+    # Unquantized layer: unscale Volta-packed BF16 weights if present.
     if layer.quant_method is None or isinstance(
         layer.quant_method, UnquantizedLinearMethod
     ):
+        if getattr(weight, "_volta_bf16_packed", False):
+            from vllm.attpatt_v100.bf16 import dequantize_packed_bf16_weight
+
+            return dequantize_packed_bf16_weight(weight, out_dtype=out_dtype)
         return weight.to(out_dtype)
 
     # Simple Fp8 case: rescale with tensor or block weight scales

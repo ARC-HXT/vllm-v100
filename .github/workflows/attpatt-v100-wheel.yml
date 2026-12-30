@@ -66,7 +66,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
-          key: ${{ env.CCACHE_KEY_PREFIX }}${{ hashFiles('CMakeLists.txt', 'cmake/**', 'csrc/**', 'setup.py', 'requirements/build/cuda.txt', 'tools/cuda_arch_targets.py') }}
+          key: ${{ env.CCACHE_KEY_PREFIX }}${{ hashFiles('CMakeLists.txt', 'cmake/**', 'csrc/**', '.gitmodules', 'third_party/volta-bf16/**', 'setup.py', 'requirements/build/cuda.txt', 'tools/cuda_arch_targets.py') }}
           restore-keys: ${{ env.CCACHE_KEY_PREFIX }}
 
       - name: Restore the Rust build cache
@@ -120,7 +120,7 @@ jobs:
           # repository: the full local installer took 215 s to run even from the Actions cache
           # (run 43716065064).
           method: network
-          sub-packages: '["nvcc", "cudart-dev", "nvrtc-dev", "nvtx", "cccl", "profiler-api", "driver-dev", "cuobjdump", "cupti-dev"]'
+          sub-packages: '["nvcc", "cudart-dev", "nvrtc-dev", "nvtx", "cccl", "profiler-api", "driver-dev", "cuobjdump", "nvdisasm", "cupti-dev"]'
           non-cuda-sub-packages: '["libcublas-dev", "libcusparse-dev", "libcusolver-dev", "libcurand-dev", "libcufft-dev"]'
           use-github-cache: 'false'
 
@@ -172,6 +172,7 @@ jobs:
             cuobjdump --list-elf "$unpack/$lib" > "dist/elf-$(basename "$lib").txt"
             grep -q 'sm_70' "dist/elf-$(basename "$lib").txt"
           done
+          python third_party/volta-bf16/tools/sass_audit.py --binary "$unpack/vllm/_attpatt_v100_ops_C.abi3.so" --require-arch sm_70 | tee dist/sass-audit.txt
           python -c 'import json,os,sys,torch; print(json.dumps(dict(commit=os.environ["GITHUB_SHA"], run_id=os.environ["GITHUB_RUN_ID"], version=os.environ["VLLM_VERSION_OVERRIDE"], python=sys.version, torch=torch.__version__, torch_cuda=torch.version.cuda, architecture=os.environ["TORCH_CUDA_ARCH_LIST"], max_jobs=os.environ["MAX_JOBS"], ccache_matched_key="${{ steps.ccache-restore.outputs.cache-matched-key }}", source_build=True),indent=2))' > dist/build-info.json
           nvcc --version > dist/nvcc.txt
           sha256sum dist/*.whl > dist/SHA256SUMS
@@ -184,7 +185,7 @@ jobs:
           cp -r tests/attpatt_v100 "$RUNNER_TEMP/v100-wheel-tests/"
           cd "$RUNNER_TEMP/v100-wheel-tests"
           python -c 'import os,vllm; assert vllm.__version__ == os.environ["VLLM_VERSION_OVERRIDE"]; print(vllm.__version__,vllm.__file__)'
-          python -m pytest --noconftest -q -rs attpatt_v100/test_switches.py attpatt_v100/test_wheel_layout.py --junitxml="$GITHUB_WORKSPACE/dist/cpu-tests.xml"
+          python -m pytest --noconftest -q -rs attpatt_v100/test_switches.py attpatt_v100/test_wheel_layout.py attpatt_v100/test_bf16_dispatch.py --junitxml="$GITHUB_WORKSPACE/dist/cpu-tests.xml"
 
       # A cold build that fails or times out still saves what it compiled, under a run-specific key,
       # so the complete key stays free for the first successful build.

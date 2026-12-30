@@ -20,6 +20,8 @@
 #include <cstring>
 #include <mutex>
 #include <tuple>
+#include <unordered_map>
+#include <vector>
 
 namespace attpatt_v100 {
 namespace {
@@ -40,36 +42,171 @@ inline void check_bf16_cublas(cublasStatus_t st, const char* op) {
       "attpatt_v100::", op, " cuBLAS error: ", static_cast<int>(st));
 }
 
-cublasHandle_t get_bf16_cublas_handle(int dev_idx, cudaStream_t stream) {
-  static std::mutex mu;
-  static std::array<cublasHandle_t, 64> handles{};
+struct Bf16CublasKey {
+  int dev_idx;
+  uintptr_t stream;
+  bool operator==(const Bf16CublasKey& o) const {
+    return dev_idx == o.dev_idx && stream == o.stream;
+  }
+};
+
+struct Bf16CublasKeyHash {
+  size_t operator()(const Bf16CublasKey& k) const {
+    return std::hash<int>()(k.dev_idx) ^
+           (std::hash<uintptr_t>()(k.stream) * 0x9E3779B97F4A7C15ULL);
+  }
+};
+
+struct Bf16CublasEntry {
+  cublasHandle_t handle = nullptr;
+  void* workspace = nullptr;
+  size_t workspace_bytes = 0;
+};
+
+constexpr size_t kBf16CublasWorkspaceBytes = 4ULL * 1024ULL * 1024ULL;
+constexpr int kBf16CublasCaptureSparePool = 4;
+
+Bf16CublasEntry create_prewarmed_cublas_entry(int dev_idx, cudaStream_t stream) {
+  Bf16CublasEntry entry;
+  check_bf16_cublas(cublasCreate(&entry.handle), "cublasCreate");
+  check_bf16_cublas(
+      cublasSetMathMode(entry.handle, CUBLAS_TENSOR_OP_MATH),
+      "cublasSetMathMode");
+  check_bf16_cuda(
+      cudaMalloc(&entry.workspace, kBf16CublasWorkspaceBytes),
+      "cudaMalloc cublas workspace");
+  entry.workspace_bytes = kBf16CublasWorkspaceBytes;
+  check_bf16_cublas(
+      cublasSetWorkspace(entry.handle, entry.workspace, entry.workspace_bytes),
+      "cublasSetWorkspace");
+  check_bf16_cublas(cublasSetStream(entry.handle, stream), "cublasSetStream");
+
+  // Run a tiny 16x16x16 FP16->FP32 dummy GEMM outside graph capture so cuBLAS
+  // finishes internal heuristic/plan init without touching cudaMalloc later.
+  __half* d_a = nullptr;
+  __half* d_b = nullptr;
+  float* d_c = nullptr;
+  const size_t ab_bytes = 16ULL * 16ULL * sizeof(__half);
+  const size_t c_bytes = 16ULL * 16ULL * sizeof(float);
+  check_bf16_cuda(cudaMalloc(&d_a, ab_bytes), "cudaMalloc warmup a");
+  check_bf16_cuda(cudaMalloc(&d_b, ab_bytes), "cudaMalloc warmup b");
+  check_bf16_cuda(cudaMalloc(&d_c, c_bytes), "cudaMalloc warmup c");
+  check_bf16_cuda(cudaMemsetAsync(d_a, 0, ab_bytes, stream), "memset warmup a");
+  check_bf16_cuda(cudaMemsetAsync(d_b, 0, ab_bytes, stream), "memset warmup b");
+  check_bf16_cuda(cudaMemsetAsync(d_c, 0, c_bytes, stream), "memset warmup c");
+  check_bf16_cublas(
+      volta_bf16::core::cublas_gemm_16f_to_32f(
+          entry.handle, false, true, 16, 16, 16, d_b, 16, d_a, 16, d_c, 16, 1.0f),
+      "warmup cublas_gemm_16f_to_32f");
+  check_bf16_cuda(cudaStreamSynchronize(stream), "sync warmup cublas");
+  cudaFree(d_a);
+  cudaFree(d_b);
+  cudaFree(d_c);
+  return entry;
+}
+
+struct Bf16CublasPool {
+  std::mutex mu;
+  std::unordered_map<Bf16CublasKey, Bf16CublasEntry, Bf16CublasKeyHash> by_stream;
+  std::array<std::vector<Bf16CublasEntry>, 64> spares;
+  std::array<bool, 64> prewarmed{};
+};
+
+Bf16CublasPool& bf16_cublas_pool() {
+  static Bf16CublasPool* pool = new Bf16CublasPool();
+  return *pool;
+}
+
+void prewarm_bf16_cublas_for_device(int dev_idx, cudaStream_t stream) {
   TORCH_CHECK(
       dev_idx >= 0 && dev_idx < 64,
       "attpatt_v100: invalid CUDA device index: ", dev_idx);
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+      cap != cudaStreamCaptureStatusNone) {
+    return;
+  }
+  auto& pool = bf16_cublas_pool();
+  std::lock_guard<std::mutex> lock(pool.mu);
+  const Bf16CublasKey key{dev_idx, reinterpret_cast<uintptr_t>(stream)};
+  if (pool.by_stream.find(key) == pool.by_stream.end()) {
+    pool.by_stream.emplace(key, create_prewarmed_cublas_entry(dev_idx, stream));
+  }
+  if (!pool.prewarmed[dev_idx]) {
+    while (static_cast<int>(pool.spares[dev_idx].size()) <
+           kBf16CublasCaptureSparePool) {
+      pool.spares[dev_idx].push_back(
+          create_prewarmed_cublas_entry(dev_idx, stream));
+    }
+    pool.prewarmed[dev_idx] = true;
+  }
+}
+
+cublasHandle_t get_bf16_cublas_handle(int dev_idx, cudaStream_t stream) {
+  TORCH_CHECK(
+      dev_idx >= 0 && dev_idx < 64,
+      "attpatt_v100: invalid CUDA device index: ", dev_idx);
+  auto& pool = bf16_cublas_pool();
+  const Bf16CublasKey key{dev_idx, reinterpret_cast<uintptr_t>(stream)};
   cublasHandle_t handle = nullptr;
   {
-    std::lock_guard<std::mutex> lock(mu);
-    handle = handles[dev_idx];
-    if (handle == nullptr) {
-      check_bf16_cublas(cublasCreate(&handle), "cublasCreate");
-      check_bf16_cublas(
-          cublasSetMathMode(handle, CUBLAS_TENSOR_OP_MATH),
-          "cublasSetMathMode");
-      handles[dev_idx] = handle;
+    std::lock_guard<std::mutex> lock(pool.mu);
+    auto it = pool.by_stream.find(key);
+    if (it != pool.by_stream.end()) {
+      handle = it->second.handle;
+    } else {
+      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+      const bool capturing =
+          (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+           cap != cudaStreamCaptureStatusNone);
+      if (capturing) {
+        TORCH_CHECK(
+            !pool.spares[dev_idx].empty(),
+            "attpatt_v100: exhausted pre-warmed cuBLAS handles during CUDA graph "
+            "capture on device ", dev_idx,
+            "; run at least one eager weight pack or forward pass on this stream first");
+        Bf16CublasEntry entry = pool.spares[dev_idx].back();
+        pool.spares[dev_idx].pop_back();
+        handle = entry.handle;
+        pool.by_stream.emplace(key, entry);
+      } else {
+        Bf16CublasEntry entry = create_prewarmed_cublas_entry(dev_idx, stream);
+        handle = entry.handle;
+        pool.by_stream.emplace(key, entry);
+      }
     }
   }
   check_bf16_cublas(cublasSetStream(handle, stream), "cublasSetStream");
   return handle;
 }
 
-__device__ __forceinline__ float ro_fmax_finite_bf16x2(float amax, uint32_t b2_bits) {
-  const float f0 = volta_bf16::core::bf16_to_f32_fast(
-      static_cast<uint16_t>(b2_bits & 0xFFFFu));
-  const float f1 = volta_bf16::core::bf16_to_f32_fast(
-      static_cast<uint16_t>(b2_bits >> 16));
-  if (volta_bf16::core::is_finite_f32(f0)) amax = fmaxf(amax, fabsf(f0));
-  if (volta_bf16::core::is_finite_f32(f1)) amax = fmaxf(amax, fabsf(f1));
+__device__ __forceinline__ float ro_fmax_and_nonfinite_bf16x2(
+    float amax, uint32_t b2_bits, uint32_t& nonfinite) {
+  const uint16_t u0 = static_cast<uint16_t>(b2_bits & 0xFFFFu);
+  const uint16_t u1 = static_cast<uint16_t>(b2_bits >> 16);
+  if ((u0 & 0x7F80u) == 0x7F80u) {
+    nonfinite = 1u;
+  } else {
+    amax = fmaxf(amax, fabsf(volta_bf16::core::bf16_to_f32_fast(u0)));
+  }
+  if ((u1 & 0x7F80u) == 0x7F80u) {
+    nonfinite = 1u;
+  } else {
+    amax = fmaxf(amax, fabsf(volta_bf16::core::bf16_to_f32_fast(u1)));
+  }
   return amax;
+}
+
+__device__ __forceinline__ uint32_t bf16x2_ldexp_to_half2_bits(
+    uint32_t b2_bits, int shift) {
+  const uint16_t u0 = static_cast<uint16_t>(b2_bits & 0xFFFFu);
+  const uint16_t u1 = static_cast<uint16_t>(b2_bits >> 16);
+  const float f0 = volta_bf16::core::bf16_to_f32_fast(u0);
+  const float f1 = volta_bf16::core::bf16_to_f32_fast(u1);
+  const __half2 h2 = __floats2half2_rn(ldexpf(f0, shift), ldexpf(f1, shift));
+  uint32_t out_bits;
+  std::memcpy(&out_bits, &h2, sizeof(out_bits));
+  return out_bits;
 }
 
 __device__ __forceinline__ uint64_t ro_count_lossy_bf16x2(uint32_t b2_bits, int shift) {
@@ -91,22 +228,27 @@ __device__ __forceinline__ uint64_t ro_count_lossy_bf16x2(uint32_t b2_bits, int 
 }
 
 // ---------------------------------------------------------------------------
-// Read-only pre-check kernels: NEVER mutate w_buf before loss_count == 0
+// Read-only pre-check kernels: NEVER mutate w_buf before validating finite & loss
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) bf16_ro_amax_vec_kernel(
     const __nv_bfloat16* __restrict__ x,
     uint32_t* __restrict__ max_bits_ws,
+    uint32_t* __restrict__ nonfinite_flag,
     int64_t numel8) {
   const uint4* xv = reinterpret_cast<const uint4*>(x);
   float amax = 0.0f;
+  uint32_t nonfinite = 0u;
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < numel8;
        i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
     const uint4 v = __ldg(xv + i);
-    amax = ro_fmax_finite_bf16x2(amax, v.x);
-    amax = ro_fmax_finite_bf16x2(amax, v.y);
-    amax = ro_fmax_finite_bf16x2(amax, v.z);
-    amax = ro_fmax_finite_bf16x2(amax, v.w);
+    amax = ro_fmax_and_nonfinite_bf16x2(amax, v.x, nonfinite);
+    amax = ro_fmax_and_nonfinite_bf16x2(amax, v.y, nonfinite);
+    amax = ro_fmax_and_nonfinite_bf16x2(amax, v.z, nonfinite);
+    amax = ro_fmax_and_nonfinite_bf16x2(amax, v.w, nonfinite);
+  }
+  if (__any_sync(0xFFFFFFFFu, nonfinite != 0u) && (threadIdx.x & 31) == 0) {
+    atomicOr(nonfinite_flag, 1u);
   }
   __shared__ float smem[32];
   amax = volta_bf16::core::block_max_f32(amax, smem);
@@ -118,18 +260,101 @@ __global__ void __launch_bounds__(256) bf16_ro_amax_vec_kernel(
 __global__ void __launch_bounds__(256) bf16_ro_amax_general_kernel(
     const __nv_bfloat16* __restrict__ x,
     uint32_t* __restrict__ max_bits_ws,
+    uint32_t* __restrict__ nonfinite_flag,
     int64_t numel) {
   float amax = 0.0f;
+  uint32_t nonfinite = 0u;
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < numel;
        i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    const float f = __bfloat162float(__ldg(x + i));
-    if (volta_bf16::core::is_finite_f32(f)) amax = fmaxf(amax, fabsf(f));
+    const uint16_t u = volta_bf16::core::bf16_to_u16(__ldg(x + i));
+    if ((u & 0x7F80u) == 0x7F80u) {
+      nonfinite = 1u;
+    } else {
+      amax = fmaxf(amax, fabsf(volta_bf16::core::bf16_to_f32_fast(u)));
+    }
+  }
+  if (__any_sync(0xFFFFFFFFu, nonfinite != 0u) && (threadIdx.x & 31) == 0) {
+    atomicOr(nonfinite_flag, 1u);
   }
   __shared__ float smem[32];
   amax = volta_bf16::core::block_max_f32(amax, smem);
   if (threadIdx.x == 0 && amax > 0.0f) {
     atomicMax(max_bits_ws, __float_as_uint(amax));
+  }
+}
+
+// Single-pass in-place per-tensor conversion reusing Pass 1 ew_tensor directly.
+__global__ void __launch_bounds__(256) bf16_tensor_convert_inplace_vec_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __half* __restrict__ y,
+    const int16_t* __restrict__ tensor_exp,
+    int64_t numel8) {
+  const int shift = -static_cast<int>(__ldg(tensor_exp));
+  const uint4* xv = reinterpret_cast<const uint4*>(x);
+  uint4* yv = reinterpret_cast<uint4*>(y);
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < numel8;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const uint4 v = xv[i];
+    uint4 out;
+    out.x = bf16x2_ldexp_to_half2_bits(v.x, shift);
+    out.y = bf16x2_ldexp_to_half2_bits(v.y, shift);
+    out.z = bf16x2_ldexp_to_half2_bits(v.z, shift);
+    out.w = bf16x2_ldexp_to_half2_bits(v.w, shift);
+    yv[i] = out;
+  }
+}
+
+__global__ void __launch_bounds__(256) bf16_tensor_convert_inplace_general_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __half* __restrict__ y,
+    const int16_t* __restrict__ tensor_exp,
+    int64_t numel) {
+  const int shift = -static_cast<int>(__ldg(tensor_exp));
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < numel;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    y[i] = volta_bf16::core::bf16_ldexp_to_half(x[i], shift);
+  }
+}
+
+// Read-only per-row max_abs_err audit for tiny subnormal-rounded elements.
+__global__ void __launch_bounds__(256) bf16_ro_rows_max_err_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    uint32_t* __restrict__ max_err_bits_out,
+    int64_t N,
+    int64_t K,
+    int target_exp) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= N) return;
+  const __nv_bfloat16* row_ptr = x + row * K;
+  float amax = 0.0f;
+  for (int64_t c = threadIdx.x; c < K; c += blockDim.x) {
+    const float f = __bfloat162float(__ldg(row_ptr + c));
+    if (volta_bf16::core::is_finite_f32(f)) amax = fmaxf(amax, fabsf(f));
+  }
+  __shared__ float smem[32];
+  amax = volta_bf16::core::block_max_f32(amax, smem);
+  __shared__ int s_shift;
+  if (threadIdx.x == 0) {
+    s_shift = -volta_bf16::core::compute_scale_exp(amax, target_exp);
+  }
+  __syncthreads();
+  const int shift = s_shift;
+  float max_err = 0.0f;
+  for (int64_t c = threadIdx.x; c < K; c += blockDim.x) {
+    const __nv_bfloat16 bx = __ldg(row_ptr + c);
+    const __half h = volta_bf16::core::bf16_ldexp_to_half(bx, shift);
+    const __nv_bfloat16 recon = volta_bf16::core::half_ldexp_to_bf16(h, -shift);
+    if (volta_bf16::core::bf16_to_u16(recon) != volta_bf16::core::bf16_to_u16(bx)) {
+      const float err = fabsf(__bfloat162float(bx) - __bfloat162float(recon));
+      max_err = fmaxf(max_err, err);
+    }
+  }
+  max_err = volta_bf16::core::block_max_f32(max_err, smem);
+  if (threadIdx.x == 0 && max_err > 0.0f) {
+    atomicMax(max_err_bits_out, __float_as_uint(max_err));
   }
 }
 
@@ -416,7 +641,7 @@ at::Tensor bf16_linear_rowcol_impl(
 
 }  // namespace
 
-std::tuple<at::Tensor, int64_t, int64_t> bf16_pack_weight_inplace_auto(
+std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_weight_inplace_auto(
     at::Tensor& w_buf,
     at::Tensor& max_bits_ws,
     int64_t target_exp) {
@@ -436,8 +661,8 @@ std::tuple<at::Tensor, int64_t, int64_t> bf16_pack_weight_inplace_auto(
 
   c10::DeviceGuard device_guard(dev);
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
-  // Pre-warm per-device cuBLAS handle at weight load time (never during graph capture).
-  (void)get_bf16_cublas_handle(dev.index(), stream);
+  // Pre-warm per-device cuBLAS handle + capture spare pool at weight load time.
+  prewarm_bf16_cublas_for_device(dev.index(), stream);
 
   const int64_t N = w_buf.size(0);
   const int64_t K = w_buf.size(1);
@@ -446,30 +671,35 @@ std::tuple<at::Tensor, int64_t, int64_t> bf16_pack_weight_inplace_auto(
   if (numel == 0) {
     ew_tensor.zero_();
     w_buf.unsafeGetTensorImpl()->bump_version();
-    return {ew_tensor, 0, 0};
+    return {ew_tensor, 0, 0, 0.0};
   }
 
-  at::Tensor loss_dev = at::empty({1}, w_buf.options().dtype(torch::kInt64));
-  uint64_t* loss_u64 = reinterpret_cast<uint64_t*>(loss_dev.data_ptr<int64_t>());
+  // [0]: loss_u64, [1]: nonfinite_u32 (low 32b), [2]: max_err_bits_u32 (low 32b)
+  at::Tensor audit_dev = at::zeros({3}, w_buf.options().dtype(torch::kInt64));
+  uint64_t* audit_u64 = reinterpret_cast<uint64_t*>(audit_dev.data_ptr<int64_t>());
+  uint64_t* loss_u64 = audit_u64;
+  uint32_t* nonfinite_u32 = reinterpret_cast<uint32_t*>(audit_u64 + 1);
+  uint32_t* max_err_bits_u32 = reinterpret_cast<uint32_t*>(audit_u64 + 2);
   uint32_t* max_bits = reinterpret_cast<uint32_t*>(max_bits_ws.data_ptr());
   const __nv_bfloat16* x_ptr = reinterpret_cast<const __nv_bfloat16*>(w_buf.data_ptr());
   __half* y_ptr = reinterpret_cast<__half*>(w_buf.data_ptr());
 
-  // Read-only Pass 1 + Pass 2 pre-check: NEVER overwrite w_buf before confirming 0 loss.
+  // Read-only Pass 1 (amax + non-finite check) + Pass 2 (per-tensor loss precheck).
   check_bf16_cuda(cudaMemsetAsync(max_bits, 0, sizeof(uint32_t), stream), "memset max_bits");
-  check_bf16_cuda(cudaMemsetAsync(loss_u64, 0, sizeof(uint64_t), stream), "memset loss");
   const bool vec_ok = ((numel & 7) == 0) && volta_bf16::core::is_aligned16(x_ptr);
   if (vec_ok) {
     const int64_t numel8 = numel >> 3;
     const int blocks = static_cast<int>(std::min<int64_t>((numel8 + 255) / 256, 2048));
-    bf16_ro_amax_vec_kernel<<<blocks, 256, 0, stream>>>(x_ptr, max_bits, numel8);
+    bf16_ro_amax_vec_kernel<<<blocks, 256, 0, stream>>>(
+        x_ptr, max_bits, nonfinite_u32, numel8);
     bf16_ro_finalize_exp_kernel<<<1, 32, 0, stream>>>(
         max_bits, ew_tensor.data_ptr<int16_t>(), static_cast<int>(target_exp));
     bf16_ro_audit_vec_kernel<<<blocks, 256, 0, stream>>>(
         x_ptr, ew_tensor.data_ptr<int16_t>(), loss_u64, numel8);
   } else {
     const int blocks = static_cast<int>(std::min<int64_t>((numel + 255) / 256, 2048));
-    bf16_ro_amax_general_kernel<<<blocks, 256, 0, stream>>>(x_ptr, max_bits, numel);
+    bf16_ro_amax_general_kernel<<<blocks, 256, 0, stream>>>(
+        x_ptr, max_bits, nonfinite_u32, numel);
     bf16_ro_finalize_exp_kernel<<<1, 32, 0, stream>>>(
         max_bits, ew_tensor.data_ptr<int16_t>(), static_cast<int>(target_exp));
     bf16_ro_audit_general_kernel<<<blocks, 256, 0, stream>>>(
@@ -477,41 +707,61 @@ std::tuple<at::Tensor, int64_t, int64_t> bf16_pack_weight_inplace_auto(
   }
   check_bf16_cuda(cudaGetLastError(), "bf16_ro_precheck");
 
-  uint64_t precheck_loss = 0;
+  uint64_t host_audit[3] = {0ULL, 0ULL, 0ULL};
   check_bf16_cuda(
-      cudaMemcpyAsync(&precheck_loss, loss_u64, sizeof(uint64_t), cudaMemcpyDeviceToHost, stream),
-      "memcpy precheck_loss");
-  check_bf16_cuda(cudaStreamSynchronize(stream), "sync precheck_loss");
+      cudaMemcpyAsync(
+          host_audit, audit_u64, sizeof(host_audit), cudaMemcpyDeviceToHost, stream),
+      "memcpy precheck_audit");
+  check_bf16_cuda(cudaStreamSynchronize(stream), "sync precheck_audit");
+
+  const uint64_t precheck_loss = host_audit[0];
+  const uint32_t nonfinite = static_cast<uint32_t>(host_audit[1] & 0xFFFFFFFFULL);
+  TORCH_CHECK(
+      nonfinite == 0u,
+      "bf16_pack_weight_inplace_auto: non-finite (NaN/Inf) weight detected; "
+      "refusing in-place pack so original BF16 tensor remains intact");
 
   if (precheck_loss == 0ULL) {
-    check_bf16_cuda(
-        volta_bf16::core::pack_tensor_bf16_to_fp16_audit(
-            x_ptr, y_ptr, ew_tensor.data_ptr<int16_t>(), loss_u64, max_bits,
-            numel, static_cast<int>(target_exp), stream),
-        "pack_tensor_bf16_to_fp16_audit");
-    uint64_t final_loss = 0;
-    check_bf16_cuda(
-        cudaMemcpyAsync(&final_loss, loss_u64, sizeof(uint64_t), cudaMemcpyDeviceToHost, stream),
-        "memcpy final_loss");
-    check_bf16_cuda(cudaStreamSynchronize(stream), "sync final_loss");
+    // Single-pass in-place conversion reusing Pass 1 ew_tensor directly (no re-scan).
+    if (vec_ok) {
+      const int64_t numel8 = numel >> 3;
+      const int blocks = static_cast<int>(std::min<int64_t>((numel8 + 255) / 256, 2048));
+      bf16_tensor_convert_inplace_vec_kernel<<<blocks, 256, 0, stream>>>(
+          x_ptr, y_ptr, ew_tensor.data_ptr<int16_t>(), numel8);
+    } else {
+      const int blocks = static_cast<int>(std::min<int64_t>((numel + 255) / 256, 2048));
+      bf16_tensor_convert_inplace_general_kernel<<<blocks, 256, 0, stream>>>(
+          x_ptr, y_ptr, ew_tensor.data_ptr<int16_t>(), numel);
+    }
+    check_bf16_cuda(cudaGetLastError(), "bf16_tensor_convert_inplace");
     w_buf.unsafeGetTensorImpl()->bump_version();
-    return {ew_tensor, 0, static_cast<int64_t>(final_loss)};
+    return {ew_tensor, 0, 0, 0.0};
   }
 
-  // Fallback to per-row packing while original BF16 bytes in w_buf are 100% intact.
+  // Per-row fallback on 100% intact BF16 bytes (already verified NaN/Inf-free):
+  // measure exact max_abs_err of any subnormal-rounded elements before overwrite.
+  if (N > 0 && K > 0) {
+    bf16_ro_rows_max_err_kernel<<<static_cast<int>(N), 256, 0, stream>>>(
+        x_ptr, max_err_bits_u32, N, K, static_cast<int>(target_exp));
+    check_bf16_cuda(cudaGetLastError(), "bf16_ro_rows_max_err");
+  }
   at::Tensor ew_rows = at::empty({N}, w_buf.options().dtype(torch::kInt16));
   check_bf16_cuda(
       volta_bf16::core::pack_rows_bf16_to_fp16_audit(
           x_ptr, y_ptr, ew_rows.data_ptr<int16_t>(), loss_u64,
           N, K, K, 1, K, static_cast<int>(target_exp), stream),
       "pack_rows_bf16_to_fp16_audit");
-  uint64_t row_loss = 0;
   check_bf16_cuda(
-      cudaMemcpyAsync(&row_loss, loss_u64, sizeof(uint64_t), cudaMemcpyDeviceToHost, stream),
-      "memcpy row_loss");
-  check_bf16_cuda(cudaStreamSynchronize(stream), "sync row_loss");
+      cudaMemcpyAsync(
+          host_audit, audit_u64, sizeof(host_audit), cudaMemcpyDeviceToHost, stream),
+      "memcpy row_audit");
+  check_bf16_cuda(cudaStreamSynchronize(stream), "sync row_audit");
+  const uint64_t row_loss = host_audit[0];
+  const uint32_t max_err_bits = static_cast<uint32_t>(host_audit[2] & 0xFFFFFFFFULL);
+  float max_err_f = 0.0f;
+  std::memcpy(&max_err_f, &max_err_bits, sizeof(max_err_f));
   w_buf.unsafeGetTensorImpl()->bump_version();
-  return {ew_rows, 1, static_cast<int64_t>(row_loss)};
+  return {ew_rows, 1, static_cast<int64_t>(row_loss), static_cast<double>(max_err_f)};
 }
 
 at::Tensor bf16_unpack_fp16_embedding(

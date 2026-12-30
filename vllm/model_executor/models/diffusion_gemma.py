@@ -339,9 +339,16 @@ class DiffusionGemmaForConditionalGeneration(
         if allowed is not None:
             # One column per allowed id: a [rows, K] GEMM over the K gathered
             # rows of the tied embedding.
-            logits = torch.nn.functional.linear(
-                hidden_states, self.lm_head.weight[allowed]
-            ).float()
+            w_lm = self.lm_head.weight
+            if getattr(w_lm, "_volta_bf16_packed", False):
+                from vllm.attpatt_v100.bf16 import unpack_weight_rows
+
+                w_slice = unpack_weight_rows(
+                    w_lm, allowed, out_dtype=hidden_states.dtype
+                )
+            else:
+                w_slice = w_lm[allowed]
+            logits = torch.nn.functional.linear(hidden_states, w_slice).float()
             if self.final_logit_softcapping is not None:
                 logits = _softcap_logits(logits, self.final_logit_softcapping)
             return logits
@@ -920,6 +927,13 @@ class DiffusionGemmaModelState(ModelState):
         # vocab-parallel embedding shard. Hand the sampler this rank's vocab
         # slice and TP group so it can all-reduce the partial products.
         embed_tokens = self.model.model.embed_tokens
+        embed_weight = embed_tokens.weight
+        if getattr(embed_weight, "_volta_bf16_packed", False):
+            from vllm.attpatt_v100.bf16 import dequantize_packed_bf16_weight
+
+            embed_weight = dequantize_packed_bf16_weight(
+                embed_weight, out_dtype=torch.bfloat16
+            )
         shard = embed_tokens.shard_indices
         tp_group = get_tp_group()
         return DiffusionSampler(
@@ -932,7 +946,7 @@ class DiffusionGemmaModelState(ModelState):
             t_max=gen["t_max"],
             entropy_bound=entropy_bound,
             confidence_threshold=gen["confidence_threshold"],
-            embed_weight=embed_tokens.weight,
+            embed_weight=embed_weight,
             normalizer=self.model.model.normalizer,
             sc_vocab_start=shard.org_vocab_start_index,
             sc_vocab_end=shard.org_vocab_end_index,

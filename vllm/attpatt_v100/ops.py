@@ -74,16 +74,27 @@ def _stream_key(device) -> tuple[int, int]:
     return (i, 0)
 
 
-def _lookup_stream_buf(store: dict[tuple[int, int], torch.Tensor], device, need: int) -> tuple[tuple[int, int], torch.Tensor | None]:
+_capture_fallback_owner: dict[tuple[int, int], int] = {}
+
+
+def _lookup_stream_buf(
+    store: dict[tuple[int, int], torch.Tensor], device, need: int
+) -> tuple[tuple[int, int], torch.Tensor | None]:
     key = _stream_key(device)
     buf = store.get(key)
     if buf is not None and buf.numel() >= need:
         return key, buf
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-        # Reuse pre-reserved default-stream buffer if capture runs on a fresh capture stream
-        fallback = store.get((key[0], 0))
-        if fallback is not None and fallback.numel() >= need:
-            return (key[0], 0), fallback
+        # Reuse pre-reserved default-stream buffer for at most ONE capturing
+        # stream per (store, device) so concurrent multi-stream captures never
+        # silently alias the same Stream-K lock / scratch workspace.
+        owner_key = (id(store), key[0])
+        owner_stream = _capture_fallback_owner.get(owner_key)
+        if owner_stream is None or owner_stream == key[1]:
+            fallback = store.get((key[0], 0))
+            if fallback is not None and fallback.numel() >= need:
+                _capture_fallback_owner[owner_key] = key[1]
+                return (key[0], 0), fallback
     return key, buf
 _sm70_cache: dict[int, bool] = {}
 _has_prefill_gemm: bool | None = None

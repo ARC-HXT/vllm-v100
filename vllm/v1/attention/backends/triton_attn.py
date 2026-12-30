@@ -217,25 +217,34 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         if _attpatt_ops_mod is not None and device.type == "cuda":
             from vllm.attpatt_v100.bf16 import v100_bf16_enabled
 
-            if (
-                v100_bf16_enabled()
-                and (
-                    kv_cache_spec.dtype == torch.bfloat16
-                    or model_config.dtype == torch.bfloat16
-                )
-                and self.headdim in _attpatt_ops_mod.CUDA_AOT_HEAD_DIMS
-                and self.num_heads_kv > 0
-                and self.num_heads_q % self.num_heads_kv == 0
-                and (self.num_heads_q // self.num_heads_kv)
-                in _attpatt_ops_mod.CUDA_AOT_MAX_GROUPS
+            if v100_bf16_enabled() and (
+                kv_cache_spec.dtype == torch.bfloat16
+                or model_config.dtype == torch.bfloat16
             ):
-                _attpatt_ops_mod.reserve_cuda_decode_scratch(
-                    device,
+                bf16_max_rows = max(
                     vllm_config.scheduler_config.max_num_seqs,
-                    self.num_heads_q,
-                    head_dim=self.headdim,
-                    num_kv_heads=self.num_heads_kv,
+                    vllm_config.compilation_config.max_cudagraph_capture_size or 0,
                 )
+                for hq, hkv, hd in _attpatt_decode_geometries(
+                    vllm_config,
+                    layer_names,
+                    self.num_heads_q,
+                    self.num_heads_kv,
+                    self.headdim,
+                ):
+                    if (
+                        hd in _attpatt_ops_mod.CUDA_AOT_HEAD_DIMS
+                        and hkv > 0
+                        and hq % hkv == 0
+                        and (hq // hkv) in _attpatt_ops_mod.CUDA_AOT_MAX_GROUPS
+                    ):
+                        _attpatt_ops_mod.reserve_cuda_decode_scratch(
+                            device,
+                            bf16_max_rows,
+                            hq,
+                            head_dim=hd,
+                            num_kv_heads=hkv,
+                        )
 
         # Check if CUDA Graphs are enabled for decode
         self.decode_cudagraph_enabled = (

@@ -87,7 +87,9 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
 
                 if v100_bf16_enabled():
                     pack_weight_parameter_inplace(
-                        weight, layer_name=getattr(layer, "prefix", "lm_head")
+                        weight,
+                        layer_name=getattr(layer, "prefix", "lm_head"),
+                        layer=layer,
                     )
                     return
             maybe_use_skinny_gemm(layer)
@@ -554,9 +556,10 @@ class VocabParallelEmbedding(PluggableLayer):
         if self.tp_size == 1:
             return self.quant_method.embedding(self, input_.long())
 
-        if self.use_fused_embedding and not getattr(
+        use_fused = self.use_fused_embedding and not getattr(
             self.weight, "_volta_bf16_packed", False
-        ):
+        )
+        if use_fused:
             output_parallel = ops.vocab_parallel_embedding(
                 input_ if input_.ndim == 1 else input_.reshape(-1),
                 self.weight,
@@ -585,7 +588,7 @@ class VocabParallelEmbedding(PluggableLayer):
         if is_fp8(output_dtype):
             # Each vocab token has one owner, so FP8 bytes can use int8 SUM.
             output_parallel = output_parallel.view(torch.int8)
-        if not self.use_fused_embedding:
+        if not use_fused:
             output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
         if self.reduce_results:
             output_parallel = (

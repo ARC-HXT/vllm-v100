@@ -39,7 +39,7 @@ at::Tensor skinny_gemm_bf16_packed(
     at::Tensor& ws,
     at::Tensor& y_bf16);
 
-std::tuple<at::Tensor, int64_t, int64_t> bf16_pack_weight_inplace_auto(
+std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_weight_inplace_auto(
     at::Tensor& w_buf,
     at::Tensor& max_bits_ws,
     int64_t target_exp);
@@ -502,9 +502,9 @@ inline at::Tensor skinny_gemm_bf16_packed_meta(
   return y_bf16;
 }
 
-inline std::tuple<at::Tensor, int64_t, int64_t> bf16_pack_weight_inplace_auto_meta(
+inline std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_weight_inplace_auto_meta(
     at::Tensor& w_buf, at::Tensor&, int64_t) {
-  return {at::empty({1}, w_buf.options().dtype(torch::kInt16)), 0, 0};
+  return {at::empty({1}, w_buf.options().dtype(torch::kInt16)), 0, 0, 0.0};
 }
 
 inline at::Tensor bf16_unpack_fp16_embedding_meta(
@@ -581,10 +581,10 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "Tensor(b!) y) -> Tensor");
   m.def(
       "skinny_gemm_bf16_packed(Tensor x_bf16, Tensor w16, Tensor? ew_rows, "
-      "int ew_scalar, Tensor? bias, Tensor(a!) ws, Tensor(b!) y_bf16) -> Tensor");
+      "int ew_scalar, Tensor? bias, Tensor(a!) ws, Tensor(b!) y_bf16) -> Tensor(b!)");
   m.def(
       "bf16_pack_weight_inplace_auto(Tensor(a!) w_buf, Tensor(b!) max_bits_ws, "
-      "int target_exp=15) -> (Tensor, int, int)");
+      "int target_exp=15) -> (Tensor, int, int, float)");
   m.def(
       "bf16_unpack_fp16_embedding(Tensor w16, Tensor ew_i16, Tensor indices, "
       "int padding_idx=-1) -> Tensor");
@@ -601,7 +601,7 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
   m.def(
       "decode_attn_bf16(Tensor q, Tensor k_cache, Tensor v_cache, Tensor(a!) out, "
       "Tensor block_table, Tensor seq_lens, Tensor(b!) scratch_f32, "
-      "float scale, int window, float softcap) -> Tensor");
+      "float scale, int window, float softcap) -> Tensor(a!)");
   m.def(
       "fused_sample_topk_fp16(Tensor logits, Tensor idx_map, Tensor positions, "
       "Tensor temperature, Tensor top_k, Tensor top_p, Tensor min_p, Tensor seeds, "

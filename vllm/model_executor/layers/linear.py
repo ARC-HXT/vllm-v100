@@ -229,26 +229,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 layer.weight.data = weight.t().contiguous().t()
         elif current_platform.is_rocm():
             layer.weight.data = maybe_pad_weight_avoid_cache_aliasing(layer.weight.data)
-        elif self._gemm_impl is cuda_unquantized_gemm:
-            weight = getattr(layer, "weight", None)
-            if (
-                isinstance(weight, torch.nn.Parameter)
-                and weight.is_cuda
-                and weight.dtype == torch.bfloat16
-                and weight.ndim == 2
-            ):
-                from vllm.attpatt_v100.bf16 import (
-                    pack_weight_parameter_inplace,
-                    v100_bf16_enabled,
-                )
-
-                if v100_bf16_enabled():
-                    pack_weight_parameter_inplace(
-                        weight, layer_name=getattr(layer, "prefix", "")
-                    )
-                    return
-            maybe_use_skinny_gemm(layer)
         elif current_platform.is_cuda():
+            if getattr(layer, "_cpu_skip_gemm_dispatch", False):
+                return
             weight = getattr(layer, "weight", None)
             if (
                 isinstance(weight, torch.nn.Parameter)
@@ -263,9 +246,13 @@ class UnquantizedLinearMethod(LinearMethodBase):
 
                 if v100_bf16_enabled():
                     pack_weight_parameter_inplace(
-                        weight, layer_name=getattr(layer, "prefix", "")
+                        weight,
+                        layer_name=getattr(layer, "prefix", ""),
+                        layer=layer,
                     )
                     return
+            if self._gemm_impl is cuda_unquantized_gemm:
+                maybe_use_skinny_gemm(layer)
 
     def apply(
         self,

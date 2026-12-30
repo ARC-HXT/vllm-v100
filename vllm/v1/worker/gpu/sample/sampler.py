@@ -101,12 +101,14 @@ class Sampler:
         self._use_sm70_fused_sampler_bf16 = False
         if not return_sampling_mask and device.type == "cuda":
             try:
+                from vllm.attpatt_v100 import bf16 as _v100_bf16
                 from vllm.attpatt_v100 import ops as _v100_ops
 
                 if _v100_ops.is_sm70(device):
                     self._use_sm70_fused_sampler = _v100_ops.sample_topk_available()
-                    self._use_sm70_fused_sampler_bf16 = _v100_ops.sample_topk_available(
-                        bf16=True
+                    self._use_sm70_fused_sampler_bf16 = (
+                        _v100_bf16.v100_bf16_enabled()
+                        and _v100_ops.sample_topk_available(bf16=True)
                     )
             except Exception:
                 self._use_sm70_fused_sampler = False

@@ -3447,103 +3447,6 @@ skinny_gemm_k256_m32_fast_kernel(
   }
 }
 
-// V17-C: Zero-K-Split Direct K<=256 Kernel (BM in {16, 32}, BN=32, 1 sync TOTAL!)
-//   Eliminates 4-way K-split SMEM reduction & 2nd barrier on Gemma-4 PLE_up (2560x256)!
-// ---------------------------------------------------------------------------
-template <int BM, bool HAS_BIAS>
-__global__ void __launch_bounds__((BM == 16 ? 64 : 128), (BM == 16 ? 4 : 3))
-skinny_gemm_k256_direct_kernel(
-    const half* __restrict__ X,
-    const half* __restrict__ W,
-    const half* __restrict__ bias,
-    half* __restrict__ Y,
-    int32_t M,
-    int32_t N,
-    int32_t K) {
-  constexpr int BN = 32;
-  constexpr int NW = (BM == 16) ? 2 : 4;
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int wm = (BM == 16) ? 0 : (warp >> 1);
-  const int wn = warp & 1;
-  const int n0 = blockIdx.x * BN;
-  const int m0 = blockIdx.z * BM;
-  const int k_vecs = K >> 3;
-
-  __shared__ __align__(16) uint4 sA[BM][32];
-  __shared__ __align__(16) uint4 sB[BN][32];
-
-  const uint4* xu = reinterpret_cast<const uint4*>(X);
-  const uint4* wu = reinterpret_cast<const uint4*>(W);
-  const bool kv_ok = (lane < k_vecs);
-#pragma unroll
-  for (int r = warp; r < BM; r += NW) {
-    const int gm = m0 + r;
-    sA[r][(lane & 24) | ((lane & 7) ^ sg_swz_row(r))] =
-        (gm < M && kv_ok) ? __ldg(xu + static_cast<int64_t>(gm) * k_vecs + lane) : make_uint4(0, 0, 0, 0);
-  }
-#pragma unroll
-  for (int r = warp; r < BN; r += NW) {
-    const int gn = n0 + r;
-    sB[r][(lane & 24) | ((lane & 7) ^ sg_swz_row(r))] =
-        (gn < N && kv_ok) ? sg_ld_cs_u4(wu + static_cast<int64_t>(gn) * k_vecs + lane) : make_uint4(0, 0, 0, 0);
-  }
-  __syncthreads();
-
-  const int a_r = (lane & 3) | ((lane & 16) >> 2) | ((lane & 4) << 1);
-  const int b_r = (lane & 3) | ((lane & 16) >> 2) | (lane & 8);
-  const int swz_a = sg_swz_row(a_r);
-  const int swz_b = sg_swz_row(b_r);
-  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll 4
-  for (int kc = 0; kc < 32; ++kc) {
-    const uint4 a0 = sA[wm * 16 + a_r][(kc & 24) | ((kc & 7) ^ swz_a)];
-    const uint4 b0 = sB[wn * 16 + b_r][(kc & 24) | ((kc & 7) ^ swz_b)];
-    sg_mma_m8n8k4_rc(acc, a0.x, a0.y, b0.x, b0.y);
-    sg_mma_m8n8k4_rc(acc, a0.z, a0.w, b0.z, b0.w);
-  }
-
-  const int r_d = ((lane & 4) << 1) | ((lane & 16) >> 2) | (lane & 1);
-  const int c_d = (lane & 8) | (lane & 2);
-  const int rr0 = m0 + wm * 16 + r_d;
-  const int rr1 = rr0 + 2;
-  const int cc = n0 + wn * 16 + c_d;
-  if (((N & 1) == 0) && (cc + 5 < N)) {
-    float2 b01 = make_float2(0.0f, 0.0f);
-    float2 b45 = make_float2(0.0f, 0.0f);
-    if constexpr (HAS_BIAS) {
-      b01 = __half22float2(__ldg(reinterpret_cast<const half2*>(bias + cc)));
-      b45 = __half22float2(__ldg(reinterpret_cast<const half2*>(bias + cc + 4)));
-    }
-    if (rr0 < M) {
-      *reinterpret_cast<half2*>(Y + static_cast<int64_t>(rr0) * N + cc) =
-          __floats2half2_rn(acc[0] + b01.x, acc[1] + b01.y);
-      *reinterpret_cast<half2*>(Y + static_cast<int64_t>(rr0) * N + cc + 4) =
-          __floats2half2_rn(acc[4] + b45.x, acc[5] + b45.y);
-    }
-    if (rr1 < M) {
-      *reinterpret_cast<half2*>(Y + static_cast<int64_t>(rr1) * N + cc) =
-          __floats2half2_rn(acc[2] + b01.x, acc[3] + b01.y);
-      *reinterpret_cast<half2*>(Y + static_cast<int64_t>(rr1) * N + cc + 4) =
-          __floats2half2_rn(acc[6] + b45.x, acc[7] + b45.y);
-    }
-  } else if (cc < N) {
-    const int cols[4] = {cc, cc + 1, cc + 4, cc + 5};
-    const float v0[4] = {acc[0], acc[1], acc[4], acc[5]};
-    const float v1[4] = {acc[2], acc[3], acc[6], acc[7]};
-#pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      const int gc = cols[e];
-      if (gc < N) {
-        const float bv = HAS_BIAS ? __half2float(__ldg(bias + gc)) : 0.0f;
-        if (rr0 < M) Y[static_cast<int64_t>(rr0) * N + gc] = __float2half_rn(v0[e] + bv);
-        if (rr1 < M) Y[static_cast<int64_t>(rr1) * N + gc] = __float2half_rn(v1[e] + bv);
-      }
-    }
-  }
-}
-
 template <bool HAS_BIAS, bool USE_STAGGER, bool BF16_OUT = false>
 __global__ void __launch_bounds__(512, 1)
 skinny_gemm_bm32_32x64_db256_512t_kernel(
@@ -4988,19 +4891,6 @@ static void launch_bm32_32x32_db256_512t_sk(
   } else {
     skinny_gemm_bm32_32x32_db256_512t_sk_kernel<false, BF16_OUT><<<grid_ctas, 512, 65536, stream>>>(
         x, w, nullptr, y, partials, locks, M, N, K, dp_tiles, sk_tiles, sk_ctas, grid_ctas, ea, ew_rows, ew_scalar);
-  }
-}
-
-template <int BM>
-static void launch_k256_direct(
-    const half* x, const half* w, const half* bias, half* y,
-    int32_t M, int32_t N, int32_t K, bool has_bias, cudaStream_t stream) {
-  constexpr int NT = (BM == 16) ? 64 : 128;
-  dim3 grid((N + 31) / 32, 1, (M + BM - 1) / BM);
-  if (has_bias) {
-    skinny_gemm_k256_direct_kernel<BM, true><<<grid, NT, 0, stream>>>(x, w, bias, y, M, N, K);
-  } else {
-    skinny_gemm_k256_direct_kernel<BM, false><<<grid, NT, 0, stream>>>(x, w, nullptr, y, M, N, K);
   }
 }
 

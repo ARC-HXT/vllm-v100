@@ -402,7 +402,8 @@ def test_envs_compile_factors_tracks_v100_bf16(monkeypatch):
 
     assert f0["ATTPATT_V100_BF16"] is False
     assert f1["ATTPATT_V100_BF16"] is True
-    assert fd["ATTPATT_V100_BF16"] is None
+    assert fd["ATTPATT_V100_BF16"] is True
+    assert fd == f1
     assert f0 != f1
 
 
@@ -448,14 +449,34 @@ def test_cuda_platform_apply_defaults_sets_eager_for_sm70_bf16(monkeypatch):
 
     cfg_bf16 = SimpleNamespace(
         model_config=SimpleNamespace(dtype=torch.bfloat16),
-        compilation_config=SimpleNamespace(backend="inductor"),
+        compilation_config=SimpleNamespace(
+            backend="inductor", use_inductor_graph_partition=True
+        ),
     )
     CudaPlatformBase.apply_config_platform_defaults(cfg_bf16)
     assert cfg_bf16.compilation_config.backend == "eager"
+    assert cfg_bf16.compilation_config.use_inductor_graph_partition is False
 
     cfg_fp16 = SimpleNamespace(
         model_config=SimpleNamespace(dtype=torch.float16),
-        compilation_config=SimpleNamespace(backend="inductor"),
+        compilation_config=SimpleNamespace(
+            backend="inductor", use_inductor_graph_partition=True
+        ),
     )
     CudaPlatformBase.apply_config_platform_defaults(cfg_fp16)
     assert cfg_fp16.compilation_config.backend == "inductor"
+    assert cfg_fp16.compilation_config.use_inductor_graph_partition is True
+
+
+def test_volta_bf16_linear_method_flags_and_logical_dtype():
+    from vllm.attpatt_v100 import bf16
+
+    assert bf16.VoltaBF16LinearMethod.supports_pre_processed_weights is False
+    p = torch.nn.Parameter(torch.zeros(4, 4, dtype=torch.float16), requires_grad=False)
+    assert bf16.get_logical_weight_dtype(p) == torch.float16
+    p._volta_bf16_packed = True
+    assert bf16.get_logical_weight_dtype(p) == torch.bfloat16
+    # Reloaded fresh BF16 data is not falsely treated as packed.
+    p.data = torch.zeros(4, 4, dtype=torch.bfloat16)
+    assert bf16.is_packed_bf16_weight(p) is False
+    assert bf16.get_logical_weight_dtype(p) == torch.bfloat16

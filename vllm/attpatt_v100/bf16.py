@@ -10,9 +10,10 @@ Provides:
     audit, replacing `layer.weight.data` with a fail-fast `torch.float16` view
     of the same storage, and routing forward calls to `skinny_gemm_bf16_packed`
     (`1 <= M <= 128`) or `bf16_linear_rowcol` (`M > 128` / unaligned).
-  - `pack_weight_parameter_inplace`, `unpack_embedding_weight`, and
+  - `pack_weight_parameter_inplace`, `dequantize_packed_bf16_weight`,
+    `get_logical_weight_dtype`, `unpack_embedding_weight`, and
     `apply_packed_bf16_linear` / `apply_packed_bf16_linear_f32` for tied
-    embeddings, `ParallelLMHead`, and `head_dtype=float32` (DLM / RL).
+    embeddings, `ParallelLMHead`, MLA weight consumers, and `head_dtype=float32`.
 """
 
 from __future__ import annotations
@@ -30,8 +31,9 @@ logger = init_logger(__name__)
 
 _OFF_VALUES = frozenset({"0", "false", "no", "off"})
 
-# Single persistent 4B device workspace per GPU reused across load-time packing.
-_max_bits_ws: dict[int, torch.Tensor] = {}
+# Per-(device, stream) 4B device workspace reused across load-time packing.
+_max_bits_ws_lock = threading.Lock()
+_max_bits_ws: dict[tuple[int, int], torch.Tensor] = {}
 
 _audit_lock = threading.Lock()
 _pack_audit: dict[str, Any] = {
@@ -39,6 +41,7 @@ _pack_audit: dict[str, Any] = {
     "tensor_scaled": 0,
     "row_scaled": 0,
     "total_loss_count": 0,
+    "max_abs_err": 0.0,
     "total_elements": 0,
     "layers": [],
 }
@@ -100,11 +103,16 @@ def v100_bf16_enabled(device_capability: Any = None) -> bool:
 
 def _get_max_bits_ws(device: torch.device) -> torch.Tensor:
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    ws = _max_bits_ws.get(idx)
-    if ws is None:
-        ws = torch.zeros(1, dtype=torch.int32, device=torch.device("cuda", idx))
-        _max_bits_ws[idx] = ws
-    return ws
+    stream_id = int(torch.cuda.current_stream(idx).cuda_stream)
+    key = (idx, stream_id)
+    with _max_bits_ws_lock:
+        ws = _max_bits_ws.get(key)
+        if ws is None:
+            ws = torch.zeros(
+                1, dtype=torch.int32, device=torch.device("cuda", idx)
+            )
+            _max_bits_ws[key] = ws
+        return ws
 
 
 def reset_packing_audit() -> None:
@@ -114,6 +122,7 @@ def reset_packing_audit() -> None:
         _pack_audit["tensor_scaled"] = 0
         _pack_audit["row_scaled"] = 0
         _pack_audit["total_loss_count"] = 0
+        _pack_audit["max_abs_err"] = 0.0
         _pack_audit["total_elements"] = 0
         _pack_audit["layers"] = []
 
@@ -126,6 +135,7 @@ def get_packing_audit_summary() -> dict[str, Any]:
             "tensor_scaled": _pack_audit["tensor_scaled"],
             "row_scaled": _pack_audit["row_scaled"],
             "total_loss_count": _pack_audit["total_loss_count"],
+            "max_abs_err": _pack_audit["max_abs_err"],
             "total_elements": _pack_audit["total_elements"],
             "layers": list(_pack_audit["layers"]),
         }
@@ -136,39 +146,120 @@ def log_packing_audit_summary() -> None:
     summary = get_packing_audit_summary()
     if summary["total_layers"] == 0:
         return
-    msg = (
-        "[attpatt V100 BF16] packed %d layers (%d per-tensor, %d per-row, "
-        "total_loss_count=%d, total_elements=%d)"
-    )
     if summary["total_loss_count"] > 0:
         logger.warning(
-            msg,
+            "[attpatt V100 BF16] packed %d layers (%d per-tensor, %d per-row, "
+            "total_loss_count=%d, max_abs_err=%.3e, total_elements=%d)",
             summary["total_layers"],
             summary["tensor_scaled"],
             summary["row_scaled"],
             summary["total_loss_count"],
+            summary["max_abs_err"],
             summary["total_elements"],
         )
     else:
         logger.info(
-            msg,
+            "[attpatt V100 BF16] packed %d layers (%d per-tensor, %d per-row, "
+            "total_loss_count=0, total_elements=%d)",
             summary["total_layers"],
             summary["tensor_scaled"],
             summary["row_scaled"],
-            summary["total_loss_count"],
             summary["total_elements"],
         )
 
 
 def is_packed_bf16_weight(weight: torch.Tensor | None) -> bool:
-    """Return True if `weight` has been in-place packed into Volta FP16 format."""
-    return weight is not None and bool(getattr(weight, "_volta_bf16_packed", False))
+    """Return True if `weight` is actively in-place packed in Volta FP16 format."""
+    if weight is None or not getattr(weight, "_volta_bf16_packed", False):
+        return False
+    # Guard against weights reloaded with fresh BF16 data into the same Parameter.
+    return weight.dtype == torch.float16
+
+
+def get_logical_weight_dtype(param: torch.Tensor) -> torch.dtype:
+    """Return `torch.bfloat16` for Volta-packed weights, else `param.dtype`."""
+    return torch.bfloat16 if is_packed_bf16_weight(param) else param.dtype
+
+
+def _clear_packed_attrs(weight: torch.Tensor) -> None:
+    for attr in (
+        "_volta_bf16_packed",
+        "_volta_bf16_ew_tensor",
+        "_volta_bf16_ew_scalar",
+        "_volta_bf16_ew_rows",
+        "_volta_bf16_packed_version",
+    ):
+        if hasattr(weight, attr):
+            delattr(weight, attr)
+
+
+def _sync_scale_device(
+    ew: torch.Tensor | None, target_device: torch.device
+) -> torch.Tensor | None:
+    if ew is None or ew.device == target_device:
+        return ew
+    return ew.to(device=target_device)
+
+
+def dequantize_packed_bf16_weight(
+    weight: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Reconstruct logical unscaled weights from a Volta-packed FP16 parameter.
+
+    Args:
+        weight: Parameter or tensor (packed Volta FP16 or ordinary tensor).
+        out_dtype: Desired output dtype (default `torch.bfloat16`).
+
+    Returns:
+        Unscaled 2D weight tensor in `out_dtype`.
+    """
+    if not is_packed_bf16_weight(weight):
+        return weight.to(out_dtype)
+    ew_tensor = getattr(weight, "_volta_bf16_ew_tensor", None)
+    if ew_tensor is None:
+        raise RuntimeError(
+            "Packed BF16 weight is missing _volta_bf16_ew_tensor metadata"
+        )
+    if weight.is_cuda and _bf16_ops_available():
+        ew_dev = _sync_scale_device(ew_tensor, weight.device)
+        assert ew_dev is not None
+        idx = torch.arange(weight.shape[0], dtype=torch.int32, device=weight.device)
+        bf16_w = torch.ops._attpatt_v100_ops.bf16_unpack_fp16_embedding(
+            weight, ew_dev, idx, -1
+        )
+        return bf16_w if out_dtype == torch.bfloat16 else bf16_w.to(out_dtype)
+    # CPU-offloaded fallback via exact IEEE ldexp.
+    ew_f = _sync_scale_device(ew_tensor, weight.device)
+    assert ew_f is not None
+    exp_i32 = ew_f.to(torch.int32)
+    if exp_i32.numel() == 1:
+        unscaled = torch.ldexp(weight.float(), exp_i32)
+    else:
+        unscaled = torch.ldexp(weight.float(), exp_i32.unsqueeze(1))
+    return unscaled.to(out_dtype)
+
+
+def unpack_weight_rows(
+    weight: torch.Tensor,
+    row_indices: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Gather and unscale selected rows from a (possibly packed) weight matrix."""
+    if not is_packed_bf16_weight(weight):
+        rows = weight[row_indices]
+        return rows if rows.dtype == out_dtype else rows.to(out_dtype)
+    if weight.is_cuda and _bf16_ops_available():
+        rows_bf16 = unpack_embedding_weight(weight, row_indices)
+        return rows_bf16 if out_dtype == torch.bfloat16 else rows_bf16.to(out_dtype)
+    return dequantize_packed_bf16_weight(weight, out_dtype=out_dtype)[row_indices]
 
 
 def pack_weight_parameter_inplace(
     weight: torch.nn.Parameter,
     layer_name: str = "",
     target_exp: int = 15,
+    layer: torch.nn.Module | None = None,
 ) -> bool:
     """Pack a 2D CUDA BF16 weight parameter 2B->2B in-place with lossless audit.
 
@@ -176,17 +267,34 @@ def pack_weight_parameter_inplace(
     (1.00x VRAM, fail-fast against accidental unscaled reads) and attaches
     `_volta_bf16_*` scale metadata directly onto the `Parameter` object so tied
     weights (`embed_tokens.weight` / `lm_head.weight`) share it automatically.
+    When `layer` is provided, also registers the exponent tensor as a
+    non-persistent buffer (`_volta_bf16_ew`) for CPU-offload device tracking.
 
     Args:
         weight: 2D CUDA `torch.bfloat16` Parameter to pack in-place.
         layer_name: Optional module prefix for the audit ledger.
         target_exp: Target FP16 exponent ceiling (default 15).
+        layer: Optional owning module to register non-persistent scale buffer.
 
     Returns:
-        True if the parameter is packed (including if already packed).
+        True if the parameter is packed (including if already up-to-date).
     """
     if is_packed_bf16_weight(weight):
-        return True
+        if getattr(weight, "_volta_bf16_packed_version", None) == weight._version:
+            if layer is not None and not hasattr(layer, "_volta_bf16_ew"):
+                ew_existing = getattr(weight, "_volta_bf16_ew_tensor", None)
+                if ew_existing is not None:
+                    layer.register_buffer(
+                        "_volta_bf16_ew", ew_existing, persistent=False
+                    )
+            return True
+        # Weight storage was mutated/reloaded externally; cannot reuse stale ew.
+        _clear_packed_attrs(weight)
+
+    if getattr(weight, "_volta_bf16_packed", False):
+        # Reloaded with fresh BF16 data into the same Parameter object.
+        _clear_packed_attrs(weight)
+
     if not (
         isinstance(weight, torch.Tensor)
         and weight.is_cuda
@@ -203,7 +311,7 @@ def pack_weight_parameter_inplace(
         weight.data = weight.data.contiguous()
 
     ws = _get_max_bits_ws(weight.device)
-    ew_i16, is_per_row, loss_count = (
+    ew_i16, is_per_row, loss_count, max_abs_err = (
         torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
             weight.data, ws, int(target_exp)
         )
@@ -211,6 +319,7 @@ def pack_weight_parameter_inplace(
     # Same 2-byte storage viewed as FP16 (zero extra VRAM, fail-fast dtype guard).
     weight.data = weight.data.view(torch.float16)
     weight._volta_bf16_packed = True
+    weight._volta_bf16_packed_version = weight._version
     weight._volta_bf16_ew_tensor = ew_i16
     if is_per_row == 0:
         ew_scalar = int(ew_i16.item())
@@ -226,8 +335,12 @@ def pack_weight_parameter_inplace(
         exp_max = int(ew_i16.max().item()) if ew_i16.numel() > 0 else 0
         mode = "per_row"
 
+    if layer is not None:
+        layer.register_buffer("_volta_bf16_ew", ew_i16, persistent=False)
+
     numel = int(weight.numel())
     loss_i = int(loss_count)
+    err_f = float(max_abs_err)
     with _audit_lock:
         _pack_audit["total_layers"] += 1
         if is_per_row == 0:
@@ -235,6 +348,8 @@ def pack_weight_parameter_inplace(
         else:
             _pack_audit["row_scaled"] += 1
         _pack_audit["total_loss_count"] += loss_i
+        if err_f > _pack_audit["max_abs_err"]:
+            _pack_audit["max_abs_err"] = err_f
         _pack_audit["total_elements"] += numel
         _pack_audit["layers"].append(
             {
@@ -243,18 +358,21 @@ def pack_weight_parameter_inplace(
                 "mode": mode,
                 "exp_range": (exp_min, exp_max),
                 "loss_count": loss_i,
+                "max_abs_err": err_f,
             }
         )
 
     if loss_i > 0:
         logger.warning(
-            "[attpatt V100 BF16] layer=%s shape=%s mode=%s exp=[%d,%d] loss_count=%d",
+            "[attpatt V100 BF16] layer=%s shape=%s mode=%s exp=[%d,%d] "
+            "loss_count=%d max_abs_err=%.3e",
             layer_name or "<unnamed>",
             tuple(weight.shape),
             mode,
             exp_min,
             exp_max,
             loss_i,
+            err_f,
         )
     else:
         logger.debug(
@@ -280,6 +398,11 @@ def _bf16_linear_impl(
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
     n, k = w16.shape
+    if x.ndim < 1 or x.shape[-1] != k:
+        raise ValueError(
+            f"attpatt_v100_bf16_linear shape mismatch: x.shape={tuple(x.shape)} "
+            f"vs w16.shape={tuple(w16.shape)}"
+        )
     if k == 0 or n == 0 or x.numel() == 0:
         return torch.ops._attpatt_v100_ops.bf16_linear_rowcol(
             x, w16, ew_rows, int(ew_scalar), bias, 128
@@ -346,6 +469,13 @@ def _bf16_linear_f32_impl(
     ew_scalar: int,
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
+    if x.ndim < 1 or x.shape[-1] != w16.shape[1]:
+        raise ValueError(
+            f"attpatt_v100_bf16_linear_f32 shape mismatch: x.shape={tuple(x.shape)} "
+            f"vs w16.shape={tuple(w16.shape)}"
+        )
+    if bias is not None and bias.dtype not in (torch.bfloat16, torch.float32):
+        bias = bias.to(torch.float32)
     return torch.ops._attpatt_v100_ops.bf16_linear_rowcol_f32(
         x, w16, ew_rows, int(ew_scalar), bias, 128
     )
@@ -430,12 +560,17 @@ def apply_packed_bf16_linear(
 ) -> torch.Tensor:
     """Apply an in-place Volta-packed BF16 weight to `x` (returns BF16)."""
     _ensure_custom_ops_registered()
-    ew_rows = getattr(weight, "_volta_bf16_ew_rows", None)
+    ew_rows = _sync_scale_device(
+        getattr(weight, "_volta_bf16_ew_rows", None), weight.device
+    )
     ew_scalar = int(getattr(weight, "_volta_bf16_ew_scalar", 0))
     if x.dtype != torch.bfloat16:
         orig_dtype = x.dtype
+        b_in = bias
+        if b_in is not None and b_in.dtype not in (torch.bfloat16, torch.float32):
+            b_in = b_in.to(torch.float32)
         out = _attpatt_v100_bf16_linear_f32_op(
-            x.to(torch.bfloat16), weight, ew_rows, ew_scalar, bias
+            x.to(torch.bfloat16), weight, ew_rows, ew_scalar, b_in
         )
         return out if orig_dtype == torch.float32 else out.to(orig_dtype)
     if bias is not None and bias.dtype != torch.bfloat16:
@@ -450,7 +585,9 @@ def apply_packed_bf16_linear_f32(
 ) -> torch.Tensor:
     """Apply an in-place Volta-packed BF16 weight returning exact FP32 logits."""
     _ensure_custom_ops_registered()
-    ew_rows = getattr(weight, "_volta_bf16_ew_rows", None)
+    ew_rows = _sync_scale_device(
+        getattr(weight, "_volta_bf16_ew_rows", None), weight.device
+    )
     ew_scalar = int(getattr(weight, "_volta_bf16_ew_scalar", 0))
     x_bf16 = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
     if bias is not None and bias.dtype not in (torch.bfloat16, torch.float32):
@@ -465,7 +602,9 @@ def unpack_embedding_weight(
 ) -> torch.Tensor:
     """Lookup rows from a Volta-packed FP16 embedding table as bit-exact BF16."""
     _ensure_custom_ops_registered()
-    ew_tensor = getattr(weight, "_volta_bf16_ew_tensor", None)
+    ew_tensor = _sync_scale_device(
+        getattr(weight, "_volta_bf16_ew_tensor", None), weight.device
+    )
     if ew_tensor is None:
         raise RuntimeError(
             "Packed BF16 embedding weight is missing _volta_bf16_ew_tensor metadata"
@@ -485,9 +624,13 @@ def _get_volta_bf16_linear_method_cls() -> type:
     class VoltaBF16LinearMethod(UnquantizedLinearMethod):
         """Unquantized linear method executing BF16 via Volta FP16 Tensor Cores."""
 
-        supports_pre_processed_weights = True
+        # Prevent ipc_cache from bypassing process_weights_after_loading and
+        # dropping _volta_bf16_* scale metadata.
+        supports_pre_processed_weights = False
 
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+            if getattr(layer, "_cpu_skip_gemm_dispatch", False):
+                return
             weight = getattr(layer, "weight", None)
             if (
                 isinstance(weight, torch.nn.Parameter)
@@ -497,7 +640,7 @@ def _get_volta_bf16_linear_method_cls() -> type:
                 and v100_bf16_enabled()
             ):
                 pack_weight_parameter_inplace(
-                    weight, layer_name=getattr(layer, "prefix", "")
+                    weight, layer_name=getattr(layer, "prefix", ""), layer=layer
                 )
                 return
             super().process_weights_after_loading(layer)

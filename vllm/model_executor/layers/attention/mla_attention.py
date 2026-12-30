@@ -388,7 +388,12 @@ def _get_kv_b_proj_input_dtype(
     kv_b_proj: ColumnParallelLinear, use_fp8_prefill: bool
 ) -> torch.dtype | None:
     weight = getattr(kv_b_proj, "weight", None)
-    weight_dtype = weight.dtype if weight is not None else kv_b_proj.params_dtype
+    if weight is not None:
+        from vllm.attpatt_v100.bf16 import get_logical_weight_dtype
+
+        weight_dtype = get_logical_weight_dtype(weight)
+    else:
+        weight_dtype = kv_b_proj.params_dtype
     if weight_dtype == torch.int32:
         return kv_b_proj.params_dtype
     if weight_dtype == torch.uint8:

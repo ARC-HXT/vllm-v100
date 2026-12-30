@@ -384,12 +384,16 @@ class CudaPlatformBase(Platform):
 
                 if v100_bf16_enabled(cap):
                     logger.info_once(
-                        "Using eager compilation backend for native bfloat16 on "
-                        "V100 (sm_70) because TorchInductor skips bfloat16 on "
-                        "< sm_80; piecewise/full CUDA graphs and custom ops "
-                        "remain enabled."
+                        "SM70 native bfloat16: auto-switching "
+                        "compilation_config.backend='eager' (disabling "
+                        "use_inductor_graph_partition) because TorchInductor "
+                        "skips bfloat16 with SkipFrame on < sm_80; "
+                        "piecewise/full CUDA graphs and custom ops remain "
+                        "enabled."
                     )
                     compilation_config.backend = "eager"
+                    if hasattr(compilation_config, "use_inductor_graph_partition"):
+                        compilation_config.use_inductor_graph_partition = False
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:

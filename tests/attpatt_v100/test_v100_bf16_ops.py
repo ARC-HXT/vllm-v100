@@ -77,12 +77,13 @@ def test_bf16_pack_weight_inplace_auto_and_subnormal() -> None:
     w_sub = torch.full((4, 64), float(subnormal), dtype=torch.bfloat16, device=dev)
     w_sub_ref = w_sub.clone()
     ptr_sub = w_sub.data_ptr()
-    ew_sub, is_row_sub, loss_sub = (
+    ew_sub, is_row_sub, loss_sub, err_sub = (
         torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(w_sub, ws, 15)
     )
     assert w_sub.data_ptr() == ptr_sub
     assert is_row_sub == 0
     assert loss_sub == 0
+    assert err_sub == 0.0
     assert ew_sub.shape == (1,)
     idx_sub = torch.arange(4, dtype=torch.int32, device=dev)
     unpacked_sub = torch.ops._attpatt_v100_ops.bf16_unpack_fp16_embedding(
@@ -95,12 +96,13 @@ def test_bf16_pack_weight_inplace_auto_and_subnormal() -> None:
     # 2. Standard random weights: per-tensor lossless, 1.00x VRAM, bit-exact.
     w_buf = w_orig.clone()
     ptr_orig = w_buf.data_ptr()
-    ew, is_row, loss = torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
-        w_buf, ws, 15
+    ew, is_row, loss, err = (
+        torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(w_buf, ws, 15)
     )
     assert w_buf.data_ptr() == ptr_orig
     assert is_row == 0
     assert loss == 0
+    assert err == 0.0
     idx = torch.arange(128, dtype=torch.int64, device=dev)
     unpacked = torch.ops._attpatt_v100_ops.bf16_unpack_fp16_embedding(
         w_buf.view(torch.float16), ew, idx, -1
@@ -116,12 +118,13 @@ def test_bf16_pack_weight_inplace_auto_and_subnormal() -> None:
     w_wide[3:, :] = torch.randn(13, 64, generator=g, device=dev, dtype=torch.bfloat16)
     w_wide_ref = w_wide.clone()
     ptr_wide = w_wide.data_ptr()
-    ew_r, is_row_r, loss_r = (
+    ew_r, is_row_r, loss_r, err_r = (
         torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(w_wide, ws, 15)
     )
     assert w_wide.data_ptr() == ptr_wide
     assert is_row_r == 1
     assert loss_r == 0
+    assert err_r == 0.0
     assert ew_r.shape == (16,)
     idx_w = torch.arange(16, dtype=torch.int32, device=dev)
     unpacked_w = torch.ops._attpatt_v100_ops.bf16_unpack_fp16_embedding(
@@ -137,7 +140,7 @@ def test_bf16_unpack_fp16_embedding_padding_and_graph() -> None:
     g = torch.Generator(device=dev).manual_seed(23)
     w_ref = torch.randn(64, 192, generator=g, device=dev, dtype=torch.bfloat16)
     w_buf = w_ref.clone()
-    ew, _, loss = torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
+    ew, _, loss, _ = torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
         w_buf, ws, 15
     )
     assert loss == 0
@@ -199,7 +202,7 @@ def test_skinny_gemm_bf16_packed(
         else None
     )
     w_buf = w_ref.clone()
-    ew, is_row, loss = torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
+    ew, is_row, loss, _ = torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
         w_buf, ws_pack, 15
     )
     assert loss == 0
@@ -235,7 +238,7 @@ def test_skinny_gemm_bf16_packed_cuda_graph() -> None:
     x = torch.randn(16, 1024, generator=g, device=dev, dtype=torch.bfloat16)
     w_buf = torch.randn(2048, 1024, generator=g, device=dev, dtype=torch.bfloat16)
     bias = torch.randn(2048, generator=g, device=dev, dtype=torch.bfloat16)
-    ew, is_row, loss = torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
+    ew, is_row, loss, _ = torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
         w_buf, ws_pack, 15
     )
     assert loss == 0
@@ -278,7 +281,7 @@ def test_bf16_linear_rowcol_and_chunking(m: int) -> None:
     )
     bias = torch.randn(n, generator=g, device=dev, dtype=torch.bfloat16)
     w_buf = w_ref.clone()
-    ew, is_row, loss = torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
+    ew, is_row, loss, _ = torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
         w_buf, ws_pack, 15
     )
     assert loss == 0
@@ -311,7 +314,7 @@ def test_bf16_linear_rowcol_extreme_scale_and_large_vocab() -> None:
     x_ext = torch.full((4, 64), 1e35, dtype=torch.bfloat16, device=dev)
     w_ext_ref = torch.full((64, 64), 1e-35, dtype=torch.bfloat16, device=dev)
     w_ext = w_ext_ref.clone()
-    ew, is_row, loss = torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
+    ew, is_row, loss, _ = torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
         w_ext, ws_pack, 15
     )
     assert loss == 0
@@ -331,7 +334,7 @@ def test_bf16_linear_rowcol_extreme_scale_and_large_vocab() -> None:
         torch.randn(262144, 256, generator=g, device=dev, dtype=torch.bfloat16) / 16.0
     )
     w_v = w_v_ref.clone()
-    ew_v, is_row_v, loss_v = (
+    ew_v, is_row_v, loss_v, _ = (
         torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(w_v, ws_pack, 15)
     )
     assert loss_v == 0
@@ -773,3 +776,262 @@ def test_coverage_auditor_zero_bf16_cublas_fallback() -> None:
         assert _cos_sim(router_logits, ref_h @ ref_router_w.t()) > 0.9999
         assert _cos_sim(logits_bf16, ref_h @ ref_embed_w.t()) > 0.9999
         assert _cos_sim(logits_f32, ref_h @ ref_embed_w.t()) > 0.9999
+
+
+def test_bf16_pack_rejects_nan_inf_intact_and_tracks_max_err() -> None:
+    """NaN/Inf weights are rejected without mutating w_buf; tiny loss tracks err."""
+    dev = torch.device("cuda")
+    ws = torch.empty(1, dtype=torch.int32, device=dev)
+
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        w = torch.randn(16, 64, device=dev, dtype=torch.bfloat16)
+        w[3, 7] = bad_val
+        w_bits_before = w.view(torch.uint16).clone()
+        with pytest.raises(RuntimeError, match="non-finite"):
+            torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(w, ws, 15)
+        assert torch.equal(w.view(torch.uint16), w_bits_before)
+
+    # Single intra-row span > 2^39 forces 1 subnormal-underflow element;
+    # verify per-row fallback fires and max_abs_err reports its exact magnitude.
+    w_tiny = torch.ones(8, 64, device=dev, dtype=torch.bfloat16)
+    w_tiny[2, 5] = torch.tensor(2.0**-40, dtype=torch.bfloat16, device=dev)
+    ew, is_row, loss, max_err = (
+        torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(w_tiny, ws, 15)
+    )
+    assert is_row == 1
+    assert ew.shape == (8,)
+    assert loss == 1
+    assert 0.0 < max_err <= 2.0**-39
+
+
+def test_vocab_parallel_embedding_tp2_packed_bf16() -> None:
+    """P0-1 regression: TP=2 packed BF16 VocabParallelEmbedding zeros non-owned."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+        VocabParallelEmbedding,
+        VocabParallelEmbeddingShardIndices,
+    )
+
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(601)
+    w_ref = torch.randn(32, 64, generator=g, device=dev, dtype=torch.bfloat16) + 2.0
+
+    emb = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
+    nn.Module.__init__(emb)
+    emb.weight = nn.Parameter(w_ref.clone(), requires_grad=False)
+    emb.quant_method = UnquantizedEmbeddingMethod()
+    emb.tp_size = 2
+    emb.use_fused_embedding = True
+    emb.reduce_results = True
+    emb.embedding_dim = 64
+    emb.shard_indices = VocabParallelEmbeddingShardIndices(
+        padded_org_vocab_start_index=0,
+        padded_org_vocab_end_index=32,
+        padded_added_vocab_start_index=32,
+        padded_added_vocab_end_index=32,
+        org_vocab_start_index=0,
+        org_vocab_end_index=32,
+        added_vocab_start_index=32,
+        added_vocab_end_index=32,
+    )
+
+    captured: list[torch.Tensor] = []
+
+    class _FakeGroup:
+        def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
+            captured.append(tensor.clone())
+            return tensor
+
+    emb.parallel_group = _FakeGroup()
+    assert v100_bf16.pack_weight_parameter_inplace(emb.weight, "tp2_emb", layer=emb)
+
+    inp = torch.tensor([0, 5, 32, 47, 63], dtype=torch.int64, device=dev)
+    out = emb.forward(inp)
+    assert len(captured) == 1
+    pre_reduce = captured[0]
+    assert pre_reduce.dtype == torch.bfloat16
+    # Non-owned token IDs (32, 47, 63) MUST be strictly zero before all_reduce.
+    assert torch.equal(pre_reduce[2:], torch.zeros_like(pre_reduce[2:]))
+    # Owned token IDs (0, 5) MUST bit-match original BF16 rows.
+    assert torch.equal(
+        out[:2].view(torch.uint16), w_ref[inp[:2]].view(torch.uint16)
+    )
+
+
+def test_get_and_maybe_dequant_weights_packed_bf16() -> None:
+    """P0-2 regression: MLA/weight consumers unscale Volta-packed BF16 weights."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        get_and_maybe_dequant_weights,
+    )
+
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(602)
+    w_ref = torch.randn(128, 64, generator=g, device=dev, dtype=torch.bfloat16) * 0.02
+
+    layer = nn.Module()
+    layer.weight = nn.Parameter(w_ref.clone(), requires_grad=False)
+    layer.quant_method = v100_bf16.VoltaBF16LinearMethod()
+    layer.quant_method.process_weights_after_loading(layer)
+    assert v100_bf16.is_packed_bf16_weight(layer.weight)
+    assert v100_bf16.get_logical_weight_dtype(layer.weight) == torch.bfloat16
+    assert hasattr(layer, "_volta_bf16_ew")
+
+    dq_bf16 = get_and_maybe_dequant_weights(layer, out_dtype=torch.bfloat16)
+    assert dq_bf16.dtype == torch.bfloat16
+    assert torch.equal(dq_bf16.view(torch.uint16), w_ref.view(torch.uint16))
+
+    dq_f32 = get_and_maybe_dequant_weights(layer, out_dtype=torch.float32)
+    assert dq_f32.dtype == torch.float32
+    assert torch.equal(dq_f32, w_ref.float())
+
+    # Reload fresh BF16 weights into the same Parameter and re-pack cleanly.
+    w_new = torch.randn(128, 64, generator=g, device=dev, dtype=torch.bfloat16) * 5.0
+    layer.weight.data = w_new.clone()
+    assert not v100_bf16.is_packed_bf16_weight(layer.weight)
+    layer.quant_method.process_weights_after_loading(layer)
+    dq_new = get_and_maybe_dequant_weights(layer, out_dtype=torch.bfloat16)
+    assert torch.equal(dq_new.view(torch.uint16), w_new.view(torch.uint16))
+
+    # _cpu_skip_gemm_dispatch skips redundant packing.
+    skip_layer = nn.Module()
+    skip_layer._cpu_skip_gemm_dispatch = True
+    skip_layer.weight = nn.Parameter(w_ref.clone(), requires_grad=False)
+    skip_layer.quant_method = v100_bf16.VoltaBF16LinearMethod()
+    skip_layer.quant_method.process_weights_after_loading(skip_layer)
+    assert skip_layer.weight.dtype == torch.bfloat16
+    assert not v100_bf16.is_packed_bf16_weight(skip_layer.weight)
+
+
+def test_coverage_auditor_negative_control() -> None:
+    """P1-9 negative control: CoverageAuditor catches un-intercepted BF16 F.linear."""
+    dev = torch.device("cuda")
+    x = torch.randn(4, 64, device=dev, dtype=torch.bfloat16)
+    w = torch.randn(32, 64, device=dev, dtype=torch.bfloat16)
+    with CoverageAuditor() as auditor:
+        _ = torch.nn.functional.linear(x, w)
+    assert len(auditor.bf16_mm_calls) >= 1
+
+
+def test_bf16_non_default_stream_cuda_graph_rowcol_and_skinny() -> None:
+    """P1-1/P1-2: fresh non-default capture streams for rowcol(M=256) & skinny."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(603)
+    w_ref = (
+        torch.randn(512, 256, generator=g, device=dev, dtype=torch.bfloat16)
+        / math.sqrt(256)
+    )
+    bias = torch.randn(512, generator=g, device=dev, dtype=torch.bfloat16)
+    layer = nn.Module()
+    layer.weight = nn.Parameter(w_ref.clone(), requires_grad=False)
+    layer.quant_method = v100_bf16.VoltaBF16LinearMethod()
+    layer.quant_method.process_weights_after_loading(layer)
+
+    x_big = torch.randn(256, 256, generator=g, device=dev, dtype=torch.bfloat16)
+    x_small = torch.randn(16, 256, generator=g, device=dev, dtype=torch.bfloat16)
+    ref_big = x_big.float() @ w_ref.float().t() + bias.float()
+    ref_small = x_small.float() @ w_ref.float().t() + bias.float()
+
+    # Capture on two distinct fresh non-default streams with zero prior calls on them.
+    s1 = torch.cuda.Stream(device=dev)
+    s2 = torch.cuda.Stream(device=dev)
+    torch.cuda.synchronize()
+
+    g1 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g1, stream=s1):
+        y1_big = v100_bf16.apply_packed_bf16_linear(x_big, layer.weight, bias)
+        y1_small = v100_bf16.apply_packed_bf16_linear(x_small, layer.weight, bias)
+
+    g2 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g2, stream=s2):
+        y2_big = v100_bf16.apply_packed_bf16_linear(x_big, layer.weight, bias)
+        y2_small = v100_bf16.apply_packed_bf16_linear(x_small, layer.weight, bias)
+
+    y1_big.zero_()
+    y1_small.zero_()
+    y2_big.zero_()
+    y2_small.zero_()
+    g1.replay()
+    g2.replay()
+    torch.cuda.synchronize()
+
+    for yb, ys in ((y1_big, y1_small), (y2_big, y2_small)):
+        assert _cos_sim(yb, ref_big) > 0.9999
+        assert _rel_l2(yb, ref_big) < 1.5e-2
+        assert _cos_sim(ys, ref_small) > 0.9999
+        assert _rel_l2(ys, ref_small) < 1.5e-2
+
+
+def test_bf16_ops_torch_library_opcheck() -> None:
+    """P1-3: verify schema & fake-tensor contracts with torch.library.opcheck."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(604)
+    ws_pack = torch.zeros(1, dtype=torch.int32, device=dev)
+    w_buf = torch.randn(64, 64, generator=g, device=dev, dtype=torch.bfloat16)
+    ew, is_row, loss, _ = torch.ops._attpatt_v100_ops.bf16_pack_weight_inplace_auto(
+        w_buf, ws_pack, 15
+    )
+    assert loss == 0
+    w16 = w_buf.view(torch.float16)
+    ew_rows = ew if is_row else None
+    ew_scalar = 0 if is_row else int(ew.item())
+    bias = torch.randn(64, generator=g, device=dev, dtype=torch.bfloat16)
+
+    # 1. skinny_gemm_bf16_packed (schema -> Tensor(b!))
+    ws = v100_ops.reserve_gemm_workspace(dev)
+    x_s = torch.randn(4, 64, generator=g, device=dev, dtype=torch.bfloat16)
+    y_s = torch.empty(4, 64, device=dev, dtype=torch.bfloat16)
+    torch.library.opcheck(
+        torch.ops._attpatt_v100_ops.skinny_gemm_bf16_packed,
+        (x_s, w16, ew_rows, ew_scalar, bias, ws, y_s),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+
+    # 2. bf16_unpack_fp16_embedding, bf16_linear_rowcol, bf16_linear_rowcol_f32
+    idx = torch.tensor([0, 3, 7], dtype=torch.int64, device=dev)
+    torch.library.opcheck(
+        torch.ops._attpatt_v100_ops.bf16_unpack_fp16_embedding,
+        (w16, ew, idx, -1),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+    torch.library.opcheck(
+        torch.ops._attpatt_v100_ops.bf16_linear_rowcol,
+        (x_s, w16, ew_rows, ew_scalar, bias, 128),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+    torch.library.opcheck(
+        torch.ops._attpatt_v100_ops.bf16_linear_rowcol_f32,
+        (x_s, w16, ew_rows, ew_scalar, bias, 128),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+
+    # 3. reshape_and_cache_bf16 + decode_attn_bf16 (schema -> Tensor(a!))
+    d, kv_h, q_h, page = 128, 2, 4, 16
+    raw = torch.zeros(2, kv_h, page, 2 * d, dtype=torch.bfloat16, device=dev)
+    kc = raw[..., :d].permute(0, 2, 1, 3)
+    vc = raw[..., d:].permute(0, 2, 1, 3)
+    ks = torch.randn(8, kv_h, d, generator=g, device=dev, dtype=torch.bfloat16)
+    vs = torch.randn(8, kv_h, d, generator=g, device=dev, dtype=torch.bfloat16)
+    slots = torch.arange(8, dtype=torch.int64, device=dev)
+    torch.library.opcheck(
+        torch.ops._attpatt_v100_ops.reshape_and_cache_bf16,
+        (ks, vs, raw, slots),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+    q = torch.randn(1, q_h, d, generator=g, device=dev, dtype=torch.bfloat16)
+    out = torch.empty_like(q)
+    bt = torch.tensor([[0]], dtype=torch.int32, device=dev)
+    sl = torch.tensor([8], dtype=torch.int32, device=dev)
+    scratch = v100_ops.reserve_cuda_decode_scratch(dev, 1, q_h, d)
+    torch.library.opcheck(
+        torch.ops._attpatt_v100_ops.decode_attn_bf16,
+        (q, kc, vc, out, bt, sl, scratch, 1.0 / math.sqrt(d), 0, 0.0),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+
+    # 4. dlm_argmax_conf (BF16)
+    logits = torch.randn(2, 512, generator=g, device=dev, dtype=torch.bfloat16)
+    torch.library.opcheck(
+        torch.ops._attpatt_v100_ops.dlm_argmax_conf,
+        (logits, 0),
+        test_utils=("test_schema", "test_faketensor"),
+    )
