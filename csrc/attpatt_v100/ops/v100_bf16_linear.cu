@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <tuple>
+#include <unordered_map>
 
 namespace attpatt_v100 {
 
@@ -52,228 +54,61 @@ inline bool is_ptr_aligned16(const void* p) {
   return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
-// ---------------------------------------------------------------------------
-// 1-Pass Wide (4096 < D <= 24576) Pack Kernels (1024t/CTA, 0/0 spills!)
-// Eliminates 2-pass HBM reads on Qwen3-4B (D=9728), Gemma-4 (10240/20480),
-// Llama-8B (14336), and Dream-7B (18944) while keeping volta-bf16 clean.
-// ---------------------------------------------------------------------------
-
-__device__ __forceinline__ float wide_u4_amax_finite(float amax, const uint4& v) {
-  auto upd = [&](uint32_t w) {
-    const uint32_t a0 = w & 0x7FFFu;
-    const uint32_t a1 = (w >> 16) & 0x7FFFu;
-    if (a0 < 0x7F80u) amax = fmaxf(amax, __uint_as_float(a0 << 16));
-    if (a1 < 0x7F80u) amax = fmaxf(amax, __uint_as_float(a1 << 16));
-  };
-  upd(v.x);
-  upd(v.y);
-  upd(v.z);
-  upd(v.w);
-  return amax;
-}
-
-__device__ __forceinline__ float wide_block_max_1024(float val, float* smem32) {
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) {
-    val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, o));
+struct Bf16F32ScratchKey {
+  int dev;
+  uintptr_t stream;
+  bool operator==(const Bf16F32ScratchKey& o) const {
+    return dev == o.dev && stream == o.stream;
   }
-  if (lane == 0) smem32[warp] = val;
-  __syncthreads();
-  if (warp == 0) {
-    float v = smem32[lane];
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+};
+
+struct Bf16F32ScratchKeyHash {
+  size_t operator()(const Bf16F32ScratchKey& k) const {
+    return std::hash<uintptr_t>{}(k.stream) ^ (static_cast<size_t>(k.dev) * 0x9e3779b9u);
+  }
+};
+
+constexpr int64_t kMaxCachedF32ScratchElems = 64LL * 1024LL * 1024LL;  // 256 MiB cap
+
+static std::mutex g_bf16_f32_scratch_mu;
+// Heap-allocated immortal map avoids static destruction after CUDA runtime teardown.
+static auto* g_bf16_f32_scratch =
+    new std::unordered_map<Bf16F32ScratchKey, at::Tensor, Bf16F32ScratchKeyHash>();
+
+static at::Tensor get_bf16_f32_scratch(
+    const c10::Device& dev,
+    cudaStream_t stream,
+    int64_t need_elems,
+    const at::TensorOptions& opts) {
+  if (need_elems > kMaxCachedF32ScratchElems) {
+    return at::empty({need_elems}, opts);
+  }
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+      cap != cudaStreamCaptureStatusNone) {
+    return at::empty({need_elems}, opts);
+  }
+  const Bf16F32ScratchKey key{dev.index(), reinterpret_cast<uintptr_t>(stream)};
+  std::lock_guard<std::mutex> lk(g_bf16_f32_scratch_mu);
+  auto it = g_bf16_f32_scratch->find(key);
+  if (it != g_bf16_f32_scratch->end()) {
+    if (it->second.numel() >= need_elems) {
+      return it->second.narrow(0, 0, need_elems);
     }
-    if (lane == 0) smem32[0] = v;
+    it->second.reset();
+    it->second = at::empty({need_elems}, opts);
+    return it->second;
   }
-  __syncthreads();
-  return smem32[0];
-}
-
-__device__ __forceinline__ uint4 wide_bf16_u4_to_half8(
-    const uint4& raw, int shift, bool fast_shift, float s_fast) {
-  if (fast_shift) {
-    return volta_bf16::core::bf16_u4_scale_single_mul(raw, s_fast);
+  int dev_count = 0;
+  for (const auto& kv : *g_bf16_f32_scratch) {
+    if (kv.first.dev == dev.index()) ++dev_count;
   }
-  auto cvt2 = [&](uint32_t w) -> uint32_t {
-    const float f0 = __uint_as_float((w & 0xFFFFu) << 16);
-    const float f1 = __uint_as_float(w & 0xFFFF0000u);
-    const __half2 h = __floats2half2_rn(
-        volta_bf16::core::bf16_ldexp_3step(f0, shift),
-        volta_bf16::core::bf16_ldexp_3step(f1, shift));
-    uint32_t out;
-    std::memcpy(&out, &h, sizeof(out));
-    return out;
-  };
-  return make_uint4(cvt2(raw.x), cvt2(raw.y), cvt2(raw.z), cvt2(raw.w));
-}
-
-template <int ACT_TYPE>
-__device__ __forceinline__ float wide_act_f32(float x) {
-  if constexpr (ACT_TYPE == 0) {
-    return x / (1.0f + expf(-x));
-  } else {
-    constexpr float kSqrt2OverPi = 0.7978845608028654f;
-    return 0.5f * x * (1.0f + tanhf(kSqrt2OverPi * fmaf(0.044715f * x * x, x, x)));
+  if (dev_count >= 4) {
+    return at::empty({need_elems}, opts);
   }
-}
-
-template <int ACT_TYPE>
-__device__ __forceinline__ uint4 wide_act_mul_bf16_u4(const uint4& gv, const uint4& uv) {
-  auto pair_fn = [&](uint32_t g, uint32_t u) -> uint32_t {
-    const float g0 = __uint_as_float((g & 0xFFFFu) << 16);
-    const float g1 = __uint_as_float(g & 0xFFFF0000u);
-    const float u0 = __uint_as_float((u & 0xFFFFu) << 16);
-    const float u1 = __uint_as_float(u & 0xFFFF0000u);
-    const __nv_bfloat162 y = __floats2bfloat162_rn(
-        wide_act_f32<ACT_TYPE>(g0) * u0, wide_act_f32<ACT_TYPE>(g1) * u1);
-    uint32_t out;
-    std::memcpy(&out, &y, sizeof(out));
-    return out;
-  };
-  return make_uint4(
-      pair_fn(gv.x, uv.x), pair_fn(gv.y, uv.y), pair_fn(gv.z, uv.z), pair_fn(gv.w, uv.w));
-}
-
-template <int CACHE_VECS>
-__global__ void __launch_bounds__(1024, 1) quantize_rows_inplace_wide_1pass_kernel(
-    uint4* __restrict__ buf,
-    int16_t* __restrict__ e_inv_out,
-    int64_t M,
-    int64_t K8,
-    int target_exp) {
-  const int64_t row = static_cast<int64_t>(blockIdx.x);
-  if (row >= M) return;
-  uint4* row_ptr = buf + row * K8;
-  uint4 r[CACHE_VECS];
-  float amax = 0.0f;
-#pragma unroll
-  for (int c = 0; c < CACHE_VECS; ++c) {
-    const int64_t idx = static_cast<int64_t>(threadIdx.x) + static_cast<int64_t>(c) * 1024;
-    if (idx < K8) {
-      r[c] = row_ptr[idx];
-      amax = wide_u4_amax_finite(amax, r[c]);
-    }
-  }
-  __shared__ float smem[32];
-  amax = wide_block_max_1024(amax, smem);
-  const int e_inv = volta_bf16::core::compute_scale_exp(amax, target_exp);
-  if (threadIdx.x == 0) e_inv_out[row] = static_cast<int16_t>(e_inv);
-  const int shift = -e_inv;
-  const bool fast_s = static_cast<uint32_t>(shift + 126) <= 252u;
-  const float s_fast = fast_s ? volta_bf16::core::bf16_pow2_f32(shift) : 1.0f;
-#pragma unroll
-  for (int c = 0; c < CACHE_VECS; ++c) {
-    const int64_t idx = static_cast<int64_t>(threadIdx.x) + static_cast<int64_t>(c) * 1024;
-    if (idx < K8) {
-      row_ptr[idx] = wide_bf16_u4_to_half8(r[c], shift, fast_s, s_fast);
-    }
-  }
-}
-
-template <int ACT_TYPE, int CACHE_VECS>
-__global__ void __launch_bounds__(1024, 1) fused_act_mul_pack_wide_1pass_kernel(
-    const __nv_bfloat16* __restrict__ gate_up,
-    __half* __restrict__ y16_out,
-    int16_t* __restrict__ e_inv_out,
-    int64_t M,
-    int64_t D8,
-    int target_exp) {
-  const int64_t row = static_cast<int64_t>(blockIdx.x);
-  if (row >= M) return;
-  const uint4* g_ptr = reinterpret_cast<const uint4*>(gate_up) + row * (D8 << 1);
-  const uint4* u_ptr = g_ptr + D8;
-  uint4* y_ptr = reinterpret_cast<uint4*>(y16_out) + row * D8;
-  uint4 r[CACHE_VECS];
-  float amax = 0.0f;
-#pragma unroll
-  for (int c = 0; c < CACHE_VECS; ++c) {
-    const int64_t idx = static_cast<int64_t>(threadIdx.x) + static_cast<int64_t>(c) * 1024;
-    if (idx < D8) {
-      r[c] = wide_act_mul_bf16_u4<ACT_TYPE>(__ldg(g_ptr + idx), __ldg(u_ptr + idx));
-      amax = wide_u4_amax_finite(amax, r[c]);
-    }
-  }
-  __shared__ float smem[32];
-  amax = wide_block_max_1024(amax, smem);
-  const int e_inv = volta_bf16::core::compute_scale_exp(amax, target_exp);
-  if (threadIdx.x == 0) e_inv_out[row] = static_cast<int16_t>(e_inv);
-  const int shift = -e_inv;
-  const bool fast_s = static_cast<uint32_t>(shift + 126) <= 252u;
-  const float s_fast = fast_s ? volta_bf16::core::bf16_pow2_f32(shift) : 1.0f;
-#pragma unroll
-  for (int c = 0; c < CACHE_VECS; ++c) {
-    const int64_t idx = static_cast<int64_t>(threadIdx.x) + static_cast<int64_t>(c) * 1024;
-    if (idx < D8) {
-      y_ptr[idx] = wide_bf16_u4_to_half8(r[c], shift, fast_s, s_fast);
-    }
-  }
-}
-
-void launch_quantize_rows_inplace_fast(
-    void* buf_ptr,
-    int16_t* e_inv_out,
-    int64_t M,
-    int64_t D,
-    cudaStream_t stream) {
-  if ((D & 7) == 0 && D > 4096 && D <= 24576 && is_ptr_aligned16(buf_ptr)) {
-    const int64_t D8 = D >> 3;
-    const unsigned grid = static_cast<unsigned>(M);
-    if (D8 <= 2048) {
-      quantize_rows_inplace_wide_1pass_kernel<2><<<grid, 1024, 0, stream>>>(
-          reinterpret_cast<uint4*>(buf_ptr), e_inv_out, M, D8, volta_bf16::core::kDefaultTargetExp);
-    } else {
-      quantize_rows_inplace_wide_1pass_kernel<3><<<grid, 1024, 0, stream>>>(
-          reinterpret_cast<uint4*>(buf_ptr), e_inv_out, M, D8, volta_bf16::core::kDefaultTargetExp);
-    }
-    check_cuda(cudaGetLastError(), "quantize_rows_inplace_wide_1pass");
-    return;
-  }
-  check_cuda(volta_bf16::core::quantize_rows_inplace(
-      reinterpret_cast<__nv_bfloat16*>(buf_ptr),
-      e_inv_out, M, D, D, nullptr, volta_bf16::core::kDefaultTargetExp, stream),
-      "quantize_rows_inplace");
-}
-
-void launch_fused_act_mul_pack_fast(
-    const __nv_bfloat16* gate_up,
-    __half* mid16,
-    int16_t* e_mid,
-    int64_t M,
-    int64_t D,
-    int act_type,
-    cudaStream_t stream) {
-  if ((D & 7) == 0 && D > 4096 && D <= 24576 &&
-      is_ptr_aligned16(gate_up) && is_ptr_aligned16(mid16)) {
-    const int64_t D8 = D >> 3;
-    const unsigned grid = static_cast<unsigned>(M);
-    if (act_type == 0) {
-      if (D8 <= 2048) {
-        fused_act_mul_pack_wide_1pass_kernel<0, 2><<<grid, 1024, 0, stream>>>(
-            gate_up, mid16, e_mid, M, D8, volta_bf16::core::kDefaultTargetExp);
-      } else {
-        fused_act_mul_pack_wide_1pass_kernel<0, 3><<<grid, 1024, 0, stream>>>(
-            gate_up, mid16, e_mid, M, D8, volta_bf16::core::kDefaultTargetExp);
-      }
-    } else {
-      if (D8 <= 2048) {
-        fused_act_mul_pack_wide_1pass_kernel<1, 2><<<grid, 1024, 0, stream>>>(
-            gate_up, mid16, e_mid, M, D8, volta_bf16::core::kDefaultTargetExp);
-      } else {
-        fused_act_mul_pack_wide_1pass_kernel<1, 3><<<grid, 1024, 0, stream>>>(
-            gate_up, mid16, e_mid, M, D8, volta_bf16::core::kDefaultTargetExp);
-      }
-    }
-    check_cuda(cudaGetLastError(), "fused_act_mul_pack_wide_1pass");
-    return;
-  }
-  check_cuda(volta_bf16::core::fused_act_mul_pack(
-      gate_up, mid16, e_mid, M, D, D << 1, D, act_type,
-      volta_bf16::core::kDefaultTargetExp, stream),
-      "fused_act_mul_pack");
+  at::Tensor buf = at::empty({need_elems}, opts);
+  (*g_bf16_f32_scratch)[key] = buf;
+  return buf;
 }
 
 template <bool OUT_FP32>
@@ -292,7 +127,10 @@ void bf16_prepacked_gemm_epilogue(
   at::Tensor ew_c, bias_c;
   const int16_t* eb_base = nullptr;
   bool eb_is_scalar = false;
-  if (ew_rows.has_value() && ew_rows->defined()) {
+  const bool has_ew_rows = ew_rows.has_value() && ew_rows->defined();
+  TORCH_CHECK(!(has_ew_rows && ew_scalar != 0),
+              "bf16_prepacked_gemm_epilogue: cannot specify both ew_rows and non-zero ew_scalar");
+  if (has_ew_rows) {
     TORCH_CHECK(ew_rows->is_cuda() && ew_rows->device() == dev &&
                 ew_rows->dtype() == torch::kInt16 && ew_rows->dim() == 1 &&
                 (ew_rows->size(0) == N || ew_rows->size(0) == 1));
@@ -329,7 +167,9 @@ void bf16_prepacked_gemm_epilogue(
 
   const bool inplace_f32 = OUT_FP32 && (m_chunk == M) && (n_chunk == N);
   at::Tensor scratch = inplace_f32
-      ? out.view({M, N}) : at::empty({m_chunk, n_chunk}, a16.options().dtype(torch::kFloat32));
+      ? out.view({M, N})
+      : get_bf16_f32_scratch(dev, stream, m_chunk * n_chunk, a16.options().dtype(torch::kFloat32))
+            .view({m_chunk, n_chunk});
   const int16_t* ea_base = ea_c.data_ptr<int16_t>();
   const int eb_s = eb_base ? 0 : static_cast<int>(ew_scalar);
 
@@ -376,6 +216,8 @@ at::Tensor bf16_linear_rowcol_impl(
               w16.dim() == 2 && w16.stride(1) == 1 && w16.stride(0) >= w16.size(1));
   const int64_t N = w16.size(0), K = w16.size(1);
   TORCH_CHECK(x_bf16.size(-1) == K, "bf16_linear_rowcol K mismatch");
+  TORCH_CHECK(!((ew_rows.has_value() && ew_rows->defined()) && ew_scalar != 0),
+              "bf16_linear_rowcol: cannot specify both ew_rows and non-zero ew_scalar");
 
   auto out_sizes = x_bf16.sizes().vec();
   out_sizes.back() = N;
@@ -553,6 +395,8 @@ at::Tensor bf16_linear_prepacked(
               w16.dim() == 2 && w16.stride(1) == 1 && w16.stride(0) >= w16.size(1));
   const int64_t N = w16.size(0), K = w16.size(1);
   TORCH_CHECK(x16.size(-1) == K, "bf16_linear_prepacked K mismatch");
+  TORCH_CHECK(!((ew_rows.has_value() && ew_rows->defined()) && ew_scalar != 0),
+              "bf16_linear_prepacked: cannot specify both ew_rows and non-zero ew_scalar");
 
   auto out_sizes = x16.sizes().vec();
   out_sizes.back() = N;
@@ -666,6 +510,8 @@ std::tuple<at::Tensor, at::Tensor> bf16_gate_up_act_pack(
     int64_t chunk_mb) {
   TORCH_CHECK(act_type == 0 || act_type == 1,
               "bf16_gate_up_act_pack supports act_type 0 (SiLU) or 1 (GeLU-tanh)");
+  TORCH_CHECK(!((ew_gu.has_value() && ew_gu->defined()) && ew_gu_scalar != 0),
+              "bf16_gate_up_act_pack: cannot specify both ew_gu and non-zero ew_gu_scalar");
   TORCH_CHECK(w_gu16.is_cuda() && w_gu16.dtype() == torch::kFloat16 &&
               w_gu16.dim() == 2 && w_gu16.stride(1) == 1 && w_gu16.stride(0) >= w_gu16.size(1) &&
               (w_gu16.size(0) & 1) == 0,
@@ -767,8 +613,11 @@ std::tuple<at::Tensor, at::Tensor> bf16_gate_up_act_pack(
       const bool eb_is_scalar = (eb_ptr != nullptr && eb_len == 1);
       if (hmma_gu_act_bf16(
               x2c, ex_1d, w_gu16, eb_ptr, eb_is_scalar, eb_s, mid16.data_ptr(), act_type)) {
-        launch_quantize_rows_inplace_fast(
-            mid16.data_ptr(), e_mid.data_ptr<int16_t>(), M, D, stream);
+        check_cuda(volta_bf16::core::quantize_rows_inplace(
+            reinterpret_cast<__nv_bfloat16*>(mid16.data_ptr()),
+            e_mid.data_ptr<int16_t>(), M, D, D, nullptr,
+            volta_bf16::core::kDefaultTargetExp, stream),
+            "quantize_rows_inplace");
         return {mid16, e_mid};
       }
     }
@@ -784,7 +633,9 @@ std::tuple<at::Tensor, at::Tensor> bf16_gate_up_act_pack(
       const int64_t mc = chunk_bytes / row_f32_bytes;
       m_chunk = std::max<int64_t>(1, std::min<int64_t>(M, mc >= 64 ? (mc / 64) * 64 : mc));
     }
-    at::Tensor c_scratch = at::empty({m_chunk, two_d}, w_gu16.options().dtype(torch::kFloat32));
+    at::Tensor c_scratch =
+        get_bf16_f32_scratch(dev, stream, m_chunk * two_d, w_gu16.options().dtype(torch::kFloat32))
+            .view({m_chunk, two_d});
     const int16_t* ex_ptr = ex_1d.data_ptr<int16_t>();
     __half* mid_ptr = reinterpret_cast<__half*>(mid16.data_ptr());
     int16_t* emid_ptr = e_mid.data_ptr<int16_t>();
@@ -821,10 +672,12 @@ std::tuple<at::Tensor, at::Tensor> bf16_gate_up_act_pack(
     bf16_prepacked_gemm_epilogue<false>(
         x16_2d, ex_1d, w_gu16, ew_gu, ew_gu_scalar, c10::nullopt, chunk_mb, gate_up);
   }
-  launch_fused_act_mul_pack_fast(
+  check_cuda(volta_bf16::core::fused_act_mul_pack(
       reinterpret_cast<const __nv_bfloat16*>(gate_up.data_ptr()),
       reinterpret_cast<__half*>(mid16.data_ptr()),
-      e_mid.data_ptr<int16_t>(), M, D, static_cast<int>(act_type), stream);
+      e_mid.data_ptr<int16_t>(), M, D, D << 1, D, static_cast<int>(act_type),
+      volta_bf16::core::kDefaultTargetExp, stream),
+      "fused_act_mul_pack");
   return {mid16, e_mid};
 }
 

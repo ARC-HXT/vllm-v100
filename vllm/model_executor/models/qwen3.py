@@ -206,7 +206,15 @@ class Qwen3Attention(nn.Module):
             and self.rotary_emb.cos_sin_cache.device == qkv.device
             and self.rotary_emb.cos_sin_cache.is_contiguous()
             and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, qkv.dtype)
+            and (
+                self.rotary_emb.cos_sin_cache.ndim < 2
+                or self.rotary_emb.cos_sin_cache.stride(0) % 8 == 0
+                or not self.rotary_emb.is_neox_style
+            )
             and _v100_is_16b_aligned(qkv)
+            and _v100_is_16b_aligned(self.q_norm.weight)
+            and _v100_is_16b_aligned(self.k_norm.weight)
+            and _v100_is_16b_aligned(self.rotary_emb.cos_sin_cache)
         ):
             torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
                 qkv,

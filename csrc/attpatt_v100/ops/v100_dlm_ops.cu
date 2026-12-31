@@ -3188,8 +3188,11 @@ void qkv_rope_inplace_fp16(
   const auto dev = qkv.device();
   TORCH_CHECK(positions.device() == dev && cos_sin_cache.device() == dev,
               "qkv_rope_inplace_fp16 requires all tensors on the same CUDA device");
-  TORCH_CHECK(((reinterpret_cast<uintptr_t>(qkv.data_ptr()) & 15u) == 0u),
-              "qkv_rope_inplace_fp16 requires 16-byte aligned qkv pointer");
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(qkv.data_ptr()) & 15u) == 0u) &&
+                  ((reinterpret_cast<uintptr_t>(cos_sin_cache.data_ptr()) & 15u) == 0u),
+              "qkv_rope_inplace_fp16 requires 16-byte aligned qkv and cos_sin_cache pointers");
+  TORCH_CHECK(cos_sin_cache.dim() < 2 || (cos_sin_cache.stride(0) & 7) == 0,
+              "qkv_rope_inplace_fp16 requires cos_sin_cache stride(0) divisible by 8");
   const int32_t T = static_cast<int32_t>(qkv.size(0));
   TORCH_CHECK(positions.numel() >= T, "positions length must be >= T");
   if (T == 0) return;

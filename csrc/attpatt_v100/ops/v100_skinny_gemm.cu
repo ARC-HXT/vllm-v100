@@ -5292,6 +5292,8 @@ at::Tensor skinny_gemm_bf16_prepacked(
 
   at::Tensor ex_c = ex.is_contiguous() ? ex : ex.contiguous();
   const bool has_ew_rows = ew_rows.has_value() && ew_rows.value().defined();
+  TORCH_CHECK(!(has_ew_rows && ew_scalar != 0),
+              "skinny_gemm_bf16_prepacked: cannot specify both ew_rows and non-zero ew_scalar");
   at::Tensor ew_rows_c;
   const int16_t* ew_rows_ptr = nullptr;
   int32_t eff_ew_scalar = static_cast<int32_t>(ew_scalar);
@@ -5346,6 +5348,8 @@ void skinny_gemm_bf16_prepacked_auto_ws(
 
   at::Tensor ex_c = ex.is_contiguous() ? ex : ex.contiguous();
   const bool has_ew_rows = ew_rows.has_value() && ew_rows.value().defined();
+  TORCH_CHECK(!(has_ew_rows && ew_scalar != 0),
+              "skinny_gemm_bf16_prepacked: cannot specify both ew_rows and non-zero ew_scalar");
   at::Tensor ew_rows_c;
   const int16_t* ew_rows_ptr = nullptr;
   int32_t eff_ew_scalar = static_cast<int32_t>(ew_scalar);
@@ -5408,6 +5412,8 @@ at::Tensor skinny_gemm_bf16_packed(
   const int32_t M = static_cast<int32_t>(x_bf16.size(0));
   const int32_t K = static_cast<int32_t>(x_bf16.size(1));
   TORCH_CHECK(K % 8 == 0, "skinny_gemm_bf16_packed supports K % 8 == 0");
+  TORCH_CHECK(!((ew_rows.has_value() && ew_rows.value().defined()) && ew_scalar != 0),
+              "skinny_gemm_bf16_packed: cannot specify both ew_rows and non-zero ew_scalar");
 
   c10::DeviceGuard device_guard(dev);
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();

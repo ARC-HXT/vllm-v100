@@ -731,3 +731,370 @@ def test_bf16_gate_up_act_pack_wide_hmma_regimes_and_cold_exponents(
         else:
             assert _cos_sim(recon, ref) > 0.9995
             assert _rel_l2(recon, ref) < 2e-2
+
+
+# ---------------------------------------------------------------------------
+# 3. R3 Active-Testing Review Regression Tests (P0-2, P1-1..P1-3, P2-2..P2-3)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_p0_2_rope_alignment_checks_and_python_fallback() -> None:
+    """Misaligned q_w/k_w/cos_sin_cache raise RuntimeError & Python falls back."""
+    from vllm.model_executor.layers.fused_qk_norm_rope import fused_qk_rmsnorm_rope_gate
+
+    dev = torch.device("cuda")
+    t, hq, hk, d = 8, 4, 2, 128
+    q_size, kv_size = hq * d, hk * d
+    qkv = torch.randn(t, q_size + 2 * kv_size, device=dev, dtype=torch.bfloat16)
+    pos = torch.arange(t, device=dev, dtype=torch.int64)
+    qw_ok = torch.randn(d, device=dev, dtype=torch.bfloat16)
+    kw_ok = torch.randn(d, device=dev, dtype=torch.bfloat16)
+    cs_ok = torch.randn(16, d, device=dev, dtype=torch.bfloat16)
+
+    # 1a/1b. fused_qkv_norm_rope_fp16: misaligned q_w and k_w.
+    qw_bad = torch.randn(d + 8, device=dev, dtype=torch.bfloat16)[1 : 1 + d]
+    kw_bad = torch.randn(d + 8, device=dev, dtype=torch.bfloat16)[1 : 1 + d]
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
+            qkv.clone(), qw_bad, kw_ok, pos, cs_ok, q_size, kv_size, d, d,
+            1e-6, False, True, False,
+        )
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
+            qkv.clone(), qw_ok, kw_bad, pos, cs_ok, q_size, kv_size, d, d,
+            1e-6, False, True, False,
+        )
+
+    # 2. fused_qkv_norm_rope_fp16: misaligned cos_sin_cache.
+    cs_bad = torch.randn(16 * d + 8, device=dev, dtype=torch.bfloat16)[
+        1 : 1 + 16 * d
+    ].view(16, d)
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
+            qkv.clone(), qw_ok, kw_ok, pos, cs_bad, q_size, kv_size, d, d,
+            1e-6, False, True, False,
+        )
+
+    # 3. fused_qk_rmsnorm_rope_gate_fp16: misaligned cos_sin_cache & bad stride(0).
+    rot = 64
+    q_gate = torch.randn(t, hq * 2 * d, device=dev, dtype=torch.bfloat16)
+    k_in = torch.randn(t, hk * d, device=dev, dtype=torch.bfloat16)
+    cs_g_bad = torch.randn(16 * rot + 8, device=dev, dtype=torch.bfloat16)[
+        1 : 1 + 16 * rot
+    ].view(16, rot)
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        torch.ops._attpatt_v100_ops.fused_qk_rmsnorm_rope_gate_fp16(
+            q_gate, k_in, qw_ok, kw_ok, cs_g_bad, pos, 1e-6, hq, hk, d, rot, 1.0, 0, 0
+        )
+    cs_stride_bad = torch.randn(16, rot + 6, device=dev, dtype=torch.bfloat16)[:, :rot]
+    assert (cs_stride_bad.data_ptr() & 15) == 0 and cs_stride_bad.stride(0) % 8 != 0
+    with pytest.raises(RuntimeError, match="stride"):
+        torch.ops._attpatt_v100_ops.fused_qk_rmsnorm_rope_gate_fp16(
+            q_gate, k_in, qw_ok, kw_ok, cs_stride_bad, pos, 1e-6, hq, hk, d, rot,
+            1.0, 0, 0,
+        )
+
+    # 4. qkv_rope_inplace_fp16: misaligned cos_sin_cache.
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        torch.ops._attpatt_v100_ops.qkv_rope_inplace_fp16(
+            qkv.clone(), pos, cs_bad, q_size, kv_size, d, d, True
+        )
+
+    # Python wrapper falls back cleanly on misaligned / bad-stride cos_sin_cache.
+    q_ref, k_ref, g_ref = fused_qk_rmsnorm_rope_gate(
+        q_gate, k_in, qw_ok, kw_ok, cs_g_bad.contiguous(), pos, 1e-6, hq, hk, d, rot,
+        norm_beta=1.0,
+    )
+    q_fb1, k_fb1, g_fb1 = fused_qk_rmsnorm_rope_gate(
+        q_gate, k_in, qw_ok, kw_ok, cs_g_bad, pos, 1e-6, hq, hk, d, rot, norm_beta=1.0
+    )
+    assert _rel_l2(q_fb1, q_ref) < 1e-2 and _rel_l2(k_fb1, k_ref) < 1e-2
+    assert torch.equal(g_fb1.view(torch.uint16), g_ref.view(torch.uint16))
+
+    q_ref2, k_ref2, _ = fused_qk_rmsnorm_rope_gate(
+        q_gate, k_in, qw_ok, kw_ok, cs_stride_bad.contiguous(), pos, 1e-6, hq, hk, d,
+        rot, norm_beta=1.0,
+    )
+    q_fb2, k_fb2, _ = fused_qk_rmsnorm_rope_gate(
+        q_gate, k_in, qw_ok, kw_ok, cs_stride_bad, pos, 1e-6, hq, hk, d, rot,
+        norm_beta=1.0,
+    )
+    assert _rel_l2(q_fb2, q_ref2) < 1e-2 and _rel_l2(k_fb2, k_ref2) < 1e-2
+    torch.cuda.synchronize()
+
+
+def test_r3_p1_1_norm_pack_exact_class_and_hooks() -> None:
+    """rmsnorm_pack_bf16 & add_rmsnorm_pack_bf16 enforce exact class and no hooks."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+
+    dev = torch.device("cuda")
+
+    class _SubRMSNorm(RMSNorm):
+        pass
+
+    with set_current_vllm_config(VllmConfig()), torch.device(dev):
+        ln = RMSNorm(256, eps=1e-6, dtype=torch.bfloat16)
+        gln = GemmaRMSNorm(256, eps=1e-6).to(dtype=torch.bfloat16)
+        sub_ln = _SubRMSNorm(256, eps=1e-6, dtype=torch.bfloat16)
+    x = torch.randn(8, 256, device=dev, dtype=torch.bfloat16)
+    res = torch.randn_like(x)
+
+    # Wrong class or subclass must return None (never silently apply wrong formula).
+    assert v100_bf16.rmsnorm_pack_bf16(gln, x, unit_offset=False) is None
+    assert (
+        v100_bf16.add_rmsnorm_pack_bf16(gln, x, res.clone(), unit_offset=False) is None
+    )
+    assert v100_bf16.rmsnorm_pack_bf16(ln, x, unit_offset=True) is None
+    assert v100_bf16.add_rmsnorm_pack_bf16(ln, x, res.clone(), unit_offset=True) is None
+    assert v100_bf16.rmsnorm_pack_bf16(sub_ln, x, unit_offset=False) is None
+
+    # Forward hooks and forward pre-hooks must disable fast path.
+    h_post = ln.register_forward_hook(lambda m, inp, out: out)
+    try:
+        assert v100_bf16.rmsnorm_pack_bf16(ln, x, unit_offset=False) is None
+        assert (
+            v100_bf16.add_rmsnorm_pack_bf16(ln, x, res.clone(), unit_offset=False)
+            is None
+        )
+    finally:
+        h_post.remove()
+
+    h_pre = ln.register_forward_pre_hook(lambda m, inp: inp)
+    try:
+        assert v100_bf16.rmsnorm_pack_bf16(ln, x, unit_offset=False) is None
+        assert (
+            v100_bf16.add_rmsnorm_pack_bf16(ln, x, res.clone(), unit_offset=False)
+            is None
+        )
+    finally:
+        h_pre.remove()
+
+    # After hooks removed, exact class succeeds.
+    assert v100_bf16.rmsnorm_pack_bf16(ln, x, unit_offset=False) is not None
+    assert v100_bf16.rmsnorm_pack_bf16(gln, x, unit_offset=True) is not None
+
+
+def test_r3_p1_2_gemma4_mixed_norm_dtype_fallback() -> None:
+    """Gemma4DecoderLayer falls back on mixed FP32 norm weight or eps mismatch."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.models.gemma4 import Gemma4DecoderLayer
+
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(1414)
+    h = 256
+    x = torch.randn(8, h, generator=g, device=dev, dtype=torch.bfloat16)
+    pos = torch.arange(8, device=dev, dtype=torch.int64)
+
+    def _make_layer(
+        post_attn_dtype: torch.dtype, pre_ff_eps: float
+    ) -> Gemma4DecoderLayer:
+        layer = Gemma4DecoderLayer.__new__(Gemma4DecoderLayer)
+        nn.Module.__init__(layer)
+        layer.hidden_size = h
+        layer.enable_moe_block = False
+        layer._use_sm70_fused_norm = True
+        layer._use_sm70_fused_ple = False
+        layer.per_layer_input_gate = None
+        layer.per_layer_projection = None
+        layer.post_per_layer_input_norm = None
+        with set_current_vllm_config(VllmConfig()), torch.device(dev):
+            layer.input_layernorm = RMSNorm(h, eps=1e-6, dtype=torch.bfloat16)
+            layer.post_attention_layernorm = RMSNorm(
+                h, eps=1e-6, dtype=post_attn_dtype
+            )
+            layer.pre_feedforward_layernorm = RMSNorm(
+                h, eps=pre_ff_eps, dtype=torch.bfloat16
+            )
+            layer.post_feedforward_layernorm = RMSNorm(
+                h, eps=1e-6, dtype=torch.bfloat16
+            )
+        layer.register_buffer(
+            "layer_scalar", torch.tensor([0.5], device=dev, dtype=torch.float32)
+        )
+        layer.self_attn = lambda positions, hidden_states, **kw: hidden_states * 0.5
+        layer.mlp = lambda hs: hs * 0.25
+        return layer
+
+    # Case 1: mixed FP32 post_attention_layernorm must fall back instead of crashing.
+    layer_mixed = _make_layer(torch.float32, 1e-6)
+    with torch.no_grad():
+        out_mixed, pre_next = layer_mixed(pos, x, None)
+    assert pre_next is None and torch.isfinite(out_mixed).all()
+
+    # Case 2: mismatched eps between post_attention & pre_feedforward must fall back.
+    layer_eps = _make_layer(torch.bfloat16, 1.0)
+    with torch.no_grad():
+        out_eps, _ = layer_eps(pos, x, None)
+        # Sequential reference with eps=1.0 on pre_feedforward_layernorm.
+        h1 = _ref_rmsnorm(x, layer_eps.input_layernorm.weight, 1e-6, False) * 0.5
+        r1 = (
+            _ref_rmsnorm(h1, layer_eps.post_attention_layernorm.weight, 1e-6, False) + x
+        )
+        h2 = (
+            _ref_rmsnorm(r1, layer_eps.pre_feedforward_layernorm.weight, 1.0, False)
+            * 0.25
+        )
+        ref_eps = (
+            _ref_rmsnorm(h2, layer_eps.post_feedforward_layernorm.weight, 1e-6, False)
+            + r1
+        ) * 0.5
+    assert _rel_l2(out_eps, ref_eps) < 1.5e-2
+
+
+def test_r3_p1_3_maybe_bf16_norm_pack_for_qkv_clones_residual(monkeypatch) -> None:
+    """Layer-0 residual=None clones x so inputs_embeds stay intact."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor import parameter as param_mod
+    from vllm.model_executor.layers import linear as lin_mod
+    from vllm.model_executor.layers.layernorm import RMSNorm
+
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    dev = torch.device("cuda")
+    h = 256
+    with set_current_vllm_config(VllmConfig()), torch.device(dev):
+        ln = RMSNorm(h, eps=1e-6, dtype=torch.bfloat16)
+        qkv_proj = lin_mod.QKVParallelLinear(
+            h, 64, 4, 2, bias=False, params_dtype=torch.bfloat16
+        )
+    qkv_proj.weight.data.normal_(0.0, 0.02)
+    qkv_proj.quant_method.process_weights_after_loading(qkv_proj)
+
+    inputs_embeds = torch.randn(8, h, device=dev, dtype=torch.bfloat16)
+    orig = inputs_embeds.clone()
+    res_pack = v100_bf16.maybe_bf16_norm_pack_for_qkv(ln, qkv_proj, inputs_embeds, None)
+    assert res_pack is not None
+    _, residual = res_pack
+    assert residual.data_ptr() != inputs_embeds.data_ptr()
+
+    # Subsequent in-place add_rmsnorm_pack on residual must not mutate inputs_embeds.
+    _ = v100_bf16.add_rmsnorm_pack_bf16(ln, torch.ones_like(inputs_embeds), residual)
+    assert torch.equal(inputs_embeds.view(torch.uint16), orig.view(torch.uint16))
+
+
+@pytest.mark.parametrize("unit_offset", [False, True])
+def test_r3_p2_2_fused_add_rmsnorm_bf16_1pass_2pass_exact_parity(
+    unit_offset: bool,
+) -> None:
+    """fused_add_rmsnorm_fp16 (BF16) 1-pass (H=2560) matches 2-pass (H=5120) & pack."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(1515 + int(unit_offset))
+    # 1.0 + 0.005 rounds to 1.0078125 in BF16 (differs from FP32 1.005).
+    x_2560 = torch.full((4, 2560), 1.0, device=dev, dtype=torch.bfloat16)
+    r_2560 = torch.full((4, 2560), 0.005, device=dev, dtype=torch.bfloat16)
+    w_2560 = (
+        torch.randn(2560, generator=g, device=dev, dtype=torch.bfloat16) * 0.5 + 1.0
+    )
+
+    x1, r1 = x_2560.clone(), r_2560.clone()
+    torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
+        x1, r1, w_2560, 1e-6, unit_offset
+    )
+
+    x2, r2 = x_2560.repeat(1, 2), r_2560.repeat(1, 2)
+    w2 = w_2560.repeat(2)
+    torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(x2, r2, w2, 1e-6, unit_offset)
+    assert torch.equal(x1.view(torch.uint16), x2[:, :2560].view(torch.uint16))
+
+    # Bit-for-bit match vs volta_bf16::core::fused_add_rmsnorm_pack (H=2560 & 5120).
+    for h in (2560, 5120):
+        xr = torch.randn(8, h, generator=g, device=dev, dtype=torch.bfloat16)
+        rr = torch.randn(8, h, generator=g, device=dev, dtype=torch.bfloat16)
+        wr = torch.randn(h, generator=g, device=dev, dtype=torch.bfloat16) * 0.5
+        xa, ra = xr.clone(), rr.clone()
+        torch.ops._attpatt_v100_ops.fused_add_rmsnorm_fp16(
+            xa, ra, wr, 1e-6, unit_offset
+        )
+        rb = rr.clone()
+        y16, ex = torch.ops._attpatt_v100_ops.bf16_add_rmsnorm_pack(
+            xr, rb, wr, 1e-6, unit_offset
+        )
+        xb = torch.ldexp(y16.float(), ex.to(torch.int32).unsqueeze(1)).to(
+            torch.bfloat16
+        )
+        assert torch.equal(ra.view(torch.uint16), rb.view(torch.uint16))
+        assert torch.equal(xa.view(torch.uint16), xb.view(torch.uint16))
+
+
+def test_r3_p2_3_ew_rows_scalar_conflict_and_mlp_guard_order(monkeypatch) -> None:
+    """ew_rows + ew_scalar!=0 raises; ineligible MLP leaves residual untouched."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor import parameter as param_mod
+    from vllm.model_executor.layers import linear as lin_mod
+    from vllm.model_executor.layers.layernorm import RMSNorm
+
+    dev = torch.device("cuda")
+    x = torch.randn(8, 64, device=dev, dtype=torch.bfloat16)
+    x_big = torch.randn(192, 64, device=dev, dtype=torch.bfloat16)
+    w_dn16, ew_dn, _ = _pack_w(
+        torch.randn(64, 64, device=dev, dtype=torch.bfloat16), dev
+    )
+    w_gu16, ew_gu, _ = _pack_w(
+        torch.randn(128, 64, device=dev, dtype=torch.bfloat16), dev
+    )
+    nw = torch.ones(64, device=dev, dtype=torch.bfloat16)
+    x16, ex = torch.ops._attpatt_v100_ops.bf16_rmsnorm_pack(x, nw, 1e-6, False)
+    x16_big, ex_big = torch.ops._attpatt_v100_ops.bf16_rmsnorm_pack(
+        x_big, nw, 1e-6, False
+    )
+    ws = v100_ops.reserve_gemm_workspace(dev)
+    y = torch.empty(8, 64, device=dev, dtype=torch.bfloat16)
+
+    for fn in (
+        lambda: torch.ops._attpatt_v100_ops.bf16_linear_rowcol(
+            x, w_dn16, ew_dn, 1, None, 256
+        ),
+        lambda: torch.ops._attpatt_v100_ops.bf16_linear_rowcol_f32(
+            x, w_dn16, ew_dn, 1, None, 256
+        ),
+        lambda: torch.ops._attpatt_v100_ops.bf16_linear_prepacked(
+            x16, ex, w_dn16, ew_dn, 1, None, 256
+        ),
+        lambda: torch.ops._attpatt_v100_ops.bf16_linear_prepacked(
+            x16_big, ex_big, w_dn16, ew_dn, 1, None, 256
+        ),
+        lambda: torch.ops._attpatt_v100_ops.bf16_gate_up_act_pack(
+            x, None, None, w_gu16, ew_gu, 1, 0, 256
+        ),
+        lambda: torch.ops._attpatt_v100_ops.skinny_gemm_bf16_packed(
+            x, w_dn16, ew_dn, 1, None, ws, y
+        ),
+        lambda: torch.ops._attpatt_v100_ops.skinny_gemm_bf16_prepacked(
+            x16, ex, w_dn16, ew_dn, 1, None, ws, y
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="ew_"):
+            fn()
+
+    # Ineligible MLP (forward hook on gate_up_proj) must leave residual untouched.
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    with set_current_vllm_config(VllmConfig()), torch.device(dev):
+        ln = RMSNorm(64, eps=1e-6, dtype=torch.bfloat16)
+        gu = lin_mod.MergedColumnParallelLinear(
+            64, [64, 64], bias=False, params_dtype=torch.bfloat16
+        )
+        dn = lin_mod.RowParallelLinear(64, 64, bias=False, params_dtype=torch.bfloat16)
+    gu.weight.data.normal_(0.0, 0.02)
+    dn.weight.data.normal_(0.0, 0.02)
+    gu.quant_method.process_weights_after_loading(gu)
+    dn.quant_method.process_weights_after_loading(dn)
+    mlp = nn.Module()
+    mlp.gate_up_proj = gu
+    mlp.down_proj = dn
+    res = torch.randn(8, 64, device=dev, dtype=torch.bfloat16)
+    res_orig = res.clone()
+    h_hook = gu.register_forward_hook(lambda m, inp, out: out)
+    try:
+        out_none = v100_bf16.apply_bf16_norm_pack_mlp(ln, mlp, x, res, act_type=0)
+        assert out_none is None
+        assert torch.equal(res.view(torch.uint16), res_orig.view(torch.uint16))
+    finally:
+        h_hook.remove()

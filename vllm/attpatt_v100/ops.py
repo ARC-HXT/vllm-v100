@@ -256,6 +256,8 @@ _prewarmed_attn_devs: set[int] = set()
 _has_dlm_argmax_conf: bool | None = None
 _has_dlm_masked_lm_head: bool | None = None
 _has_qkv_rope_inplace: bool | None = None
+_has_fused_norm_rope: bool | None = None
+_has_fused_mlp: bool | None = None
 _ORIG_GET_DEV_CAP = torch.cuda.get_device_capability
 _ORIG_CUDA_IS_AVAIL = torch.cuda.is_available
 _cuda_avail_cache: bool | None = None
@@ -1656,13 +1658,16 @@ def sw_prefill_full_enabled(device=None) -> bool:
 
 def fused_norm_rope_enabled(device=None) -> bool:
     """True when SM70 fused RMSNorm / post-add-pre-RMSNorm / QK-Norm+RoPE ops are enabled."""
+    global _has_fused_norm_rope
     if os.environ.get("ATTPATT_V100_FUSED_NORM_ROPE", "1") == "0":
         return False
-    return (
-        is_sm70(device)
-        and available()
-        and hasattr(torch.ops._attpatt_v100_ops, "fused_qkv_norm_rope_fp16")
-    )
+    if not (is_sm70(device) and available()):
+        return False
+    if _has_fused_norm_rope is None:
+        _has_fused_norm_rope = hasattr(
+            torch.ops._attpatt_v100_ops, "fused_qkv_norm_rope_fp16"
+        )
+    return _has_fused_norm_rope
 
 
 def fused_act_and_mul_enabled(device=None) -> bool:
@@ -1678,15 +1683,18 @@ def fused_act_and_mul_enabled(device=None) -> bool:
 
 def fused_mlp_enabled(device=None) -> bool:
     """True when SM70 fused GateUp+Act+Mul (M=1..inf) op is enabled."""
+    global _has_fused_mlp
     if os.environ.get("ATTPATT_V100_FUSED_MLP", "1") == "0":
         return False
     if os.environ.get("ATTPATT_V100_SKINNY_GEMM") == "0":
         return False
-    return (
-        is_sm70(device)
-        and available()
-        and hasattr(torch.ops._attpatt_v100_ops, "fused_gate_up_act_mul_fp16")
-    )
+    if not (is_sm70(device) and available()):
+        return False
+    if _has_fused_mlp is None:
+        _has_fused_mlp = hasattr(
+            torch.ops._attpatt_v100_ops, "fused_gate_up_act_mul_fp16"
+        )
+    return _has_fused_mlp
 
 
 def fused_ple_enabled(device=None) -> bool:

@@ -137,15 +137,22 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
 
 
 _SM70_QKRG_CACHE: dict[int, bool] = {}
+_V100_BF16_MOD = None
+_V100_IS_16B_ALIGNED = None
 
 
 def _sm70_qkrg_available(device: torch.device) -> bool:
+    global _V100_BF16_MOD, _V100_IS_16B_ALIGNED
     idx = device.index if device.index is not None else torch.cuda.current_device()
     cached = _SM70_QKRG_CACHE.get(idx)
     if cached is None:
+        from vllm.attpatt_v100 import bf16 as _v100_bf16
         from vllm.attpatt_v100 import ops as _v100_ops
 
         cached = _v100_ops.fused_qk_rmsnorm_rope_gate_enabled(device)
+        if cached:
+            _V100_BF16_MOD = _v100_bf16
+            _V100_IS_16B_ALIGNED = _v100_ops.is_16b_aligned
         _SM70_QKRG_CACHE[idx] = cached
     return cached
 
@@ -206,7 +213,9 @@ def fused_qk_rmsnorm_rope_gate(
         and k.stride(0) % 8 == 0
         and q_weight.is_contiguous()
         and k_weight.is_contiguous()
+        and cos_sin_cache.ndim == 2
         and cos_sin_cache.stride(-1) == 1
+        and cos_sin_cache.stride(0) % 8 == 0
         and cos_sin_cache.dtype in (q_gate.dtype, torch.float32)
         and positions.dtype in (torch.int32, torch.int64)
         and (
@@ -218,43 +227,41 @@ def fused_qk_rmsnorm_rope_gate(
             )
         )
         and _sm70_qkrg_available(q_gate.device)
+        and _V100_BF16_MOD is not None
+        and _V100_IS_16B_ALIGNED is not None
+        and _V100_BF16_MOD.sm70_low_prec_dtype_ok(q_gate.dtype)
+        and _V100_IS_16B_ALIGNED(q_gate)
+        and _V100_IS_16B_ALIGNED(k)
+        and _V100_IS_16B_ALIGNED(q_weight)
+        and _V100_IS_16B_ALIGNED(k_weight)
+        and _V100_IS_16B_ALIGNED(cos_sin_cache)
     ):
-        from vllm.attpatt_v100 import bf16 as _v100_bf16
-        from vllm.attpatt_v100.ops import is_16b_aligned as _is_16b_aligned
-
-        if (
-            _v100_bf16.sm70_low_prec_dtype_ok(q_gate.dtype)
-            and _is_16b_aligned(q_gate)
-            and _is_16b_aligned(k)
-            and _is_16b_aligned(q_weight)
-            and _is_16b_aligned(k_weight)
-        ):
-            mh = (
-                mrope_section[1]
-                if (positions.ndim == 2 and mrope_section is not None)
-                else 0
-            )
-            mw = (
-                mrope_section[2]
-                if (positions.ndim == 2 and mrope_section is not None)
-                else 0
-            )
-            return torch.ops._attpatt_v100_ops.fused_qk_rmsnorm_rope_gate_fp16(
-                q_gate,
-                k,
-                q_weight,
-                k_weight,
-                cos_sin_cache,
-                positions,
-                float(eps),
-                int(num_q_heads),
-                int(num_kv_heads),
-                int(head_dim),
-                int(rotary_dim),
-                float(norm_beta),
-                int(mh),
-                int(mw),
-            )
+        mh = (
+            mrope_section[1]
+            if (positions.ndim == 2 and mrope_section is not None)
+            else 0
+        )
+        mw = (
+            mrope_section[2]
+            if (positions.ndim == 2 and mrope_section is not None)
+            else 0
+        )
+        return torch.ops._attpatt_v100_ops.fused_qk_rmsnorm_rope_gate_fp16(
+            q_gate,
+            k,
+            q_weight,
+            k_weight,
+            cos_sin_cache,
+            positions,
+            float(eps),
+            int(num_q_heads),
+            int(num_kv_heads),
+            int(head_dim),
+            int(rotary_dim),
+            float(norm_beta),
+            int(mh),
+            int(mw),
+        )
     if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
         raise ValueError(
             f"rotary_dim must be a positive even integer <= head_dim, "

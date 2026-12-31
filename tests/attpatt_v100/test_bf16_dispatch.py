@@ -559,3 +559,61 @@ def test_r3b_low_prec_hook_gate_and_prepacked_tp_allreduce(monkeypatch) -> None:
         )
         is None
     )
+
+
+def test_r3_bf16_qkv_clone_and_mlp_guard_order_cpu(monkeypatch) -> None:
+    """CPU check: maybe_bf16_norm_pack_for_qkv clones x; MLP checks guards first."""
+    from vllm.attpatt_v100 import bf16 as v100_bf16
+    from vllm.model_executor import parameter as param_mod
+    from vllm.model_executor.layers import linear as lin_mod
+
+    _enable_v100_bf16(monkeypatch, enabled=True)
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    qkv = lin_mod.QKVParallelLinear(
+        16, 8, 2, 1, bias=False, params_dtype=torch.bfloat16
+    )
+    qkv.register_parameter(
+        "weight_packed", nn.Parameter(torch.zeros(32, 16, dtype=torch.float16), False)
+    )
+    qkv.register_buffer("weight_exp", torch.zeros(1, dtype=torch.int16))
+    x = torch.randn(4, 16, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        v100_bf16,
+        "rmsnorm_pack_bf16",
+        lambda ln, inp, unit_offset=False: (
+            torch.zeros(4, 16, dtype=torch.float16),
+            torch.zeros(4, dtype=torch.int16),
+        ),
+    )
+    res_pack = v100_bf16.maybe_bf16_norm_pack_for_qkv(object(), qkv, x, None)
+    assert res_pack is not None
+    _, residual = res_pack
+    assert residual.data_ptr() != x.data_ptr()
+    assert torch.equal(residual.view(torch.uint16), x.view(torch.uint16))
+
+    # Forward hook on qkv_proj must return None.
+    h_qkv = qkv.register_forward_hook(lambda m, i, o: o)
+    try:
+        assert v100_bf16.maybe_bf16_norm_pack_for_qkv(object(), qkv, x, None) is None
+    finally:
+        h_qkv.remove()
+
+    # apply_bf16_norm_pack_mlp must NOT call add_rmsnorm_pack_bf16 if disabled.
+    called = []
+    monkeypatch.setattr(
+        v100_bf16,
+        "add_rmsnorm_pack_bf16",
+        lambda *a, **kw: (called.append(True), None)[1],
+    )
+    monkeypatch.setenv("ATTPATT_V100_BF16", "0")
+    assert (
+        v100_bf16.apply_bf16_norm_pack_mlp(
+            object(), SimpleNamespace(), x, x.clone(), act_type=0
+        )
+        is None
+    )
+    assert called == []

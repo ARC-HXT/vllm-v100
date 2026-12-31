@@ -218,13 +218,19 @@ __global__ void __launch_bounds__(256, 4) fused_add_rmsnorm_vec8_kernel(
         for (int e = 0; e < 4; ++e) {
           const float2 xf = nr_u32_to_f2<IS_BF16>(xu[e]);
           const float2 rf = nr_u32_to_f2<IS_BF16>(ru[e]);
-          const float sx = xf.x + rf.x;
-          const float sy = xf.y + rf.y;
+          float sx = xf.x + rf.x;
+          float sy = xf.y + rf.y;
+          const uint32_t rp = nr_f2_to_u32<IS_BF16>(sx, sy);
+          rpu[e] = rp;
+          if constexpr (IS_BF16) {
+            const float2 sr = nr_u32_to_f2<true>(rp);
+            sx = sr.x;
+            sy = sr.y;
+          }
           sf[it][2 * e] = sx;
           sf[it][2 * e + 1] = sy;
           ss = fmaf(sx, sx, ss);
           ss = fmaf(sy, sy, ss);
-          rpu[e] = nr_f2_to_u32<IS_BF16>(sx, sy);
         }
         rr[vc] = rpack;
       }
@@ -263,11 +269,17 @@ __global__ void __launch_bounds__(256, 4) fused_add_rmsnorm_vec8_kernel(
     for (int e = 0; e < 4; ++e) {
       const float2 xf = nr_u32_to_f2<IS_BF16>(xu[e]);
       const float2 rf = nr_u32_to_f2<IS_BF16>(ru[e]);
-      const float sx = xf.x + rf.x;
-      const float sy = xf.y + rf.y;
+      float sx = xf.x + rf.x;
+      float sy = xf.y + rf.y;
+      const uint32_t rp = nr_f2_to_u32<IS_BF16>(sx, sy);
+      rpu[e] = rp;
+      if constexpr (IS_BF16) {
+        const float2 sr = nr_u32_to_f2<true>(rp);
+        sx = sr.x;
+        sy = sr.y;
+      }
       ss = fmaf(sx, sx, ss);
       ss = fmaf(sy, sy, ss);
-      rpu[e] = nr_f2_to_u32<IS_BF16>(sx, sy);
     }
     rr[vc] = rpack;
   }
@@ -1920,6 +1932,18 @@ void fused_qkv_norm_rope_fp16(
   const int32_t Hv = (has_v_norm && Hk > 0) ? Hk : 0;
   TORCH_CHECK((qkv.stride(0) & 7) == 0 && is_aligned16(qkv.data_ptr()),
               "fused_qkv_norm_rope_fp16 requires qkv stride(0) divisible by 8 and 16-byte aligned pointer");
+  TORCH_CHECK(is_aligned16(cos_sin_cache.data_ptr()),
+              "fused_qkv_norm_rope_fp16 requires 16-byte aligned cos_sin_cache pointer");
+  const bool use_vec_cs =
+      is_neox &&
+      ((head_dim == 128 && (rotary_dim == 128 || rotary_dim == 64)) ||
+       (head_dim == 256 && (rotary_dim == 256 || rotary_dim == 128 || rotary_dim == 64)) ||
+       (head_dim == 512 &&
+        (rotary_dim == 512 || rotary_dim == 256 || rotary_dim == 128 || rotary_dim == 64)));
+  if (use_vec_cs && cos_sin_cache.dim() >= 2) {
+    TORCH_CHECK((cos_sin_cache.stride(0) & 7) == 0,
+                "fused_qkv_norm_rope_fp16 requires cos_sin_cache stride(0) divisible by 8");
+  }
 
   const bool has_qw = q_w.has_value() && q_w.value().defined();
   const bool has_kw = k_w.has_value() && k_w.value().defined();
@@ -1927,11 +1951,15 @@ void fused_qkv_norm_rope_fp16(
     const auto& qw = q_w.value();
     TORCH_CHECK(qw.is_cuda() && qw.device() == dev && qw.dtype() == qkv.dtype() &&
                 qw.is_contiguous() && qw.numel() == head_dim);
+    TORCH_CHECK(is_aligned16(qw.data_ptr()),
+                "fused_qkv_norm_rope_fp16 requires 16-byte aligned q_w pointer");
   }
   if (has_kw) {
     const auto& kw = k_w.value();
     TORCH_CHECK(kw.is_cuda() && kw.device() == dev && kw.dtype() == qkv.dtype() &&
                 kw.is_contiguous() && kw.numel() == head_dim);
+    TORCH_CHECK(is_aligned16(kw.data_ptr()),
+                "fused_qkv_norm_rope_fp16 requires 16-byte aligned k_w pointer");
   } else {
     TORCH_CHECK(Hk == 0 || !has_qw,
                 "fused_qkv_norm_rope_fp16 requires k_w when kv_size > 0 and q_w is provided");
@@ -2300,8 +2328,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qk_rmsnorm_rope_gate_fp16(
               q_gate.size(1) == num_q_heads * 2 * head_dim &&
               k.size(1) == num_kv_heads * head_dim);
   TORCH_CHECK((q_gate.stride(0) & 7) == 0 && (k.stride(0) & 7) == 0);
+  TORCH_CHECK(cos_sin_cache.dim() == 2 && (cos_sin_cache.stride(0) & 7) == 0,
+              "fused_qk_rmsnorm_rope_gate_fp16 requires 2D cos_sin_cache with stride(0) divisible by 8");
   TORCH_CHECK(is_aligned16(q_gate.data_ptr()) && is_aligned16(k.data_ptr()) &&
-              is_aligned16(q_weight.data_ptr()) && is_aligned16(k_weight.data_ptr()),
+              is_aligned16(q_weight.data_ptr()) && is_aligned16(k_weight.data_ptr()) &&
+              is_aligned16(cos_sin_cache.data_ptr()),
               "fused_qk_rmsnorm_rope_gate_fp16 requires 16-byte aligned pointers");
 
   const int32_t M = static_cast<int32_t>(q_gate.size(0));

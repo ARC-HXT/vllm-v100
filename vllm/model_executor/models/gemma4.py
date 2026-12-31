@@ -88,6 +88,21 @@ from .utils import (
 logger = init_logger(__name__)
 
 
+def _v100_norm_ok(ln: RMSNorm | None, ref: torch.Tensor) -> bool:
+    if ln is None or type(ln) is not RMSNorm:
+        return False
+    if ln._forward_hooks or ln._forward_pre_hooks:
+        return False
+    w = getattr(ln, "weight", None)
+    return (
+        isinstance(w, torch.Tensor)
+        and w.device == ref.device
+        and w.dtype == ref.dtype
+        and w.is_contiguous()
+        and _v100_is_16b_aligned(w)
+    )
+
+
 def _gemma4_layer_weights_mapper(config) -> WeightsMapper:
     """Stack each decoder layer's projections the way its modules are built.
 
@@ -622,7 +637,14 @@ class Gemma4Attention(nn.Module):
                 and self.rotary_emb.cos_sin_cache.device == q.device
                 and self.rotary_emb.cos_sin_cache.is_contiguous()
                 and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, q.dtype)
+                and (
+                    self.rotary_emb.cos_sin_cache.ndim < 2
+                    or self.rotary_emb.cos_sin_cache.stride(0) % 8 == 0
+                    or not self.rotary_emb.is_neox_style
+                )
                 and _v100_is_16b_aligned(q)
+                and _v100_is_16b_aligned(self.q_norm.weight)
+                and _v100_is_16b_aligned(self.rotary_emb.cos_sin_cache)
             ):
                 torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
                     q,
@@ -671,7 +693,15 @@ class Gemma4Attention(nn.Module):
                 and self.rotary_emb.cos_sin_cache.device == qkv.device
                 and self.rotary_emb.cos_sin_cache.is_contiguous()
                 and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, qkv.dtype)
+                and (
+                    self.rotary_emb.cos_sin_cache.ndim < 2
+                    or self.rotary_emb.cos_sin_cache.stride(0) % 8 == 0
+                    or not self.rotary_emb.is_neox_style
+                )
                 and _v100_is_16b_aligned(qkv)
+                and _v100_is_16b_aligned(self.q_norm.weight)
+                and _v100_is_16b_aligned(self.k_norm.weight)
+                and _v100_is_16b_aligned(self.rotary_emb.cos_sin_cache)
             ):
                 torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
                     qkv,
@@ -895,9 +925,17 @@ class Gemma4DecoderLayer(nn.Module):
             and _v100_bf16.sm70_low_prec_dtype_ok(residual.dtype)
             and residual.ndim == 2
             and residual.is_contiguous()
-            and self.input_layernorm.weight.dtype == residual.dtype
-            and self.layer_scalar.dtype in (residual.dtype, torch.float32)
             and _v100_is_16b_aligned(residual)
+            and _v100_norm_ok(self.input_layernorm, residual)
+            and _v100_norm_ok(self.post_attention_layernorm, residual)
+            and _v100_norm_ok(self.pre_feedforward_layernorm, residual)
+            and _v100_norm_ok(self.post_feedforward_layernorm, residual)
+            and self.post_attention_layernorm.variance_epsilon
+            == self.pre_feedforward_layernorm.variance_epsilon
+            and self.layer_scalar.is_cuda
+            and self.layer_scalar.device == residual.device
+            and self.layer_scalar.is_contiguous()
+            and self.layer_scalar.dtype in (residual.dtype, torch.float32)
         )
 
         if pre_normed_hidden is not None:
@@ -993,9 +1031,21 @@ class Gemma4DecoderLayer(nn.Module):
                 gate = torch.nn.functional.gelu(gate, approximate="tanh")
                 gated_per_layer = gate * per_layer_input
             per_layer_contribution = self.per_layer_projection(gated_per_layer)
-            if (
+            use_sm70_ple_norm = (
                 use_sm70_norm
-                and next_input_layernorm is not None
+                and _v100_norm_ok(self.post_per_layer_input_norm, hidden_states)
+                and per_layer_contribution.is_cuda
+                and per_layer_contribution.device == hidden_states.device
+                and per_layer_contribution.dtype == hidden_states.dtype
+                and per_layer_contribution.ndim == 2
+                and per_layer_contribution.stride(1) == 1
+                and per_layer_contribution.stride(0) % 8 == 0
+                and _v100_is_16b_aligned(per_layer_contribution)
+                and _v100_is_16b_aligned(hidden_states)
+            )
+            if (
+                use_sm70_ple_norm
+                and _v100_norm_ok(next_input_layernorm, hidden_states)
                 and next_input_layernorm.variance_epsilon
                 == self.post_per_layer_input_norm.variance_epsilon
             ):
@@ -1011,7 +1061,7 @@ class Gemma4DecoderLayer(nn.Module):
                     )
                 )
                 return hidden_states, next_pre_normed
-            elif use_sm70_norm:
+            elif use_sm70_ple_norm:
                 hidden_states = (
                     torch.ops._attpatt_v100_ops.fused_post_add_scale_rmsnorm_fp16(
                         per_layer_contribution,
