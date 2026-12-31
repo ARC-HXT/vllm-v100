@@ -187,7 +187,9 @@ def get_skinny_gemm_workspace(device, m: int, n: int, k: int) -> torch.Tensor | 
 
 def clear_caches() -> None:
     """Clear all BF16 scratch caches (safe outside CUDA graph capture)."""
+    global _c_moe_decode_bf16_packed
     _bf16_scratch.clear_caches()
+    _c_moe_decode_bf16_packed = None
 
 
 def is_16b_aligned(t: torch.Tensor) -> bool:
@@ -252,6 +254,7 @@ _has_bidir_attn_d128: bool | None = None
 _has_sw_prefill_bf16: bool | None = None
 _has_bidir_attn_d128_bf16: bool | None = None
 _has_moe_decode_bf16: bool | None = None
+_c_moe_decode_bf16_packed = None
 _prewarmed_attn_devs: set[int] = set()
 _has_dlm_argmax_conf: bool | None = None
 _has_dlm_masked_lm_head: bool | None = None
@@ -609,6 +612,11 @@ def decode_attn_scratch_floats(max_rows: int, num_q_heads: int, head_dim: int, n
 # ---------------------------------------------------------------------------
 
 def _dev_idx(device) -> int:
+    if isinstance(device, torch.device):
+        idx = device.index
+        return idx if idx is not None else torch.cuda.current_device()
+    if isinstance(device, int):
+        return device
     d = torch.device(device)
     return d.index if d.index is not None else torch.cuda.current_device()
 
@@ -732,10 +740,13 @@ def moe_decode_bf16(
     ew2_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """SM70 native BF16 fused MoE (Regimes 1-3, TP & EP, silu & gelu_tanh)."""
+    global _c_moe_decode_bf16_packed
     if _loaded is None:
         available()
     dev = x.device
-    ensure_prewarmed(dev)
+    dev_idx = dev.index
+    if dev_idx is None or dev_idx not in _prewarmed_attn_devs:
+        ensure_prewarmed(dev)
 
     if activation == "silu":
         act_type = 0
@@ -815,8 +826,10 @@ def moe_decode_bf16(
 
     out_stor = out.untyped_storage().data_ptr()
     regime1 = num_tokens == 1 or (num_tokens <= 4 and num_experts >= 32)
-    need_inter = num_tokens * topk * n_inter
-    need_cache3 = num_tokens * topk * k
+    mt = num_tokens * topk
+    need_inter = mt * n_inter
+    need_cache3 = mt * k
+    compiling = torch.compiler.is_compiling()
 
     # Regime 1 reads inter and writes out concurrently in w2_sum and never touches
     # cache3. Redirect aliased workspace13 -> workspace2 (cache3) when possible.
@@ -829,7 +842,7 @@ def moe_decode_bf16(
             cache3 is not None
             and cache3.dtype == torch.bfloat16
             and cache3.is_contiguous()
-            and is_16b_aligned(cache3)
+            and (compiling or (cache3.data_ptr() & 15) == 0)
             and cache3.numel() >= need_inter
             and cache3.untyped_storage().data_ptr() != out_stor
         ):
@@ -842,37 +855,43 @@ def moe_decode_bf16(
         or inter.numel() < need_inter
         or inter.dtype != torch.bfloat16
         or not inter.is_contiguous()
-        or not is_16b_aligned(inter)
+        or (not compiling and (inter.data_ptr() & 15) != 0)
     ):
-        inter = torch.empty(
-            (num_tokens * topk, n_inter), dtype=torch.bfloat16, device=dev
-        )
-    else:
-        inter = inter.view(-1)[:need_inter].view(num_tokens * topk, n_inter)
+        inter = torch.empty((mt, n_inter), dtype=torch.bfloat16, device=dev)
+    elif inter.shape != (mt, n_inter):
+        inter = inter.view(-1)[:need_inter].view(mt, n_inter)
 
-    inter_stor = inter.untyped_storage().data_ptr()
-    if (
-        cache3 is None
-        or cache3.numel() < need_cache3
-        or cache3.dtype != torch.bfloat16
-        or not cache3.is_contiguous()
-        or not is_16b_aligned(cache3)
-        or (not regime1 and cache3.untyped_storage().data_ptr() == out_stor)
-        or (not regime1 and cache3.untyped_storage().data_ptr() == inter_stor)
-    ):
-        if regime1:
+    if regime1:
+        if (
+            cache3 is None
+            or cache3.dtype != torch.bfloat16
+            or not cache3.is_contiguous()
+            or cache3.numel() < 1
+        ):
             cache3 = torch.empty((1,), dtype=torch.bfloat16, device=dev)
-        else:
-            cache3 = torch.empty(
-                (num_tokens * topk, k), dtype=torch.bfloat16, device=dev
-            )
     else:
-        cache3 = cache3.view(-1)[:need_cache3].view(num_tokens * topk, k)
+        inter_stor = inter.untyped_storage().data_ptr()
+        if (
+            cache3 is None
+            or cache3.numel() < need_cache3
+            or cache3.dtype != torch.bfloat16
+            or not cache3.is_contiguous()
+            or (not compiling and (cache3.data_ptr() & 15) != 0)
+            or cache3.untyped_storage().data_ptr() == out_stor
+            or cache3.untyped_storage().data_ptr() == inter_stor
+        ):
+            cache3 = torch.empty((mt, k), dtype=torch.bfloat16, device=dev)
+        elif cache3.shape != (mt, k):
+            cache3 = cache3.view(-1)[:need_cache3].view(mt, k)
 
     scratch, x16_ws, ex_ws, ei_ws = _bf16_scratch.get_moe(
         dev, num_tokens, k, topk, num_experts, regime1
     )
-    return torch.ops._attpatt_v100_ops.moe_decode_bf16_packed(
+    fn = _c_moe_decode_bf16_packed
+    if fn is None:
+        fn = torch.ops._attpatt_v100_ops.moe_decode_bf16_packed
+        _c_moe_decode_bf16_packed = fn
+    return fn(
         x,
         w1,
         w2,

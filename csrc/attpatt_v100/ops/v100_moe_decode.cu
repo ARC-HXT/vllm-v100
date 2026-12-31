@@ -133,9 +133,17 @@ __device__ __forceinline__ void moe_st_cs_h2(half2* p, half2 v) {
   asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(p), "r"(u) : "memory");
 }
 
-__device__ __forceinline__ void moe_st_cs_b2(__nv_bfloat162* p, __nv_bfloat162 v) {
-  uint32_t u;
-  std::memcpy(&u, &v, sizeof(u));
+__device__ __forceinline__ uint32_t moe_f32x2_to_bf16x2_rn(float a, float b) {
+  const uint32_t ua = __float_as_uint(a);
+  const uint32_t ub = __float_as_uint(b);
+  const uint32_t ra = ua + 0x7FFFu + ((ua >> 16) & 1u);
+  const uint32_t rb = ub + 0x7FFFu + ((ub >> 16) & 1u);
+  const uint32_t ha = (a == a) ? ra : 0x7FC00000u;
+  const uint32_t hb = (b == b) ? rb : 0x7FC00000u;
+  return __byte_perm(ha, hb, 0x7632u);
+}
+
+__device__ __forceinline__ void moe_st_cs_b2(__nv_bfloat162* p, uint32_t u) {
   asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(p), "r"(u) : "memory");
 }
 
@@ -191,7 +199,7 @@ __device__ __forceinline__ void moe_st_cs_pair(void* base, int64_t elem_off, flo
   if constexpr (IS_BF16) {
     moe_st_cs_b2(
         reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(base) + elem_off),
-        __floats2bfloat162_rn(v0, v1));
+        moe_f32x2_to_bf16x2_rn(v0, v1));
   } else {
     moe_st_cs_h2(
         reinterpret_cast<half2*>(reinterpret_cast<half*>(base) + elem_off),
@@ -199,12 +207,157 @@ __device__ __forceinline__ void moe_st_cs_pair(void* base, int64_t elem_off, flo
   }
 }
 
-template <bool IS_BF16>
-__device__ __forceinline__ float moe_maybe_ldexp(float v, int e) {
-  if constexpr (IS_BF16) {
-    return bf16_ldexp_3step(v, e);
-  } else {
-    return v;
+// Fast 1-pass activation quantization for x[M, K] (K <= 4096, 16B aligned).
+// Reuses volta_bf16::core numerical primitives directly while avoiding 2-pass global reads.
+template <int THREADS, int CACHE_VECS>
+__global__ void __launch_bounds__(THREADS) moe_quantize_x_1pass_kernel(
+    const uint4* __restrict__ x,
+    uint4* __restrict__ y,
+    int16_t* __restrict__ ex_out,
+    int32_t M,
+    int32_t K8) {
+  const int32_t row = blockIdx.x;
+  if (row >= M) return;
+  const uint4* xr = x + static_cast<int64_t>(row) * K8;
+  uint4* yr = y + static_cast<int64_t>(row) * K8;
+  const int tid = threadIdx.x;
+
+  uint4 r[CACHE_VECS];
+  float amax = 0.0f;
+#pragma unroll
+  for (int c = 0; c < CACHE_VECS; ++c) {
+    const int idx = tid + c * THREADS;
+    if (idx < K8) {
+      r[c] = __ldg(xr + idx);
+      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].x);
+      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].y);
+      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].z);
+      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].w);
+    }
+  }
+
+  amax = volta_bf16::core::warp_max_f32(amax);
+  if constexpr (THREADS > 32) {
+    constexpr int NWARPS = THREADS / 32;
+    __shared__ float smem[NWARPS];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) smem[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+      float v = (lane < NWARPS) ? smem[lane] : 0.0f;
+#pragma unroll
+      for (int off = NWARPS >> 1; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+      }
+      if (lane == 0) smem[0] = v;
+    }
+    __syncthreads();
+    amax = smem[0];
+  }
+
+  const int e_inv = volta_bf16::core::compute_scale_exp(
+      amax, volta_bf16::core::kDefaultTargetExp);
+  if (tid == 0) {
+    ex_out[row] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+  const bool fast_s = static_cast<uint32_t>(shift + 126) <= 252u;
+  const float s_fast = fast_s ? volta_bf16::core::bf16_pow2_f32(shift) : 1.0f;
+
+#pragma unroll
+  for (int c = 0; c < CACHE_VECS; ++c) {
+    const int idx = tid + c * THREADS;
+    if (idx < K8) {
+      if (fast_s) {
+        yr[idx] = volta_bf16::core::bf16_u4_scale_single_mul(r[c], s_fast);
+      } else {
+        uint4 out_v;
+        out_v.x = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].x, shift);
+        out_v.y = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].y, shift);
+        out_v.z = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].z, shift);
+        out_v.w = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].w, shift);
+        yr[idx] = out_v;
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ float moe_fast_ldexp_bf16(float v, int e) {
+  if (static_cast<uint32_t>(e + 126) <= 252u) {
+    return v * volta_bf16::core::bf16_pow2_f32(e);
+  }
+  return bf16_ldexp_3step(v, e);
+}
+
+// Fast subwarp/warp Stage 1.5 in-place BF16 -> FP16 quantization for N <= 1024.
+// Reuses volta_bf16::core numerical primitives directly while packing 8-16 rows
+// per 256-thread CTA (zero __syncthreads(), zero SMEM, Volta ITS-safe mask).
+template <int SUBWARP, int VECS_PER_LANE>
+__global__ void __launch_bounds__(256) moe_quantize_inter_subwarp_kernel(
+    uint4* __restrict__ buf,
+    int16_t* __restrict__ e_inv_out,
+    int64_t max_rows,
+    int32_t N8,
+    const int32_t* __restrict__ active_rows_ptr) {
+  static_assert(SUBWARP == 16 || SUBWARP == 32);
+  constexpr int ROWS_PER_CTA = 256 / SUBWARP;
+  const int sub_id = threadIdx.x / SUBWARP;
+  const int slane = threadIdx.x & (SUBWARP - 1);
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * ROWS_PER_CTA + sub_id;
+  if (row >= max_rows) return;
+  if (active_rows_ptr != nullptr &&
+      row >= static_cast<int64_t>(__ldg(active_rows_ptr))) {
+    return;
+  }
+
+  uint4* row_ptr = buf + row * static_cast<int64_t>(N8);
+  uint4 r[VECS_PER_LANE];
+  float amax = 0.0f;
+#pragma unroll
+  for (int c = 0; c < VECS_PER_LANE; ++c) {
+    const int idx = slane + c * SUBWARP;
+    if (idx < N8) {
+      r[c] = row_ptr[idx];
+      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].x);
+      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].y);
+      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].z);
+      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].w);
+    }
+  }
+
+  const uint32_t mask = (SUBWARP == 16)
+                            ? ((sub_id & 1) ? 0xFFFF0000u : 0x0000FFFFu)
+                            : 0xFFFFFFFFu;
+#pragma unroll
+  for (int off = SUBWARP >> 1; off > 0; off >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(mask, amax, off, SUBWARP));
+  }
+
+  const int e_inv = volta_bf16::core::compute_scale_exp(
+      amax, volta_bf16::core::kDefaultTargetExp);
+  if (slane == 0) {
+    e_inv_out[row] = static_cast<int16_t>(e_inv);
+  }
+  const int shift = -e_inv;
+  const bool fast_s = static_cast<uint32_t>(shift + 126) <= 252u;
+  const float s_fast = fast_s ? volta_bf16::core::bf16_pow2_f32(shift) : 1.0f;
+
+#pragma unroll
+  for (int c = 0; c < VECS_PER_LANE; ++c) {
+    const int idx = slane + c * SUBWARP;
+    if (idx < N8) {
+      if (fast_s) {
+        row_ptr[idx] = volta_bf16::core::bf16_u4_scale_single_mul(r[c], s_fast);
+      } else {
+        uint4 out_v;
+        out_v.x = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].x, shift);
+        out_v.y = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].y, shift);
+        out_v.z = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].z, shift);
+        out_v.w = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].w, shift);
+        row_ptr[idx] = out_v;
+      }
+    }
   }
 }
 
@@ -306,8 +459,8 @@ __global__ void __launch_bounds__(128, 8) moe_smallm_w1_silu_kernel(
       const int ew_g = moe_load_ew(ew1_rows, ew1_exp, e, 2LL * N, nr);
       const int ew_u =
           (ew1_rows != nullptr) ? moe_load_ew(ew1_rows, ew1_exp, e, 2LL * N, nr + N) : ew_g;
-      g = bf16_ldexp_3step(g, ew_g);
-      u = bf16_ldexp_3step(u, ew_u);
+      g = moe_fast_ldexp_bf16(g, ew_g);
+      u = moe_fast_ldexp_bf16(u, ew_u);
     }
     moe_store_elem<IS_BF16>(
         inter_v, static_cast<int64_t>(pair) * N + nr, moe_act_mul<ACT_TYPE>(g, u));
@@ -347,7 +500,7 @@ __global__ void __launch_bounds__(128, 8) moe_smallm_w2_sum_kernel(
     if constexpr (IS_BF16) {
       dot = halfwarp_reduce_sum_masked(dot, half_id);
       if (hlane == 0) {
-        acc = fmaf(tw, bf16_ldexp_3step(dot, moe_load_ew(ew2_rows, ew2_exp, e, K, kr)), acc);
+        acc = fmaf(tw, moe_fast_ldexp_bf16(dot, moe_load_ew(ew2_rows, ew2_exp, e, K, kr)), acc);
       }
     } else {
       acc = fmaf(tw, dot, acc);
@@ -849,8 +1002,8 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, 4) moe_w1_silu_nosync_kernel(
         if (lane == 0) {
           if constexpr (IS_BF16) {
             const int ex_m = static_cast<int>(__ldg(ex + toks[m]));
-            g = bf16_ldexp_3step(g, ex_m + ew_g);
-            u = bf16_ldexp_3step(u, ex_m + ew_u);
+            g = moe_fast_ldexp_bf16(g, ex_m + ew_g);
+            u = moe_fast_ldexp_bf16(u, ex_m + ew_u);
           }
           moe_store_elem<IS_BF16>(
               inter_v, static_cast<int64_t>(p_start + c0 + m) * N + nr,
@@ -969,7 +1122,8 @@ __global__ void __launch_bounds__(NHW * 16, 6) moe_w2_coalesced_kernel(
         if (m < cur_tc) {
           const float val = halfwarp_reduce_sum(acc[r][m]);
           if (hlane == 0) {
-            const float v = moe_maybe_ldexp<IS_BF16>(val, ei_m[m] + ew2_r[r]) * tws[m];
+            const float v =
+                (IS_BF16 ? moe_fast_ldexp_bf16(val, ei_m[m] + ew2_r[r]) : val) * tws[m];
             s_out[m][local_k] = moe_float_to_u16<IS_BF16>(v);
           }
         }
@@ -1170,19 +1324,19 @@ __global__ void __launch_bounds__(256, 2) moe_v6_w13_small_bk128_kernel(
       moe_st_cs_pair<IS_BF16>(
           inter_v, off,
           moe_act_mul<ACT_TYPE>(
-              moe_maybe_ldexp<IS_BF16>(acc_g[g0], ex_r + ewg0),
-              moe_maybe_ldexp<IS_BF16>(acc_u[g0], ex_r + ewu0)),
+              IS_BF16 ? moe_fast_ldexp_bf16(acc_g[g0], ex_r + ewg0) : acc_g[g0],
+              IS_BF16 ? moe_fast_ldexp_bf16(acc_u[g0], ex_r + ewu0) : acc_u[g0]),
           moe_act_mul<ACT_TYPE>(
-              moe_maybe_ldexp<IS_BF16>(acc_g[g1], ex_r + ewg1),
-              moe_maybe_ldexp<IS_BF16>(acc_u[g1], ex_r + ewu1)));
+              IS_BF16 ? moe_fast_ldexp_bf16(acc_g[g1], ex_r + ewg1) : acc_g[g1],
+              IS_BF16 ? moe_fast_ldexp_bf16(acc_u[g1], ex_r + ewu1) : acc_u[g1]));
       moe_st_cs_pair<IS_BF16>(
           inter_v, off + 4,
           moe_act_mul<ACT_TYPE>(
-              moe_maybe_ldexp<IS_BF16>(acc_g[g4], ex_r + ewg4),
-              moe_maybe_ldexp<IS_BF16>(acc_u[g4], ex_r + ewu4)),
+              IS_BF16 ? moe_fast_ldexp_bf16(acc_g[g4], ex_r + ewg4) : acc_g[g4],
+              IS_BF16 ? moe_fast_ldexp_bf16(acc_u[g4], ex_r + ewu4) : acc_u[g4]),
           moe_act_mul<ACT_TYPE>(
-              moe_maybe_ldexp<IS_BF16>(acc_g[g5], ex_r + ewg5),
-              moe_maybe_ldexp<IS_BF16>(acc_u[g5], ex_r + ewu5)));
+              IS_BF16 ? moe_fast_ldexp_bf16(acc_g[g5], ex_r + ewg5) : acc_g[g5],
+              IS_BF16 ? moe_fast_ldexp_bf16(acc_u[g5], ex_r + ewu5) : acc_u[g5]));
     };
     const int rr0 = wm * 16 + r_d;
     store_row(rr0, 0, 1, 4, 5);
@@ -1358,22 +1512,22 @@ __global__ void __launch_bounds__(256, 2) moe_v6_w2_small_bk128_kernel(
       if (ok0) {
         moe_st_cs_pair<IS_BF16>(
             cache3_v, off0 + cc,
-            moe_maybe_ldexp<IS_BF16>(acc[j][0], ei0 + ew0) * tw0,
-            moe_maybe_ldexp<IS_BF16>(acc[j][1], ei0 + ew1) * tw0);
+            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][0], ei0 + ew0) : acc[j][0]) * tw0,
+            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][1], ei0 + ew1) : acc[j][1]) * tw0);
         moe_st_cs_pair<IS_BF16>(
             cache3_v, off0 + cc + 4,
-            moe_maybe_ldexp<IS_BF16>(acc[j][4], ei0 + ew4) * tw0,
-            moe_maybe_ldexp<IS_BF16>(acc[j][5], ei0 + ew5) * tw0);
+            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][4], ei0 + ew4) : acc[j][4]) * tw0,
+            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][5], ei0 + ew5) : acc[j][5]) * tw0);
       }
       if (ok1) {
         moe_st_cs_pair<IS_BF16>(
             cache3_v, off1 + cc,
-            moe_maybe_ldexp<IS_BF16>(acc[j][2], ei1 + ew0) * tw1,
-            moe_maybe_ldexp<IS_BF16>(acc[j][3], ei1 + ew1) * tw1);
+            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][2], ei1 + ew0) : acc[j][2]) * tw1,
+            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][3], ei1 + ew1) : acc[j][3]) * tw1);
         moe_st_cs_pair<IS_BF16>(
             cache3_v, off1 + cc + 4,
-            moe_maybe_ldexp<IS_BF16>(acc[j][6], ei1 + ew4) * tw1,
-            moe_maybe_ldexp<IS_BF16>(acc[j][7], ei1 + ew5) * tw1);
+            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][6], ei1 + ew4) : acc[j][6]) * tw1,
+            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][7], ei1 + ew5) : acc[j][7]) * tw1);
       }
     }
   }
@@ -1453,33 +1607,46 @@ __global__ void __launch_bounds__(256, 1) moe_v6_w13_big_kernel(
     tok_r[it] = (r < tc) ? (__ldg(sorted_pairs + p_start + r) / topk) : -1;
   }
 
-  // Stage s_ex[BM], s_ewg[BN_HALF], s_ewu[BN_HALF] in dyn_smem tail BEFORE the
-  // mainloop so e, sorted_pairs, ex, ew1_exp, ew1_rows, topk are all dead during
-  // the 254-reg HMMA mainloop (0/0 spills, 0 static SMEM, 0 extra barriers!).
+  // Stage s_ex[BM], s_ewg[BN_HALF], s_ewu[BN_HALF], s_warp_bad[8] in dyn_smem tail
+  // BEFORE the mainloop so e, sorted_pairs, ex, ew1_exp, ew1_rows, topk are all dead
+  // during the 254-reg HMMA mainloop (0/0 spills, 0 static SMEM, 0 extra barriers!).
   if constexpr (IS_BF16) {
     int16_t* s_ex_init = reinterpret_cast<int16_t*>(dyn_smem + (BM + 2 * BN_HALF) * 8);
     int16_t* s_ewg_init = s_ex_init + BM;
     int16_t* s_ewu_init = s_ewg_init + BN_HALF;
+    uint32_t* s_warp_bad_i = reinterpret_cast<uint32_t*>(s_ewu_init + BN_HALF);
+    bool ok = true;
     if (c0 == 0) {
 #pragma unroll
       for (int it = 0; it < A_ITERS; ++it) {
         const int r = r_ld_base + it * RSTEP;
         if (tok_r[it] >= 0) {
-          s_ex_init[r] = __ldg(ex + tok_r[it]);
+          const int ex_v = static_cast<int>(__ldg(ex + tok_r[it]));
+          s_ex_init[r] = static_cast<int16_t>(ex_v);
+          if (static_cast<uint32_t>(ex_v + 63) > 126u) ok = false;
         }
       }
     }
     if (tid < BN_HALF && (n0 + tid) < N) {
       if (ew1_rows != nullptr) {
         const int64_t rb = static_cast<int64_t>(e) * (2LL * N) + (n0 + tid);
-        s_ewg_init[tid] = __ldg(ew1_rows + rb);
-        s_ewu_init[tid] = __ldg(ew1_rows + rb + N);
+        const int ewg_v = static_cast<int>(__ldg(ew1_rows + rb));
+        const int ewu_v = static_cast<int>(__ldg(ew1_rows + rb + N));
+        s_ewg_init[tid] = static_cast<int16_t>(ewg_v);
+        s_ewu_init[tid] = static_cast<int16_t>(ewu_v);
+        if (static_cast<uint32_t>(ewg_v + 63) > 126u ||
+            static_cast<uint32_t>(ewu_v + 63) > 126u) {
+          ok = false;
+        }
       } else {
-        const int16_t ewe = __ldg(ew1_exp + e);
-        s_ewg_init[tid] = ewe;
-        s_ewu_init[tid] = ewe;
+        const int ewe = static_cast<int>(__ldg(ew1_exp + e));
+        s_ewg_init[tid] = static_cast<int16_t>(ewe);
+        s_ewu_init[tid] = static_cast<int16_t>(ewe);
+        if (static_cast<uint32_t>(ewe + 63) > 126u) ok = false;
       }
     }
+    const uint32_t wbad = __any_sync(0xFFFFFFFFu, !ok);
+    if (lane == 0) s_warp_bad_i[warp] = wbad;
   }
 
   float acc_g[RM][RN][8];
@@ -1563,41 +1730,108 @@ __global__ void __launch_bounds__(256, 1) moe_v6_w13_big_kernel(
   }
 
   if (!warp_active) return;
-  const int16_t* s_ex =
-      IS_BF16 ? reinterpret_cast<const int16_t*>(dyn_smem + (BM + 2 * BN_HALF) * 8) : nullptr;
-  const int16_t* s_ewg = IS_BF16 ? (s_ex + BM) : nullptr;
-  const int16_t* s_ewu = IS_BF16 ? (s_ewg + BN_HALF) : nullptr;
+  if constexpr (!IS_BF16) {
 #pragma unroll
-  for (int j = 0; j < RN; ++j) {
-    const int lc = (wn * RN + j) * 16 + c_d;
-    const int cc = n0 + lc;
-    if (cc + 5 < N) {
+    for (int j = 0; j < RN; ++j) {
+      const int lc = (wn * RN + j) * 16 + c_d;
+      const int cc = n0 + lc;
+      if (cc + 5 < N) {
 #pragma unroll
-      for (int i = 0; i < RM; ++i) {
-        auto store_row = [&](int rr, int g0, int g1, int g4, int g5) {
-          if (rr >= tc) return;
-          const int ex_r = IS_BF16 ? static_cast<int>(s_ex[rr]) : 0;
-          const int64_t off = static_cast<int64_t>(p_start + rr) * N + cc;
-          moe_st_cs_pair<IS_BF16>(
-              inter_v, off,
-              moe_act_mul<ACT_TYPE>(
-                  moe_maybe_ldexp<IS_BF16>(acc_g[i][j][g0], ex_r + (IS_BF16 ? static_cast<int>(s_ewg[lc]) : 0)),
-                  moe_maybe_ldexp<IS_BF16>(acc_u[i][j][g0], ex_r + (IS_BF16 ? static_cast<int>(s_ewu[lc]) : 0))),
-              moe_act_mul<ACT_TYPE>(
-                  moe_maybe_ldexp<IS_BF16>(acc_g[i][j][g1], ex_r + (IS_BF16 ? static_cast<int>(s_ewg[lc + 1]) : 0)),
-                  moe_maybe_ldexp<IS_BF16>(acc_u[i][j][g1], ex_r + (IS_BF16 ? static_cast<int>(s_ewu[lc + 1]) : 0))));
-          moe_st_cs_pair<IS_BF16>(
-              inter_v, off + 4,
-              moe_act_mul<ACT_TYPE>(
-                  moe_maybe_ldexp<IS_BF16>(acc_g[i][j][g4], ex_r + (IS_BF16 ? static_cast<int>(s_ewg[lc + 4]) : 0)),
-                  moe_maybe_ldexp<IS_BF16>(acc_u[i][j][g4], ex_r + (IS_BF16 ? static_cast<int>(s_ewu[lc + 4]) : 0))),
-              moe_act_mul<ACT_TYPE>(
-                  moe_maybe_ldexp<IS_BF16>(acc_g[i][j][g5], ex_r + (IS_BF16 ? static_cast<int>(s_ewg[lc + 5]) : 0)),
-                  moe_maybe_ldexp<IS_BF16>(acc_u[i][j][g5], ex_r + (IS_BF16 ? static_cast<int>(s_ewu[lc + 5]) : 0))));
-        };
-        const int rr0 = (wm * RM + i) * 16 + r_d;
-        store_row(rr0, 0, 1, 4, 5);
-        store_row(rr0 + 2, 2, 3, 6, 7);
+        for (int i = 0; i < RM; ++i) {
+          auto store_row = [&](int rr, int g0, int g1, int g4, int g5) {
+            if (rr >= tc) return;
+            const int64_t off = static_cast<int64_t>(p_start + rr) * N + cc;
+            moe_st_cs_pair<false>(
+                inter_v, off,
+                moe_act_mul<ACT_TYPE>(acc_g[i][j][g0], acc_u[i][j][g0]),
+                moe_act_mul<ACT_TYPE>(acc_g[i][j][g1], acc_u[i][j][g1]));
+            moe_st_cs_pair<false>(
+                inter_v, off + 4,
+                moe_act_mul<ACT_TYPE>(acc_g[i][j][g4], acc_u[i][j][g4]),
+                moe_act_mul<ACT_TYPE>(acc_g[i][j][g5], acc_u[i][j][g5]));
+          };
+          const int rr0 = (wm * RM + i) * 16 + r_d;
+          store_row(rr0, 0, 1, 4, 5);
+          store_row(rr0 + 2, 2, 3, 6, 7);
+        }
+      }
+    }
+  } else {
+    const int16_t* s_ex = reinterpret_cast<const int16_t*>(dyn_smem + (BM + 2 * BN_HALF) * 8);
+    const int16_t* s_ewg = s_ex + BM;
+    const int16_t* s_ewu = s_ewg + BN_HALF;
+    const uint32_t* wb = reinterpret_cast<const uint32_t*>(s_ewu + BN_HALF);
+    const bool w13_fast =
+        (wb[0] | wb[1] | wb[2] | wb[3] | wb[4] | wb[5] | wb[6] | wb[7]) == 0u;
+    if (w13_fast) {
+#pragma unroll
+      for (int j = 0; j < RN; ++j) {
+        const int lc = (wn * RN + j) * 16 + c_d;
+        const int cc = n0 + lc;
+        if (cc + 5 < N) {
+#pragma unroll
+          for (int i = 0; i < RM; ++i) {
+            auto store_row = [&](int rr, int g0, int g1, int g4, int g5) {
+              if (rr >= tc) return;
+              const int ex_r = static_cast<int>(s_ex[rr]);
+              const int64_t off = static_cast<int64_t>(p_start + rr) * N + cc;
+              moe_st_cs_pair<true>(
+                  inter_v, off,
+                  moe_act_mul<ACT_TYPE>(
+                      acc_g[i][j][g0] * volta_bf16::core::bf16_pow2_f32(ex_r + static_cast<int>(s_ewg[lc])),
+                      acc_u[i][j][g0] * volta_bf16::core::bf16_pow2_f32(ex_r + static_cast<int>(s_ewu[lc]))),
+                  moe_act_mul<ACT_TYPE>(
+                      acc_g[i][j][g1] * volta_bf16::core::bf16_pow2_f32(ex_r + static_cast<int>(s_ewg[lc + 1])),
+                      acc_u[i][j][g1] * volta_bf16::core::bf16_pow2_f32(ex_r + static_cast<int>(s_ewu[lc + 1]))));
+              moe_st_cs_pair<true>(
+                  inter_v, off + 4,
+                  moe_act_mul<ACT_TYPE>(
+                      acc_g[i][j][g4] * volta_bf16::core::bf16_pow2_f32(ex_r + static_cast<int>(s_ewg[lc + 4])),
+                      acc_u[i][j][g4] * volta_bf16::core::bf16_pow2_f32(ex_r + static_cast<int>(s_ewu[lc + 4]))),
+                  moe_act_mul<ACT_TYPE>(
+                      acc_g[i][j][g5] * volta_bf16::core::bf16_pow2_f32(ex_r + static_cast<int>(s_ewg[lc + 5])),
+                      acc_u[i][j][g5] * volta_bf16::core::bf16_pow2_f32(ex_r + static_cast<int>(s_ewu[lc + 5]))));
+            };
+            const int rr0 = (wm * RM + i) * 16 + r_d;
+            store_row(rr0, 0, 1, 4, 5);
+            store_row(rr0 + 2, 2, 3, 6, 7);
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < RN; ++j) {
+        const int lc = (wn * RN + j) * 16 + c_d;
+        const int cc = n0 + lc;
+        if (cc + 5 < N) {
+#pragma unroll
+          for (int i = 0; i < RM; ++i) {
+            auto store_row = [&](int rr, int g0, int g1, int g4, int g5) {
+              if (rr >= tc) return;
+              const int ex_r = static_cast<int>(s_ex[rr]);
+              const int64_t off = static_cast<int64_t>(p_start + rr) * N + cc;
+              moe_st_cs_pair<true>(
+                  inter_v, off,
+                  moe_act_mul<ACT_TYPE>(
+                      bf16_ldexp_3step(acc_g[i][j][g0], ex_r + static_cast<int>(s_ewg[lc])),
+                      bf16_ldexp_3step(acc_u[i][j][g0], ex_r + static_cast<int>(s_ewu[lc]))),
+                  moe_act_mul<ACT_TYPE>(
+                      bf16_ldexp_3step(acc_g[i][j][g1], ex_r + static_cast<int>(s_ewg[lc + 1])),
+                      bf16_ldexp_3step(acc_u[i][j][g1], ex_r + static_cast<int>(s_ewu[lc + 1]))));
+              moe_st_cs_pair<true>(
+                  inter_v, off + 4,
+                  moe_act_mul<ACT_TYPE>(
+                      bf16_ldexp_3step(acc_g[i][j][g4], ex_r + static_cast<int>(s_ewg[lc + 4])),
+                      bf16_ldexp_3step(acc_u[i][j][g4], ex_r + static_cast<int>(s_ewu[lc + 4]))),
+                  moe_act_mul<ACT_TYPE>(
+                      bf16_ldexp_3step(acc_g[i][j][g5], ex_r + static_cast<int>(s_ewg[lc + 5])),
+                      bf16_ldexp_3step(acc_u[i][j][g5], ex_r + static_cast<int>(s_ewu[lc + 5]))));
+            };
+            const int rr0 = (wm * RM + i) * 16 + r_d;
+            store_row(rr0, 0, 1, 4, 5);
+            store_row(rr0 + 2, 2, 3, 6, 7);
+          }
+        }
       }
     }
   }
@@ -1660,10 +1894,75 @@ __global__ void __launch_bounds__(256, 1) moe_v6_w2_big_kernel(
   __shared__ int32_t s_pair[BM];
   __shared__ float s_tw[BM];
 
-  if (tid < tc) {
-    const int32_t p = __ldg(sorted_pairs + p_start + tid);
-    s_pair[tid] = p;
-    s_tw[tid] = __ldg(topk_weights + p);
+  if constexpr (!IS_BF16) {
+    if (tid < tc) {
+      const int32_t p = __ldg(sorted_pairs + p_start + tid);
+      s_pair[tid] = p;
+      s_tw[tid] = __ldg(topk_weights + p);
+    }
+  } else {
+    // Stage s_tw_eff[BM], s_ew2_f[BN_OUT], s_ei[BM], s_ew2[BN_OUT], s_warp_bad[8]
+    // in dyn_smem tail BEFORE the mainloop so e, p_start, ei, ew2_exp, ew2_rows
+    // are all dead across the 252-reg HMMA mainloop (0 extra barriers, 0/0 spills!).
+    float* s_tw_eff_i = reinterpret_cast<float*>(dyn_smem + (BM + BN_OUT) * 8);
+    float* s_ew2_f_i = s_tw_eff_i + BM;
+    int16_t* s_ei_i = reinterpret_cast<int16_t*>(s_ew2_f_i + BN_OUT);
+    int16_t* s_ew2_i = s_ei_i + BM;
+    uint32_t* s_warp_bad_i = reinterpret_cast<uint32_t*>(s_ew2_i + BN_OUT);
+    int32_t* s_mode_base_i = reinterpret_cast<int32_t*>(s_warp_bad_i + 8);
+
+    const bool is_per_row = (ew2_rows != nullptr);
+    if (tid == 0) *s_mode_base_i = is_per_row ? 1 : 2;
+    bool ok = true;
+
+    if (!is_per_row) {
+      const int ew_e = static_cast<int>(__ldg(ew2_exp + e));
+      if (tid < tc) {
+        const int32_t p = __ldg(sorted_pairs + p_start + tid);
+        const float tw_v = __ldg(topk_weights + p);
+        const int ei_v = static_cast<int>(__ldg(ei + p_start + tid));
+        s_pair[tid] = p;
+        s_tw[tid] = tw_v;
+        s_ei_i[tid] = static_cast<int16_t>(ei_v);
+        const int exp_tot = ei_v + ew_e;
+        const float tw_s = bf16_ldexp_3step(tw_v, exp_tot);
+        s_tw_eff_i[tid] = tw_s;
+        const uint32_t tb = __float_as_uint(tw_s) & 0x7F800000u;
+        if (tw_v != 0.0f &&
+            (static_cast<uint32_t>(exp_tot + 250) > 500u || tb == 0u || tb == 0x7F800000u)) {
+          ok = false;
+        }
+      }
+      if ((k0 + tid) < K) {
+        s_ew2_i[tid] = static_cast<int16_t>(ew_e);
+      }
+    } else {
+      if (tid < tc) {
+        const int32_t p = __ldg(sorted_pairs + p_start + tid);
+        const float tw_v = __ldg(topk_weights + p);
+        const int ei_v = static_cast<int>(__ldg(ei + p_start + tid));
+        s_pair[tid] = p;
+        s_tw[tid] = tw_v;
+        s_ei_i[tid] = static_cast<int16_t>(ei_v);
+        const float tw_s = bf16_ldexp_3step(tw_v, ei_v);
+        s_tw_eff_i[tid] = tw_s;
+        const uint32_t tb = __float_as_uint(tw_s) & 0x7F800000u;
+        if (static_cast<uint32_t>(ei_v + 60) > 120u) {
+          ok = false;
+        } else if (tw_v != 0.0f && (tb < (67u << 23) || tb > (187u << 23))) {
+          ok = false;
+        }
+      }
+      if ((k0 + tid) < K) {
+        const int ew_c = static_cast<int>(__ldg(ew2_rows + static_cast<int64_t>(e) * K + (k0 + tid)));
+        s_ew2_i[tid] = static_cast<int16_t>(ew_c);
+        const bool cok = (static_cast<uint32_t>(ew_c + 60) <= 120u);
+        s_ew2_f_i[tid] = cok ? volta_bf16::core::bf16_pow2_f32(ew_c) : 1.0f;
+        if (!cok) ok = false;
+      }
+    }
+    const uint32_t wbad = __any_sync(0xFFFFFFFFu, !ok);
+    if (lane == 0) s_warp_bad_i[warp] = wbad;
   }
   __syncthreads();
 
@@ -1745,49 +2044,116 @@ __global__ void __launch_bounds__(256, 1) moe_v6_w2_big_kernel(
     }
   }
 
-  // Reuse dead dyn_smem for s_ei[BM] & s_ew2[BN_OUT] after mainloop (0 extra live regs!).
-  int16_t* s_ei = nullptr;
-  int16_t* s_ew2 = nullptr;
-  if constexpr (IS_BF16) {
-    __syncthreads();
-    s_ei = reinterpret_cast<int16_t*>(dyn_smem);
-    s_ew2 = s_ei + BM;
-    if (tid < tc) {
-      s_ei[tid] = __ldg(ei + p_start + tid);
-    }
-    if ((k0 + tid) < K) {
-      s_ew2[tid] = (ew2_rows != nullptr)
-                       ? __ldg(ew2_rows + static_cast<int64_t>(e) * K + (k0 + tid))
-                       : __ldg(ew2_exp + e);
-    }
-    __syncthreads();
-  }
-
   if (!warp_active) return;
+  if constexpr (!IS_BF16) {
 #pragma unroll
-  for (int j = 0; j < RN; ++j) {
-    const int lc = (wn * RN + j) * 16 + c_d;
-    const int cc = k0 + lc;
-    if (cc + 5 < K) {
+    for (int j = 0; j < RN; ++j) {
+      const int lc = (wn * RN + j) * 16 + c_d;
+      const int cc = k0 + lc;
+      if (cc + 5 < K) {
 #pragma unroll
-      for (int i = 0; i < RM; ++i) {
-        auto store_row = [&](int rr, int a0, int a1, int a4, int a5) {
-          if (rr >= tc) return;
-          const float tw = s_tw[rr];
-          const int ei_r = IS_BF16 ? static_cast<int>(s_ei[rr]) : 0;
-          const int64_t off = static_cast<int64_t>(s_pair[rr]) * K + cc;
-          moe_st_cs_pair<IS_BF16>(
-              cache3_v, off,
-              moe_maybe_ldexp<IS_BF16>(acc[i][j][a0], ei_r + (IS_BF16 ? static_cast<int>(s_ew2[lc]) : 0)) * tw,
-              moe_maybe_ldexp<IS_BF16>(acc[i][j][a1], ei_r + (IS_BF16 ? static_cast<int>(s_ew2[lc + 1]) : 0)) * tw);
-          moe_st_cs_pair<IS_BF16>(
-              cache3_v, off + 4,
-              moe_maybe_ldexp<IS_BF16>(acc[i][j][a4], ei_r + (IS_BF16 ? static_cast<int>(s_ew2[lc + 4]) : 0)) * tw,
-              moe_maybe_ldexp<IS_BF16>(acc[i][j][a5], ei_r + (IS_BF16 ? static_cast<int>(s_ew2[lc + 5]) : 0)) * tw);
-        };
-        const int rr0 = (wm * RM + i) * 16 + r_d;
-        store_row(rr0, 0, 1, 4, 5);
-        store_row(rr0 + 2, 2, 3, 6, 7);
+        for (int i = 0; i < RM; ++i) {
+          auto store_row = [&](int rr, int a0, int a1, int a4, int a5) {
+            if (rr >= tc) return;
+            const float tw = s_tw[rr];
+            const int64_t off = static_cast<int64_t>(s_pair[rr]) * K + cc;
+            moe_st_cs_pair<false>(
+                cache3_v, off, acc[i][j][a0] * tw, acc[i][j][a1] * tw);
+            moe_st_cs_pair<false>(
+                cache3_v, off + 4, acc[i][j][a4] * tw, acc[i][j][a5] * tw);
+          };
+          const int rr0 = (wm * RM + i) * 16 + r_d;
+          store_row(rr0, 0, 1, 4, 5);
+          store_row(rr0 + 2, 2, 3, 6, 7);
+        }
+      }
+    }
+  } else {
+    const float* s_tw_eff = reinterpret_cast<const float*>(dyn_smem + (BM + BN_OUT) * 8);
+    const float* s_ew2_f = s_tw_eff + BM;
+    const int16_t* s_ei = reinterpret_cast<const int16_t*>(s_ew2_f + BN_OUT);
+    const int16_t* s_ew2 = s_ei + BM;
+    const uint32_t* s_warp_bad = reinterpret_cast<const uint32_t*>(s_ew2 + BN_OUT);
+    const int32_t* s_mode_base = reinterpret_cast<const int32_t*>(s_warp_bad + 8);
+    const uint32_t any_bad = s_warp_bad[0] | s_warp_bad[1] | s_warp_bad[2] | s_warp_bad[3] |
+                             s_warp_bad[4] | s_warp_bad[5] | s_warp_bad[6] | s_warp_bad[7];
+    const int fast_mode = any_bad ? 0 : *s_mode_base;
+
+    if (fast_mode == 2) {
+#pragma unroll
+      for (int j = 0; j < RN; ++j) {
+        const int lc = (wn * RN + j) * 16 + c_d;
+        const int cc = k0 + lc;
+        if (cc + 5 < K) {
+#pragma unroll
+          for (int i = 0; i < RM; ++i) {
+            auto store_row = [&](int rr, int a0, int a1, int a4, int a5) {
+              if (rr >= tc) return;
+              const float tw = s_tw_eff[rr];
+              const int64_t off = static_cast<int64_t>(s_pair[rr]) * K + cc;
+              moe_st_cs_pair<true>(
+                  cache3_v, off, acc[i][j][a0] * tw, acc[i][j][a1] * tw);
+              moe_st_cs_pair<true>(
+                  cache3_v, off + 4, acc[i][j][a4] * tw, acc[i][j][a5] * tw);
+            };
+            const int rr0 = (wm * RM + i) * 16 + r_d;
+            store_row(rr0, 0, 1, 4, 5);
+            store_row(rr0 + 2, 2, 3, 6, 7);
+          }
+        }
+      }
+    } else if (fast_mode == 1) {
+#pragma unroll
+      for (int j = 0; j < RN; ++j) {
+        const int lc = (wn * RN + j) * 16 + c_d;
+        const int cc = k0 + lc;
+        if (cc + 5 < K) {
+          const float sc0 = s_ew2_f[lc], sc1 = s_ew2_f[lc + 1];
+          const float sc4 = s_ew2_f[lc + 4], sc5 = s_ew2_f[lc + 5];
+#pragma unroll
+          for (int i = 0; i < RM; ++i) {
+            auto store_row = [&](int rr, int a0, int a1, int a4, int a5) {
+              if (rr >= tc) return;
+              const float tw = s_tw_eff[rr];
+              const int64_t off = static_cast<int64_t>(s_pair[rr]) * K + cc;
+              moe_st_cs_pair<true>(
+                  cache3_v, off, acc[i][j][a0] * (tw * sc0), acc[i][j][a1] * (tw * sc1));
+              moe_st_cs_pair<true>(
+                  cache3_v, off + 4, acc[i][j][a4] * (tw * sc4), acc[i][j][a5] * (tw * sc5));
+            };
+            const int rr0 = (wm * RM + i) * 16 + r_d;
+            store_row(rr0, 0, 1, 4, 5);
+            store_row(rr0 + 2, 2, 3, 6, 7);
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < RN; ++j) {
+        const int lc = (wn * RN + j) * 16 + c_d;
+        const int cc = k0 + lc;
+        if (cc + 5 < K) {
+#pragma unroll
+          for (int i = 0; i < RM; ++i) {
+            auto store_row = [&](int rr, int a0, int a1, int a4, int a5) {
+              if (rr >= tc) return;
+              const float tw = s_tw[rr];
+              const int ei_r = static_cast<int>(s_ei[rr]);
+              const int64_t off = static_cast<int64_t>(s_pair[rr]) * K + cc;
+              moe_st_cs_pair<true>(
+                  cache3_v, off,
+                  bf16_ldexp_3step(acc[i][j][a0], ei_r + static_cast<int>(s_ew2[lc])) * tw,
+                  bf16_ldexp_3step(acc[i][j][a1], ei_r + static_cast<int>(s_ew2[lc + 1])) * tw);
+              moe_st_cs_pair<true>(
+                  cache3_v, off + 4,
+                  bf16_ldexp_3step(acc[i][j][a4], ei_r + static_cast<int>(s_ew2[lc + 4])) * tw,
+                  bf16_ldexp_3step(acc[i][j][a5], ei_r + static_cast<int>(s_ew2[lc + 5])) * tw);
+            };
+            const int rr0 = (wm * RM + i) * 16 + r_d;
+            store_row(rr0, 0, 1, 4, 5);
+            store_row(rr0 + 2, 2, 3, 6, 7);
+          }
+        }
       }
     }
   }
@@ -1946,7 +2312,10 @@ void prewarm_moe_big_smem_for_device(int dev_idx) {
       c10::Device(c10::kCUDA, static_cast<c10::DeviceIndex>(dev_idx)));
   constexpr size_t SMEM_BIG = (128 + 256) * 8 * sizeof(uint4);  // 49,152 B = 48 KiB
   constexpr size_t SMEM_BIG_BF16_W13 =
-      SMEM_BIG + (128 + 2 * 128) * sizeof(int16_t);  // 49,920 B
+      SMEM_BIG + (128 + 2 * 128) * sizeof(int16_t) + 8 * sizeof(uint32_t);  // 49,952 B
+  constexpr size_t SMEM_BIG_BF16_W2 =
+      SMEM_BIG + (128 + 256) * sizeof(float) + (128 + 256) * sizeof(int16_t) +
+      12 * sizeof(uint32_t);  // 51,504 B (< 64 KiB)
   C10_CUDA_CHECK(cudaFuncSetAttribute(
       moe_v6_w13_big_kernel<false, 0>,
       cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -1966,7 +2335,7 @@ void prewarm_moe_big_smem_for_device(int dev_idx) {
   C10_CUDA_CHECK(cudaFuncSetAttribute(
       moe_v6_w2_big_kernel<true>,
       cudaFuncAttributeMaxDynamicSharedMemorySize,
-      SMEM_BIG));
+      SMEM_BIG_BF16_W2));
   inited_devs.insert(dev_idx);
   if (dev_idx >= 0 && dev_idx < 64) {
     fast_mask.fetch_or(1ULL << dev_idx, std::memory_order_release);
@@ -2088,10 +2457,28 @@ void dispatch_moe_impl(
 
   const half* x_gemm_ptr = reinterpret_cast<const half*>(x_orig_ptr);
   if constexpr (IS_BF16) {
-    C10_CUDA_CHECK(volta_bf16::core::quantize_rows(
-        reinterpret_cast<const __nv_bfloat16*>(x_orig_ptr),
-        reinterpret_cast<__half*>(x16_ptr), ex_ptr,
-        a.M, a.K, a.K, 1, a.K, volta_bf16::core::kDefaultTargetExp, stream));
+    const bool x_vec_ok =
+        (reinterpret_cast<uintptr_t>(x_orig_ptr) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(x16_ptr) & 15u) == 0u &&
+        (a.K & 7) == 0 && a.K <= 4096;
+    if (x_vec_ok) {
+      const int32_t k8 = a.K >> 3;
+      if (k8 <= 256) {
+        moe_quantize_x_1pass_kernel<64, 4><<<a.M, 64, 0, stream>>>(
+            reinterpret_cast<const uint4*>(x_orig_ptr),
+            reinterpret_cast<uint4*>(x16_ptr), ex_ptr, a.M, k8);
+      } else {
+        moe_quantize_x_1pass_kernel<128, 4><<<a.M, 128, 0, stream>>>(
+            reinterpret_cast<const uint4*>(x_orig_ptr),
+            reinterpret_cast<uint4*>(x16_ptr), ex_ptr, a.M, k8);
+      }
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else {
+      C10_CUDA_CHECK(volta_bf16::core::quantize_rows(
+          reinterpret_cast<const __nv_bfloat16*>(x_orig_ptr),
+          reinterpret_cast<__half*>(x16_ptr), ex_ptr,
+          a.M, a.K, a.K, 1, a.K, volta_bf16::core::kDefaultTargetExp, stream));
+    }
     x_gemm_ptr = x16_ptr;
   }
 
@@ -2100,10 +2487,34 @@ void dispatch_moe_impl(
 
   auto maybe_quantize_inter = [&](const int32_t* total_local_pairs_ptr) {
     if constexpr (IS_BF16) {
-      C10_CUDA_CHECK(volta_bf16::core::quantize_rows_inplace(
-          reinterpret_cast<__nv_bfloat16*>(inter_ptr), ei_ptr,
-          total_pairs, a.N, a.N, total_local_pairs_ptr,
-          volta_bf16::core::kDefaultTargetExp, stream));
+      const bool aligned16 = (reinterpret_cast<uintptr_t>(inter_ptr) & 15u) == 0u;
+      if (aligned16 && a.N <= 1024 && (a.N & 7) == 0) {
+        const int32_t n8 = a.N >> 3;
+        uint4* inter_u4 = reinterpret_cast<uint4*>(inter_ptr);
+        if (n8 <= 16) {
+          moe_quantize_inter_subwarp_kernel<16, 1>
+              <<<(total_pairs + 15) / 16, 256, 0, stream>>>(
+                  inter_u4, ei_ptr, total_pairs, n8, total_local_pairs_ptr);
+        } else if (n8 <= 32) {
+          moe_quantize_inter_subwarp_kernel<32, 1>
+              <<<(total_pairs + 7) / 8, 256, 0, stream>>>(
+                  inter_u4, ei_ptr, total_pairs, n8, total_local_pairs_ptr);
+        } else if (n8 <= 64) {
+          moe_quantize_inter_subwarp_kernel<32, 2>
+              <<<(total_pairs + 7) / 8, 256, 0, stream>>>(
+                  inter_u4, ei_ptr, total_pairs, n8, total_local_pairs_ptr);
+        } else {
+          moe_quantize_inter_subwarp_kernel<32, 4>
+              <<<(total_pairs + 7) / 8, 256, 0, stream>>>(
+                  inter_u4, ei_ptr, total_pairs, n8, total_local_pairs_ptr);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+      } else {
+        C10_CUDA_CHECK(volta_bf16::core::quantize_rows_inplace(
+            reinterpret_cast<__nv_bfloat16*>(inter_ptr), ei_ptr,
+            total_pairs, a.N, a.N, total_local_pairs_ptr,
+            volta_bf16::core::kDefaultTargetExp, stream));
+      }
     }
   };
 
@@ -2162,7 +2573,11 @@ void dispatch_moe_impl(
     prewarm_moe_big_smem_for_device(dev_idx);
     constexpr size_t SMEM_BIG = (128 + 256) * 8 * sizeof(uint4);
     constexpr size_t SMEM_W13 =
-        IS_BF16 ? (SMEM_BIG + (128 + 2 * 128) * sizeof(int16_t)) : SMEM_BIG;
+        IS_BF16 ? (SMEM_BIG + (128 + 2 * 128) * sizeof(int16_t) + 8 * sizeof(uint32_t)) : SMEM_BIG;
+    constexpr size_t SMEM_W2 =
+        IS_BF16 ? (SMEM_BIG + (128 + 256) * sizeof(float) + (128 + 256) * sizeof(int16_t) +
+                   12 * sizeof(uint32_t))
+                : SMEM_BIG;
 
     const int32_t small_thresh = (avg_tok_per_expert >= 200) ? 0 : 32;
     const int32_t bound_by_exp = total_pairs / 128 + a.E_local + 1;
@@ -2216,7 +2631,7 @@ void dispatch_moe_impl(
     }
     maybe_quantize_inter(total_local_pairs_ptr);
     moe_v6_w2_big_kernel<IS_BF16>
-        <<<dim3((a.K + 255) / 256, max_big), 256, SMEM_BIG, stream>>>(
+        <<<dim3((a.K + 255) / 256, max_big), 256, SMEM_W2, stream>>>(
             reinterpret_cast<const half*>(inter_ptr), w2_ptr, ei_ptr,
             ew2_exp_ptr, ew2_rows_ptr, tw_ptr, cache3_ptr,
             num_big_ptr, big_expert, big_start, big_count, sorted_pairs, a.N, a.K);

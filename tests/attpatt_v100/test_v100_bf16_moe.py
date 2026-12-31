@@ -806,3 +806,115 @@ def test_layerwise_weight_hot_reload_moe() -> None:
     # 3. Fine -> Coarse transition preserves fine exp buffer address + exact output.
     _reload_and_check(w13_0 * 2.0, w2_0 * 2.0)
     assert layer.w13_weight_exp.data_ptr() == fine_e13_ptr
+
+
+@pytest.mark.parametrize("n_inter", [64, 128, 136, 256, 512, 768, 1024, 1536])
+@pytest.mark.parametrize("ep_odd_active", [False, True])
+def test_moe_decode_bf16_subwarp_stage15_all_widths_and_odd_ep(
+    n_inter: int, ep_odd_active: bool
+) -> None:
+    """Exercise all Stage 1.5 subwarp/warp width tiers + odd active_rows under EP."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(9100 + n_inter + int(ep_odd_active))
+    e_global, e_local, k, m, topk = 16, 8, 256, 96, 4
+    x = torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16) * 0.5
+    w1_ref = torch.randn(
+        e_local, 2 * n_inter, k, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(k)
+    w2_ref = torch.randn(
+        e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(n_inter)
+    w1, w2, ew_kw = _pack_moe_pair(w1_ref, w2_ref)
+
+    emap = None
+    if ep_odd_active:
+        emap = torch.full((e_global,), -1, dtype=torch.int32, device=dev)
+        emap[:e_local] = torch.arange(e_local, dtype=torch.int32, device=dev)
+        # Force an odd number of active local pairs (e.g. 151) to stress half-warp mask.
+        topk_ids = torch.full((m, topk), e_local + 1, dtype=torch.int32, device=dev)
+        flat = topk_ids.view(-1)
+        flat[:151] = torch.arange(151, dtype=torch.int32, device=dev) % e_local
+    else:
+        topk_ids = torch.randint(
+            0, e_local, (m, topk), generator=g, device=dev, dtype=torch.int32
+        )
+    topk_weights = torch.softmax(
+        torch.randn(m, topk, generator=g, device=dev, dtype=torch.float32), dim=-1
+    )
+
+    out = v100_ops.moe_decode_bf16(
+        x, w1, w2, topk_weights, topk_ids, expert_map=emap, **ew_kw
+    )
+    assert torch.isfinite(out).all()
+    rows = [0, 1, 17, 37, 38, 63, 95]
+    ref = _ref_moe_fp32(
+        x[rows], w1_ref, w2_ref, topk_weights[rows], topk_ids[rows], expert_map=emap
+    )
+    assert _cos_sim(out[rows], ref) > 0.999
+    assert _rel_l2(out[rows], ref) < 3e-2
+
+
+@pytest.mark.parametrize(
+    "scale_case,seed_off",
+    [
+        ("per_expert_fast", 0),
+        ("per_row_fast", 1),
+        ("extreme_fallback", 2),
+        ("zero_and_tiny_tw", 3),
+    ],
+)
+@pytest.mark.parametrize("k", [256, 3072])
+def test_moe_decode_bf16_big_tile_fast_and_fallback_epilogues(
+    scale_case: str, seed_off: int, k: int
+) -> None:
+    """Exercise big-tile fast_mode (2/1/0) and 1-pass x quant (K<=2048 & K<=4096)."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(9500 + seed_off * 17 + k)
+    e_local, n_inter, m, topk = 4, 128, 160, 4
+
+    x = torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16) * 0.5
+    w1_ref = torch.randn(
+        e_local, 2 * n_inter, k, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(k)
+    w2_ref = torch.randn(
+        e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(n_inter)
+
+    topk_ids = torch.randint(
+        0, e_local, (m, topk), generator=g, device=dev, dtype=torch.int32
+    )
+    topk_weights = torch.softmax(
+        torch.randn(m, topk, generator=g, device=dev, dtype=torch.float32), dim=-1
+    )
+
+    if scale_case == "per_row_fast":
+        # Moderate per-row range -> per-row packing with |ew| <= 60 (fast_mode == 1).
+        w1_ref[0, 0] *= 1e9
+        w1_ref[0, 1] *= 1e-2
+        w2_ref[0, 0] *= 1e9
+        w2_ref[0, 1] *= 1e-2
+    elif scale_case == "extreme_fallback":
+        # Extreme exponents (|e| > 60) -> forces fast_mode == 0 fallback cleanly.
+        x = x * 1e25
+        w1_ref = w1_ref * 1e-25
+        w2_ref = w2_ref * 1e22
+    elif scale_case == "zero_and_tiny_tw":
+        # Zero topk_weights + subnormal-inducing tiny topk_weights (1e-35).
+        topk_weights[0, :] = 0.0
+        topk_weights[1, :] = 1e-35
+
+    w1, w2, ew_kw = _pack_moe_pair(w1_ref, w2_ref)
+    if scale_case == "per_row_fast":
+        assert "ew1_rows" in ew_kw and "ew2_rows" in ew_kw
+
+    out = v100_ops.moe_decode_bf16(x, w1, w2, topk_weights, topk_ids, **ew_kw)
+    assert torch.isfinite(out).all()
+    if scale_case == "zero_and_tiny_tw":
+        assert torch.equal(out[0], torch.zeros_like(out[0]))
+    rows = [0, 1, 2, 15, 64, 127, 159]
+    ref = _ref_moe_fp32(x[rows], w1_ref, w2_ref, topk_weights[rows], topk_ids[rows])
+    for idx in range(len(rows)):
+        if float(ref[idx].abs().max()) == 0.0:
+            assert float(out[rows[idx]].float().abs().max()) < 1e-30
+        else:
+            assert _cos_sim(out[rows[idx]], ref[idx]) > 0.998
