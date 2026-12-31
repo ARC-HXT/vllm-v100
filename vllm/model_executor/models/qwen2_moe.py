@@ -34,6 +34,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen2MoeConfig
 
+from vllm.attpatt_v100 import bf16 as _v100_bf16
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
@@ -136,6 +137,14 @@ class Qwen2MoeMLP(nn.Module):
             if self.expert_gate is not None:
                 out = F.sigmoid(self.expert_gate(x)[0]) * out
             return out
+        if x.is_cuda and x.dtype == torch.bfloat16:
+            out = _v100_bf16.apply_bf16_fused_mlp(
+                self.gate_up_proj, self.down_proj, x, 0
+            )
+            if out is not None:
+                if self.expert_gate is not None:
+                    out = F.sigmoid(self.expert_gate(x)[0]) * out
+                return out
         gate_up, _ = self.gate_up_proj(x)
         out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         out, _ = self.down_proj(out)

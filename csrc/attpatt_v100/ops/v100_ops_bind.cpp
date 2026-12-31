@@ -727,6 +727,42 @@ inline void qkv_rope_inplace_fp16_meta(
     at::Tensor&, const at::Tensor&, const at::Tensor&,
     int64_t, int64_t, int64_t, int64_t, bool) {}
 
+inline void gdn_chunk_prefill_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&, at::Tensor&,
+    const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&, double) {}
+
+inline void fused_conv1d_post_conv_prefill_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const c10::optional<at::Tensor>&,
+    at::Tensor&, const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+    at::Tensor&, at::Tensor&) {}
+
+inline void gdn_prefill_full_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const c10::optional<at::Tensor>&,
+    at::Tensor&, at::Tensor&, const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+    int64_t, double) {}
+
+inline void gdn_prefill_full_norm_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const c10::optional<at::Tensor>&,
+    at::Tensor&, at::Tensor&, const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    at::Tensor&, at::Tensor&, at::Tensor&, int64_t, double, double, bool, bool) {}
+
+inline void gdn_decode_fused_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const c10::optional<at::Tensor>&, at::Tensor&, at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    at::Tensor&, at::Tensor&, at::Tensor&, int64_t, double, double, bool) {}
+
 }  // namespace attpatt_v100
 
 TORCH_LIBRARY(_attpatt_v100_ops, m) {
@@ -801,7 +837,7 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "gdn_chunk_prefill_fp16(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
       "Tensor? initial_state, Tensor? cu_seqlens, Tensor? chunk_indices, "
       "Tensor? chunk_offsets, Tensor(a!) out, Tensor(b!)? final_state, "
-      "Tensor? scratch_f16, float scale) -> ()");
+      "Tensor(c!)? scratch_f16, float scale) -> ()");
   m.def(
       "fused_conv1d_post_conv_prefill_fp16(Tensor mixed_qkv, Tensor conv_w, Tensor? conv_b, "
       "Tensor(a!) conv_state, Tensor? has_initial_state, Tensor? cache_indices, "
@@ -986,6 +1022,11 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, Meta, m) {
   m.impl("dlm_argmax_conf", &attpatt_v100::dlm_argmax_conf_meta);
   m.impl("dlm_masked_lm_head_argmax_conf", &attpatt_v100::dlm_masked_lm_head_argmax_conf_meta);
   m.impl("qkv_rope_inplace_fp16", &attpatt_v100::qkv_rope_inplace_fp16_meta);
+  m.impl("gdn_chunk_prefill_fp16", &attpatt_v100::gdn_chunk_prefill_fp16_meta);
+  m.impl("fused_conv1d_post_conv_prefill_fp16", &attpatt_v100::fused_conv1d_post_conv_prefill_fp16_meta);
+  m.impl("gdn_prefill_full_fp16", &attpatt_v100::gdn_prefill_full_fp16_meta);
+  m.impl("gdn_prefill_full_norm_fp16", &attpatt_v100::gdn_prefill_full_norm_fp16_meta);
+  m.impl("gdn_decode_fused_fp16", &attpatt_v100::gdn_decode_fused_fp16_meta);
 }
 
 #ifdef ATTPATT_V100_CMAKE_EXT

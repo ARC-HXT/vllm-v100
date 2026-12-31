@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// V100 (sm_70) Fully-Fused Gated DeltaNet (GDN) Decode Kernel V4 (D=128, FP16 I/O, strict FP32 state/accum).
+// V100 (sm_70) Fully-Fused Gated DeltaNet (GDN) Decode Kernel V4 (D=128, FP16/BF16 I/O, strict FP32 math).
 //
 // Fuses the entire GDN decode hot path (Qwen3.5 / Qwen3.6 / Qwen3.8 SiLU & Qwen4 Sigmoid):
 //   Kernel 1 (gdn_decode_conv_l2_gate_kernel):
@@ -7,21 +7,69 @@
 //     + strict IEEE L2-norm(Q, K) * scale
 //     + softplus/sigmoid gating (A_log, dt_bias, a, b)
 //     Computed ONCE per head (eliminates 16x redundant L2/expf/softplus recomputation!), L2-resident!
-//   Kernel 2 (gdn_decode_recurrence_bv8_norm_kernel):
+//   Kernel 2 (gdn_decode_recurrence_*_norm_kernel):
 //     64-thread (2-warp), BV=8 (NV_SPLIT=16, 4 rows/warp, ZERO loop, ZERO SMEM -> 100% HBM2 saturation!).
-//     Issues ALL 4 float4 HBM loads together -> updates in registers -> writes o_head -> __threadfence()
-//     ONLY on the 8 tiny o_head floats -> issues ALL 4 float4 ssm_state stores together (minimizing
+//     Issues ALL 4 float4/uint4 HBM loads together -> updates in registers -> writes o_head -> __threadfence()
+//     ONLY on the 8 tiny o_head floats -> issues ALL 4 ssm_state stores together (minimizing
 //     HBM2 read/write bus turnarounds!) -> self-resetting atomic last-CTA-wins fused RMSNormGated!
-// Strict IEEE FP32 math (expf, log1pf, rsqrtf, fmaf, RTNE FP16 stores), 0/0 register spills.
+// Strict IEEE FP32 math (expf, log1pf, rsqrtf, fmaf, RTNE FP16/BF16 stores), 0/0 register spills.
+#include "format.cuh"
+
 #include <torch/all.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 namespace attpatt_v100 {
+
+using volta_bf16::core::bf16_to_f32_fast;
+using volta_bf16::core::bf16x2_bits_to_f2;
+using volta_bf16::core::f32x2_to_bf16x2_rn;
+using volta_bf16::core::is_aligned16;
+
+template <bool IS_BF16>
+__device__ __forceinline__ float gdn_load_elem(uint16_t raw) {
+  if constexpr (IS_BF16) return bf16_to_f32_fast(raw);
+  half h;
+  memcpy(&h, &raw, sizeof(h));
+  return __half2float(h);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ float2 gdn_load_elem2(uint32_t raw) {
+  if constexpr (IS_BF16) return bf16x2_bits_to_f2(raw);
+  half2 h;
+  memcpy(&h, &raw, sizeof(h));
+  return __half22float2(h);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ uint32_t gdn_store_elem2(float a, float b) {
+  if constexpr (IS_BF16) return f32x2_to_bf16x2_rn(a, b);
+  const half2 h = __floats2half2_rn(a, b);
+  uint32_t u;
+  memcpy(&u, &h, sizeof(u));
+  return u;
+}
+
+__device__ __forceinline__ float2 gdn_load_nw2(const void* norm_w, int idx, int nw_mode) {
+  if (nw_mode == 0) return __ldg(reinterpret_cast<const float2*>(norm_w) + idx);
+  const uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(norm_w) + idx);
+  return (nw_mode == 2) ? gdn_load_elem2<true>(raw) : gdn_load_elem2<false>(raw);
+}
+
+__device__ __forceinline__ float4 gdn_load_nw4(const void* norm_w, int idx, int nw_mode) {
+  if (nw_mode == 0) return __ldg(reinterpret_cast<const float4*>(norm_w) + idx);
+  const uint2 raw = __ldg(reinterpret_cast<const uint2*>(norm_w) + idx);
+  const float2 a = (nw_mode == 2) ? gdn_load_elem2<true>(raw.x) : gdn_load_elem2<false>(raw.x);
+  const float2 b = (nw_mode == 2) ? gdn_load_elem2<true>(raw.y) : gdn_load_elem2<false>(raw.y);
+  return make_float4(a.x, a.y, b.x, b.y);
+}
 
 __device__ __forceinline__ float gdn_dec_warp_sum(float v) {
 #pragma unroll
@@ -84,35 +132,34 @@ __device__ __forceinline__ float gdn_dec_dot4(const float4& a, const float4& b) 
   return s;
 }
 
-template <bool HAS_BIAS>
+template <bool HAS_BIAS, bool IS_BF16>
 __device__ __forceinline__ float gdn_dec_conv1d_ch(
-    const half* __restrict__ x_row,
-    const half* __restrict__ conv_w,
-    const half* __restrict__ conv_b,
-    half* __restrict__ conv_state_slot,
+    const uint16_t* __restrict__ x_row,
+    const uint16_t* __restrict__ conv_w,
+    const uint16_t* __restrict__ conv_b,
+    uint16_t* __restrict__ conv_state_slot,
     int64_t s_cs_dim,
     int64_t s_cs_tok,
     int32_t ch) {
-  half* cs0 = conv_state_slot + static_cast<int64_t>(ch) * s_cs_dim;
-  half* cs1 = cs0 + s_cs_tok;
-  half* cs2 = cs1 + s_cs_tok;
-  const half h0 = *cs0;
-  const half h1 = *cs1;
-  const half h2 = *cs2;
-  const half h3 = __ldg(x_row + ch);
+  uint16_t* cs0 = conv_state_slot + static_cast<int64_t>(ch) * s_cs_dim;
+  uint16_t* cs1 = cs0 + s_cs_tok;
+  uint16_t* cs2 = cs1 + s_cs_tok;
+  const uint16_t h0 = *cs0;
+  const uint16_t h1 = *cs1;
+  const uint16_t h2 = *cs2;
+  const uint16_t h3 = __ldg(x_row + ch);
   *cs0 = h1;
   *cs1 = h2;
   *cs2 = h3;
 
   const uint2 w_u2 = __ldg(reinterpret_cast<const uint2*>(conv_w + static_cast<int64_t>(ch) * 4));
-  const half2* wh = reinterpret_cast<const half2*>(&w_u2);
-  const float2 w01 = __half22float2(wh[0]);
-  const float2 w23 = __half22float2(wh[1]);
-  float acc = HAS_BIAS ? __half2float(__ldg(conv_b + ch)) : 0.0f;
-  acc = fmaf(w01.x, __half2float(h0), acc);
-  acc = fmaf(w01.y, __half2float(h1), acc);
-  acc = fmaf(w23.x, __half2float(h2), acc);
-  acc = fmaf(w23.y, __half2float(h3), acc);
+  const float2 w01 = gdn_load_elem2<IS_BF16>(w_u2.x);
+  const float2 w23 = gdn_load_elem2<IS_BF16>(w_u2.y);
+  float acc = HAS_BIAS ? gdn_load_elem<IS_BF16>(__ldg(conv_b + ch)) : 0.0f;
+  acc = fmaf(w01.x, gdn_load_elem<IS_BF16>(h0), acc);
+  acc = fmaf(w01.y, gdn_load_elem<IS_BF16>(h1), acc);
+  acc = fmaf(w23.x, gdn_load_elem<IS_BF16>(h2), acc);
+  acc = fmaf(w23.y, gdn_load_elem<IS_BF16>(h3), acc);
   return gdn_dec_silu(acc);
 }
 
@@ -120,14 +167,14 @@ __device__ __forceinline__ float gdn_dec_conv1d_ch(
 // Kernel 1: Race-Free Conv1d(W=4, SiLU) + L2-Norm(Q, K) + Softplus/Sigmoid Gating
 //   Grid: dim3(2*H + HV, B), Block: 128 threads (4 warps, 28 regs -> 16 CTAs/SM!)
 // ---------------------------------------------------------------------------
-template <bool HAS_BIAS, bool DT_FP16>
+template <bool HAS_BIAS, bool IS_BF16>
 __global__ void __launch_bounds__(128, 8) gdn_decode_conv_l2_gate_kernel(
-    const half* __restrict__ mixed_qkv,
-    const half* __restrict__ b_ptr,
-    const half* __restrict__ a_ptr,
-    const half* __restrict__ conv_w,
-    const half* __restrict__ conv_b,
-    half* __restrict__ conv_state,
+    const uint16_t* __restrict__ mixed_qkv,
+    const uint16_t* __restrict__ b_ptr,
+    const uint16_t* __restrict__ a_ptr,
+    const uint16_t* __restrict__ conv_w,
+    const uint16_t* __restrict__ conv_b,
+    uint16_t* __restrict__ conv_state,
     const float* __restrict__ A_log,
     const void* __restrict__ dt_bias,
     const int32_t* __restrict__ state_indices,
@@ -144,7 +191,8 @@ __global__ void __launch_bounds__(128, 8) gdn_decode_conv_l2_gate_kernel(
     int64_t s_cs_tok,
     int32_t H,
     int32_t HV,
-    float scale) {
+    float scale,
+    int dt_mode) {
   const int head = blockIdx.x;
   const int b = blockIdx.y;
   const int tid = threadIdx.x;
@@ -154,9 +202,9 @@ __global__ void __launch_bounds__(128, 8) gdn_decode_conv_l2_gate_kernel(
   const int32_t slot = __ldg(state_indices + b);
   if (slot <= 0) return;
 
-  const half* x_row = mixed_qkv + static_cast<int64_t>(b) * s_qkv0;
-  half* cs_slot = conv_state + static_cast<int64_t>(slot) * s_cs_slot;
-  const float y = gdn_dec_conv1d_ch<HAS_BIAS>(
+  const uint16_t* x_row = mixed_qkv + static_cast<int64_t>(b) * s_qkv0;
+  uint16_t* cs_slot = conv_state + static_cast<int64_t>(slot) * s_cs_slot;
+  const float y = gdn_dec_conv1d_ch<HAS_BIAS, IS_BF16>(
       x_row, conv_w, conv_b, cs_slot, s_cs_dim, s_cs_tok, head * 128 + tid);
 
   if (head < 2 * H) {
@@ -174,11 +222,17 @@ __global__ void __launch_bounds__(128, 8) gdn_decode_conv_l2_gate_kernel(
     const int hv = head - 2 * H;
     v_tmp[(static_cast<int64_t>(b) * HV + hv) * 128 + tid] = y;
     if (tid == 0) {
-      const float av = __half2float(__ldg(a_ptr + static_cast<int64_t>(b) * s_a0 + hv));
-      const float bv = __half2float(__ldg(b_ptr + static_cast<int64_t>(b) * s_b0 + hv));
+      const float av = gdn_load_elem<IS_BF16>(__ldg(a_ptr + static_cast<int64_t>(b) * s_a0 + hv));
+      const float bv = gdn_load_elem<IS_BF16>(__ldg(b_ptr + static_cast<int64_t>(b) * s_b0 + hv));
       const float alog = __ldg(A_log + hv);
-      const float dtb = DT_FP16 ? __half2float(__ldg(reinterpret_cast<const half*>(dt_bias) + hv))
-                                : __ldg(reinterpret_cast<const float*>(dt_bias) + hv);
+      float dtb;
+      if (dt_mode == 0) {
+        dtb = __ldg(reinterpret_cast<const float*>(dt_bias) + hv);
+      } else if (dt_mode == 2) {
+        dtb = gdn_load_elem<true>(__ldg(reinterpret_cast<const uint16_t*>(dt_bias) + hv));
+      } else {
+        dtb = gdn_load_elem<false>(__ldg(reinterpret_cast<const uint16_t*>(dt_bias) + hv));
+      }
       const float sp = gdn_dec_softplus(av + dtb);
       const int64_t idx = static_cast<int64_t>(b) * HV + hv;
       g_tmp[idx] = expf(-expf(alog) * sp);
@@ -190,28 +244,7 @@ __global__ void __launch_bounds__(128, 8) gdn_decode_conv_l2_gate_kernel(
 // ---------------------------------------------------------------------------
 // Kernel 2: 64-Thread (2-Warp) BV=8 (NV_SPLIT=16) One-Burst Recurrence + Fused RMSNormGated
 //   Grid: dim3(16, B * HV), Block: 64 threads (2 warps, 4 rows/warp, ZERO loop!)
-//   Key hardware optimizations:
-//     1. Single burst of 4 coalesced float4 loads -> register update -> single burst of 4 float4 stores
-//        (minimizes Volta HBM2 read/write bus turnaround overhead, matching/beating 810+ GB/s!).
-//     2. __threadfence() executes BEFORE ssm_state stores so it ONLY fences the 8 tiny o_head floats
-//        (never stalls on the 4 KB of ssm_state stores!).
-//     3. Self-resetting atomic last-CTA-wins fuses RMSNormGated directly with 64-thread float2/half2!
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ float4 gdn_u2_to_f4(uint2 u) {
-  const half2* h = reinterpret_cast<const half2*>(&u);
-  const float2 a = __half22float2(h[0]);
-  const float2 b = __half22float2(h[1]);
-  return make_float4(a.x, a.y, b.x, b.y);
-}
-
-__device__ __forceinline__ uint2 gdn_f4_to_u2(const float4& f) {
-  uint2 u;
-  half2* h = reinterpret_cast<half2*>(&u);
-  h[0] = __floats2half2_rn(f.x, f.y);
-  h[1] = __floats2half2_rn(f.z, f.w);
-  return u;
-}
-
 __device__ __forceinline__ float gdn_halfwarp_sum(float v) {
 #pragma unroll
   for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -231,48 +264,48 @@ __device__ __forceinline__ float gdn_dec_dot8(const float4& a0, const float4& a1
   return s;
 }
 
+template <bool IS_BF16>
 __device__ __forceinline__ void gdn_u4_to_2f4(const uint4& u, float4& lo, float4& hi) {
-  const half2* h = reinterpret_cast<const half2*>(&u);
-  const float2 f0 = __half22float2(h[0]);
-  const float2 f1 = __half22float2(h[1]);
-  const float2 f2 = __half22float2(h[2]);
-  const float2 f3 = __half22float2(h[3]);
+  const float2 f0 = gdn_load_elem2<IS_BF16>(u.x);
+  const float2 f1 = gdn_load_elem2<IS_BF16>(u.y);
+  const float2 f2 = gdn_load_elem2<IS_BF16>(u.z);
+  const float2 f3 = gdn_load_elem2<IS_BF16>(u.w);
   lo = make_float4(f0.x, f0.y, f1.x, f1.y);
   hi = make_float4(f2.x, f2.y, f3.x, f3.y);
 }
 
+template <bool IS_BF16>
 __device__ __forceinline__ uint4 gdn_2f4_to_u4(const float4& lo, const float4& hi) {
-  uint4 u;
-  half2* h = reinterpret_cast<half2*>(&u);
-  h[0] = __floats2half2_rn(lo.x, lo.y);
-  h[1] = __floats2half2_rn(lo.z, lo.w);
-  h[2] = __floats2half2_rn(hi.x, hi.y);
-  h[3] = __floats2half2_rn(hi.z, hi.w);
-  return u;
+  return make_uint4(
+      gdn_store_elem2<IS_BF16>(lo.x, lo.y),
+      gdn_store_elem2<IS_BF16>(lo.z, lo.w),
+      gdn_store_elem2<IS_BF16>(hi.x, hi.y),
+      gdn_store_elem2<IS_BF16>(hi.z, hi.w));
 }
 
-// FP16 SSM state: 16 threads/row x uint4 (full 128-bit LDG.128/STG.128!), BV=8 (NV_SPLIT=16), 4 half-warps x 2 rows
-template <bool NW_FP16>
-__global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_fp16_bv8_norm_kernel(
+// 16-bit (FP16/BF16) SSM state: 16 threads/row x uint4 (full 128-bit LDG.128/STG.128!), BV=8 (NV_SPLIT=16)
+template <bool SSM_BF16, bool OUT_BF16>
+__global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_16b_bv8_norm_kernel(
     const float* __restrict__ q_tmp,
     const float* __restrict__ k_tmp,
     const float* __restrict__ v_tmp,
     const float* __restrict__ g_tmp,
     const float* __restrict__ beta_tmp,
-    const half* __restrict__ z_ptr,
+    const uint16_t* __restrict__ z_ptr,
     const void* __restrict__ norm_w,
-    half* __restrict__ ssm_state,
+    uint16_t* __restrict__ ssm_state,
     const int32_t* __restrict__ state_indices,
     float* __restrict__ o_tmp,
     int32_t* __restrict__ done_cnt,
-    half* __restrict__ out,
+    uint16_t* __restrict__ out,
     int64_t s_z0,
     int64_t s_ss_slot,
     int64_t s_out0,
     int32_t H,
     int32_t HV,
     float norm_eps,
-    bool is_silu) {
+    bool is_silu,
+    int nw_mode) {
   constexpr int NV_SPLIT = 16;
   constexpr int ROWS_PER_CTA = 8;
   const int sv = blockIdx.x;
@@ -288,8 +321,7 @@ __global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_fp16_bv8_norm_ke
   const int32_t slot = __ldg(state_indices + b);
   if (slot <= 0) {
     if (tid < ROWS_PER_CTA) {
-      out[static_cast<int64_t>(b) * s_out0 + static_cast<int64_t>(hv) * 128 + v_base + tid] =
-          __float2half_rn(0.0f);
+      out[static_cast<int64_t>(b) * s_out0 + static_cast<int64_t>(hv) * 128 + v_base + tid] = 0u;
     }
     return;
   }
@@ -310,8 +342,8 @@ __global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_fp16_bv8_norm_ke
   const float2 v2 = __ldg(reinterpret_cast<const float2*>(v_tmp + static_cast<int64_t>(bh) * 128 + v_hw));
 
   float4 h0a, h0b, h1a, h1b;
-  gdn_u4_to_2f4(u0, h0a, h0b);
-  gdn_u4_to_2f4(u1, h1a, h1b);
+  gdn_u4_to_2f4<SSM_BF16>(u0, h0a, h0b);
+  gdn_u4_to_2f4<SSM_BF16>(u1, h1a, h1b);
   h0a.x *= g_exp; h0a.y *= g_exp; h0a.z *= g_exp; h0a.w *= g_exp;
   h0b.x *= g_exp; h0b.y *= g_exp; h0b.z *= g_exp; h0b.w *= g_exp;
   h1a.x *= g_exp; h1a.y *= g_exp; h1a.z *= g_exp; h1a.w *= g_exp;
@@ -340,8 +372,8 @@ __global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_fp16_bv8_norm_ke
   __syncthreads();
   __threadfence();
 
-  pbase[0]  = gdn_2f4_to_u4(h0a, h0b);
-  pbase[16] = gdn_2f4_to_u4(h1a, h1b);
+  pbase[0]  = gdn_2f4_to_u4<SSM_BF16>(h0a, h0b);
+  pbase[16] = gdn_2f4_to_u4<SSM_BF16>(h1a, h1b);
 
   __shared__ int s_is_last;
   if (tid == 0) {
@@ -362,31 +394,27 @@ __global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_fp16_bv8_norm_ke
     __syncthreads();
     const float ss = s_red[0] + s_red[1];
     const float rstd = rsqrtf(ss * (1.0f / 128.0f) + norm_eps);
-    const half2 zh = __ldg(reinterpret_cast<const half2*>(
+    const uint32_t zh = __ldg(reinterpret_cast<const uint32_t*>(
         z_ptr + static_cast<int64_t>(b) * s_z0 + static_cast<int64_t>(hv) * 128 + tid * 2));
-    const float2 zf = __half22float2(zh);
-    float2 nwf;
-    if constexpr (NW_FP16) {
-      nwf = __half22float2(__ldg(reinterpret_cast<const half2*>(norm_w) + tid));
-    } else {
-      nwf = __ldg(reinterpret_cast<const float2*>(norm_w) + tid);
-    }
+    const float2 zf = gdn_load_elem2<OUT_BF16>(zh);
+    const float2 nwf = gdn_load_nw2(norm_w, tid, nw_mode);
     const float y0 = (ov.x * rstd * nwf.x) * gdn_dec_gate_act(zf.x, is_silu);
     const float y1 = (ov.y * rstd * nwf.y) * gdn_dec_gate_act(zf.y, is_silu);
-    *reinterpret_cast<half2*>(
+    *reinterpret_cast<uint32_t*>(
         out + static_cast<int64_t>(b) * s_out0 + static_cast<int64_t>(hv) * 128 + tid * 2) =
-        __floats2half2_rn(y0, y1);
+        gdn_store_elem2<OUT_BF16>(y0, y1);
   }
 }
 
-// FP16 SSM state large-batch: 16 threads/row x uint4 (LDG.128/STG.128), BV=16 (NV_SPLIT=8), 4 KiB/CTA!
-__global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_fp16_bv16_noatomic_kernel(
+// 16-bit (FP16/BF16) SSM state large-batch: 16 threads/row x uint4, BV=16 (NV_SPLIT=8), 4 KiB/CTA!
+template <bool SSM_BF16>
+__global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_16b_bv16_noatomic_kernel(
     const float* __restrict__ q_tmp,
     const float* __restrict__ k_tmp,
     const float* __restrict__ v_tmp,
     const float* __restrict__ g_tmp,
     const float* __restrict__ beta_tmp,
-    half* __restrict__ ssm_state,
+    uint16_t* __restrict__ ssm_state,
     const int32_t* __restrict__ state_indices,
     float* __restrict__ o_tmp,
     int64_t s_ss_slot,
@@ -410,7 +438,6 @@ __global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_fp16_bv16_noatom
   const int64_t slot_hv_off = static_cast<int64_t>(slot) * s_ss_slot + static_cast<int64_t>(hv) * 16384;
   uint4* pbase = reinterpret_cast<uint4*>(ssm_state + slot_hv_off + v_hw * 128 + hlane * 8);
 
-  // Single burst of 4 x 128-bit LDG.128 loads (4 KiB/CTA!)
   const uint4 u0 = pbase[0];
   const uint4 u1 = pbase[16];
   const uint4 u2 = pbase[32];
@@ -432,7 +459,7 @@ __global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_fp16_bv16_noatom
 #pragma unroll
   for (int r = 0; r < 4; ++r) {
     float4 ha, hb;
-    gdn_u4_to_2f4(in_u[r], ha, hb);
+    gdn_u4_to_2f4<SSM_BF16>(in_u[r], ha, hb);
     ha.x *= g_exp; ha.y *= g_exp; ha.z *= g_exp; ha.w *= g_exp;
     hb.x *= g_exp; hb.y *= g_exp; hb.z *= g_exp; hb.w *= g_exp;
     const float kv = gdn_halfwarp_sum(gdn_dec_dot8(ha, hb, k0, k1));
@@ -442,10 +469,9 @@ __global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_fp16_bv16_noatom
     hb.x = fmaf(d, k1.x, hb.x); hb.y = fmaf(d, k1.y, hb.y);
     hb.z = fmaf(d, k1.z, hb.z); hb.w = fmaf(d, k1.w, hb.w);
     o_res[r] = gdn_halfwarp_sum(gdn_dec_dot8(ha, hb, q0, q1));
-    out_u[r] = gdn_2f4_to_u4(ha, hb);
+    out_u[r] = gdn_2f4_to_u4<SSM_BF16>(ha, hb);
   }
 
-  // Single burst of 4 x 128-bit STG.128 stores!
   pbase[0]  = out_u[0];
   pbase[16] = out_u[1];
   pbase[32] = out_u[2];
@@ -457,27 +483,29 @@ __global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_fp16_bv16_noatom
   }
 }
 
-template <bool SSM_FP16, bool NW_FP16>
+// FP32 SSM state small-batch: 64 threads, BV=8 (NV_SPLIT=16), streaming .cs loads/stores + fused RMSNormGated
+template <bool OUT_BF16>
 __global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_bv8_norm_kernel(
     const float* __restrict__ q_tmp,
     const float* __restrict__ k_tmp,
     const float* __restrict__ v_tmp,
     const float* __restrict__ g_tmp,
     const float* __restrict__ beta_tmp,
-    const half* __restrict__ z_ptr,
+    const uint16_t* __restrict__ z_ptr,
     const void* __restrict__ norm_w,
-    void* __restrict__ ssm_state,
+    float* __restrict__ ssm_state,
     const int32_t* __restrict__ state_indices,
     float* __restrict__ o_tmp,
     int32_t* __restrict__ done_cnt,
-    half* __restrict__ out,
+    uint16_t* __restrict__ out,
     int64_t s_z0,
     int64_t s_ss_slot,
     int64_t s_out0,
     int32_t H,
     int32_t HV,
     float norm_eps,
-    bool is_silu) {
+    bool is_silu,
+    int nw_mode) {
   constexpr int NV_SPLIT = 16;
   constexpr int ROWS_PER_CTA = 8;
 
@@ -494,37 +522,19 @@ __global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_bv8_norm_kernel(
   const int32_t slot = __ldg(state_indices + b);
   if (slot <= 0) {
     if (tid < ROWS_PER_CTA) {
-      out[static_cast<int64_t>(b) * s_out0 + static_cast<int64_t>(hv) * 128 + v_base + tid] =
-          __float2half_rn(0.0f);
+      out[static_cast<int64_t>(b) * s_out0 + static_cast<int64_t>(hv) * 128 + v_base + tid] = 0u;
     }
     return;
   }
 
   const int v_warp = v_base + warp * 4;
   const int64_t slot_hv_off = static_cast<int64_t>(slot) * s_ss_slot + static_cast<int64_t>(hv) * 16384;
-  float4 h0, h1, h2, h3;
-  if constexpr (SSM_FP16) {
-    uint2* pbase16 = reinterpret_cast<uint2*>(
-        reinterpret_cast<half*>(ssm_state) + slot_hv_off + v_warp * 128 + lane * 4);
-    const uint2 u0 = pbase16[0];
-    const uint2 u1 = pbase16[32];
-    const uint2 u2 = pbase16[64];
-    const uint2 u3 = pbase16[96];
-    h0 = gdn_u2_to_f4(u0);
-    h1 = gdn_u2_to_f4(u1);
-    h2 = gdn_u2_to_f4(u2);
-    h3 = gdn_u2_to_f4(u3);
-  } else {
-    float4* pbase = reinterpret_cast<float4*>(
-        reinterpret_cast<float*>(ssm_state) + slot_hv_off + v_warp * 128 + lane * 4);
-    // 1. Streaming cs loads keep q_tmp/k_tmp/v_tmp/o_tmp/done_cnt 100% L2-resident!
-    h0 = gdn_ld_cs_f4(pbase);
-    h1 = gdn_ld_cs_f4(pbase + 32);
-    h2 = gdn_ld_cs_f4(pbase + 64);
-    h3 = gdn_ld_cs_f4(pbase + 96);
-  }
+  float4* pbase = reinterpret_cast<float4*>(ssm_state + slot_hv_off + v_warp * 128 + lane * 4);
+  float4 h0 = gdn_ld_cs_f4(pbase);
+  float4 h1 = gdn_ld_cs_f4(pbase + 32);
+  float4 h2 = gdn_ld_cs_f4(pbase + 64);
+  float4 h3 = gdn_ld_cs_f4(pbase + 96);
 
-  // Load L2-resident q4, k4, g_exp, beta, v[0..3] while ssm_state loads are in flight!
   const float4 q4 = __ldg(reinterpret_cast<const float4*>(
       q_tmp + (static_cast<int64_t>(b) * H + hk) * 128 + lane * 4));
   const float4 k4 = __ldg(reinterpret_cast<const float4*>(
@@ -565,7 +575,6 @@ __global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_bv8_norm_kernel(
   h3.x = fmaf(d3, k4.x, h3.x); h3.y = fmaf(d3, k4.y, h3.y);
   h3.z = fmaf(d3, k4.z, h3.z); h3.w = fmaf(d3, k4.w, h3.w);
 
-  // 2. Compute o0..3 and write o_head FIRST -> fence ONLY those 8 tiny floats!
   float o0 = gdn_dec_dot4(h0, q4);
   float o1 = gdn_dec_dot4(h1, q4);
   float o2 = gdn_dec_dot4(h2, q4);
@@ -583,26 +592,13 @@ __global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_bv8_norm_kernel(
     gdn_st_cg_f4(reinterpret_cast<float4*>(o_head + v_warp), make_float4(o0, o1, o2, o3));
   }
   __syncthreads();
-  __threadfence();  // ONLY fences the 2 tiny float4 o_head stores (zero wait for ssm_state!)
+  __threadfence();
 
-  // 3. Issue ALL 4 ssm_state stores in ONE single burst (zero DRAM read/write turnaround!)
-  if constexpr (SSM_FP16) {
-    uint2* pbase16 = reinterpret_cast<uint2*>(
-        reinterpret_cast<half*>(ssm_state) + slot_hv_off + v_warp * 128 + lane * 4);
-    pbase16[0]  = gdn_f4_to_u2(h0);
-    pbase16[32] = gdn_f4_to_u2(h1);
-    pbase16[64] = gdn_f4_to_u2(h2);
-    pbase16[96] = gdn_f4_to_u2(h3);
-  } else {
-    float4* pbase = reinterpret_cast<float4*>(
-        reinterpret_cast<float*>(ssm_state) + slot_hv_off + v_warp * 128 + lane * 4);
-    gdn_st_cs_f4(pbase, h0);
-    gdn_st_cs_f4(pbase + 32, h1);
-    gdn_st_cs_f4(pbase + 64, h2);
-    gdn_st_cs_f4(pbase + 96, h3);
-  }
+  gdn_st_cs_f4(pbase, h0);
+  gdn_st_cs_f4(pbase + 32, h1);
+  gdn_st_cs_f4(pbase + 64, h2);
+  gdn_st_cs_f4(pbase + 96, h3);
 
-  // 4. Atomic self-resetting last-CTA-wins fused RMSNormGated (64 threads x float2/half2 = 128 dims!)
   __shared__ int s_is_last;
   if (tid == 0) {
     const int old = atomicAdd(done_cnt + bh, 1);
@@ -620,35 +616,28 @@ __global__ void __launch_bounds__(64, 16) gdn_decode_recurrence_bv8_norm_kernel(
     __syncthreads();
     const float ss = s_red[0] + s_red[1];
     const float rstd = rsqrtf(ss * (1.0f / 128.0f) + norm_eps);
-    const half2 zh = __ldg(reinterpret_cast<const half2*>(
+    const uint32_t zh = __ldg(reinterpret_cast<const uint32_t*>(
         z_ptr + static_cast<int64_t>(b) * s_z0 + static_cast<int64_t>(hv) * 128 + tid * 2));
-    const float2 zf = __half22float2(zh);
-    float2 nwf;
-    if constexpr (NW_FP16) {
-      nwf = __half22float2(__ldg(reinterpret_cast<const half2*>(norm_w) + tid));
-    } else {
-      nwf = __ldg(reinterpret_cast<const float2*>(norm_w) + tid);
-    }
+    const float2 zf = gdn_load_elem2<OUT_BF16>(zh);
+    const float2 nwf = gdn_load_nw2(norm_w, tid, nw_mode);
     const float y0 = (ov.x * rstd * nwf.x) * gdn_dec_gate_act(zf.x, is_silu);
     const float y1 = (ov.y * rstd * nwf.y) * gdn_dec_gate_act(zf.y, is_silu);
-    *reinterpret_cast<half2*>(
+    *reinterpret_cast<uint32_t*>(
         out + static_cast<int64_t>(b) * s_out0 + static_cast<int64_t>(hv) * 128 + tid * 2) =
-        __floats2half2_rn(y0, y1);
+        gdn_store_elem2<OUT_BF16>(y0, y1);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 2b (bh >= 256): Zero-Fence / Zero-Atomic BV=16 (128t, 4 warps x 4 rows, NV_SPLIT=8)
-//   Streaming cs loads/stores + 2x fewer CTAs & q/k loads + ZERO __threadfence()/atomicAdd!
+// Kernel 2b (bh >= 256, FP32 state): Zero-Fence / Zero-Atomic BV=16 (128t, 4 warps x 4 rows, NV_SPLIT=8)
 // ---------------------------------------------------------------------------
-template <bool SSM_FP16>
 __global__ void __launch_bounds__(128, 8) gdn_decode_recurrence_bv8_noatomic_kernel(
     const float* __restrict__ q_tmp,
     const float* __restrict__ k_tmp,
     const float* __restrict__ v_tmp,
     const float* __restrict__ g_tmp,
     const float* __restrict__ beta_tmp,
-    void* __restrict__ ssm_state,
+    float* __restrict__ ssm_state,
     const int32_t* __restrict__ state_indices,
     float* __restrict__ o_tmp,
     int64_t s_ss_slot,
@@ -670,26 +659,11 @@ __global__ void __launch_bounds__(128, 8) gdn_decode_recurrence_bv8_noatomic_ker
 
   const int v_warp = v_base + warp * 4;
   const int64_t slot_hv_off = static_cast<int64_t>(slot) * s_ss_slot + static_cast<int64_t>(hv) * 16384;
-  float4 h0, h1, h2, h3;
-  if constexpr (SSM_FP16) {
-    uint2* pbase16 = reinterpret_cast<uint2*>(
-        reinterpret_cast<half*>(ssm_state) + slot_hv_off + v_warp * 128 + lane * 4);
-    const uint2 u0 = pbase16[0];
-    const uint2 u1 = pbase16[32];
-    const uint2 u2 = pbase16[64];
-    const uint2 u3 = pbase16[96];
-    h0 = gdn_u2_to_f4(u0);
-    h1 = gdn_u2_to_f4(u1);
-    h2 = gdn_u2_to_f4(u2);
-    h3 = gdn_u2_to_f4(u3);
-  } else {
-    float4* pbase = reinterpret_cast<float4*>(
-        reinterpret_cast<float*>(ssm_state) + slot_hv_off + v_warp * 128 + lane * 4);
-    h0 = gdn_ld_cs_f4(pbase);
-    h1 = gdn_ld_cs_f4(pbase + 32);
-    h2 = gdn_ld_cs_f4(pbase + 64);
-    h3 = gdn_ld_cs_f4(pbase + 96);
-  }
+  float4* pbase = reinterpret_cast<float4*>(ssm_state + slot_hv_off + v_warp * 128 + lane * 4);
+  float4 h0 = gdn_ld_cs_f4(pbase);
+  float4 h1 = gdn_ld_cs_f4(pbase + 32);
+  float4 h2 = gdn_ld_cs_f4(pbase + 64);
+  float4 h3 = gdn_ld_cs_f4(pbase + 96);
 
   const float4 q4 = __ldg(reinterpret_cast<const float4*>(
       q_tmp + (static_cast<int64_t>(b) * H + hk) * 128 + lane * 4));
@@ -730,21 +704,10 @@ __global__ void __launch_bounds__(128, 8) gdn_decode_recurrence_bv8_noatomic_ker
   h3.x = fmaf(d3, k4.x, h3.x); h3.y = fmaf(d3, k4.y, h3.y);
   h3.z = fmaf(d3, k4.z, h3.z); h3.w = fmaf(d3, k4.w, h3.w);
 
-  if constexpr (SSM_FP16) {
-    uint2* pbase16 = reinterpret_cast<uint2*>(
-        reinterpret_cast<half*>(ssm_state) + slot_hv_off + v_warp * 128 + lane * 4);
-    pbase16[0]  = gdn_f4_to_u2(h0);
-    pbase16[32] = gdn_f4_to_u2(h1);
-    pbase16[64] = gdn_f4_to_u2(h2);
-    pbase16[96] = gdn_f4_to_u2(h3);
-  } else {
-    float4* pbase = reinterpret_cast<float4*>(
-        reinterpret_cast<float*>(ssm_state) + slot_hv_off + v_warp * 128 + lane * 4);
-    gdn_st_cs_f4(pbase, h0);
-    gdn_st_cs_f4(pbase + 32, h1);
-    gdn_st_cs_f4(pbase + 64, h2);
-    gdn_st_cs_f4(pbase + 96, h3);
-  }
+  gdn_st_cs_f4(pbase, h0);
+  gdn_st_cs_f4(pbase + 32, h1);
+  gdn_st_cs_f4(pbase + 64, h2);
+  gdn_st_cs_f4(pbase + 96, h3);
 
   float o0 = gdn_dec_dot4(h0, q4);
   float o1 = gdn_dec_dot4(h1, q4);
@@ -762,19 +725,20 @@ __global__ void __launch_bounds__(128, 8) gdn_decode_recurrence_bv8_noatomic_ker
   }
 }
 
-template <bool NW_FP16>
-__global__ void __launch_bounds__(128, 8) gdn_decode_rmsnorm_f32_to_fp16_kernel(
+template <bool OUT_BF16>
+__global__ void __launch_bounds__(128, 8) gdn_decode_rmsnorm_f32_to_16b_kernel(
     const float* __restrict__ o_tmp,
-    const half* __restrict__ z_ptr,
+    const uint16_t* __restrict__ z_ptr,
     const void* __restrict__ norm_w,
     const int32_t* __restrict__ state_indices,
-    half* __restrict__ out,
+    uint16_t* __restrict__ out,
     int64_t s_z0,
     int64_t s_out0,
     int32_t HV,
     int32_t BH,
     float norm_eps,
-    bool is_silu) {
+    bool is_silu,
+    int nw_mode) {
   // 4 warps/CTA, 1 warp (32 threads x float4) per (b, hv) -> ZERO __syncthreads()!
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -783,7 +747,7 @@ __global__ void __launch_bounds__(128, 8) gdn_decode_rmsnorm_f32_to_fp16_kernel(
   const int b = bh / HV;
   const int hv = bh - b * HV;
   const int32_t slot = __ldg(state_indices + b);
-  half* o_row = out + static_cast<int64_t>(b) * s_out0 + static_cast<int64_t>(hv) * 128;
+  uint16_t* o_row = out + static_cast<int64_t>(b) * s_out0 + static_cast<int64_t>(hv) * 128;
   if (slot <= 0) {
     *reinterpret_cast<uint2*>(o_row + lane * 4) = make_uint2(0u, 0u);
     return;
@@ -799,26 +763,24 @@ __global__ void __launch_bounds__(128, 8) gdn_decode_rmsnorm_f32_to_fp16_kernel(
 
   const uint2 zu2 = __ldg(reinterpret_cast<const uint2*>(
       z_ptr + static_cast<int64_t>(b) * s_z0 + static_cast<int64_t>(hv) * 128) + lane);
-  const half2* zh = reinterpret_cast<const half2*>(&zu2);
-  const float2 z01 = __half22float2(zh[0]);
-  const float2 z23 = __half22float2(zh[1]);
-  float4 nw;
-  if constexpr (NW_FP16) {
-    const uint2 nwu2 = __ldg(reinterpret_cast<const uint2*>(norm_w) + lane);
-    const half2* nwh = reinterpret_cast<const half2*>(&nwu2);
-    const float2 nw01 = __half22float2(nwh[0]);
-    const float2 nw23 = __half22float2(nwh[1]);
-    nw = make_float4(nw01.x, nw01.y, nw23.x, nw23.y);
-  } else {
-    nw = __ldg(reinterpret_cast<const float4*>(norm_w) + lane);
-  }
-  uint2 out_u2;
-  half2* oh = reinterpret_cast<half2*>(&out_u2);
-  oh[0] = __floats2half2_rn((ov.x * rstd * nw.x) * gdn_dec_gate_act(z01.x, is_silu),
-                            (ov.y * rstd * nw.y) * gdn_dec_gate_act(z01.y, is_silu));
-  oh[1] = __floats2half2_rn((ov.z * rstd * nw.z) * gdn_dec_gate_act(z23.x, is_silu),
-                            (ov.w * rstd * nw.w) * gdn_dec_gate_act(z23.y, is_silu));
+  const float2 z01 = gdn_load_elem2<OUT_BF16>(zu2.x);
+  const float2 z23 = gdn_load_elem2<OUT_BF16>(zu2.y);
+  const float4 nw = gdn_load_nw4(norm_w, lane, nw_mode);
+  const uint2 out_u2 = make_uint2(
+      gdn_store_elem2<OUT_BF16>(
+          (ov.x * rstd * nw.x) * gdn_dec_gate_act(z01.x, is_silu),
+          (ov.y * rstd * nw.y) * gdn_dec_gate_act(z01.y, is_silu)),
+      gdn_store_elem2<OUT_BF16>(
+          (ov.z * rstd * nw.z) * gdn_dec_gate_act(z23.x, is_silu),
+          (ov.w * rstd * nw.w) * gdn_dec_gate_act(z23.y, is_silu)));
   *reinterpret_cast<uint2*>(o_row + lane * 4) = out_u2;
+}
+
+static inline int gdn_dtype_mode(c10::ScalarType dt) {
+  if (dt == torch::kFloat32) return 0;
+  if (dt == torch::kFloat16) return 1;
+  if (dt == torch::kBFloat16) return 2;
+  return -1;
 }
 
 void gdn_decode_fused_fp16(
@@ -841,41 +803,60 @@ void gdn_decode_fused_fp16(
     double scale,
     double norm_eps,
     bool is_silu) {
-  TORCH_CHECK(mixed_qkv.is_cuda() && mixed_qkv.dtype() == torch::kFloat16 &&
+  const auto io_dtype = mixed_qkv.dtype();
+  const bool is_bf16 = (io_dtype == torch::kBFloat16);
+  TORCH_CHECK(mixed_qkv.is_cuda() && (io_dtype == torch::kFloat16 || is_bf16) &&
               mixed_qkv.dim() == 2 && mixed_qkv.stride(1) == 1);
-  TORCH_CHECK(z.is_cuda() && z.dtype() == torch::kFloat16 &&
+  TORCH_CHECK(z.is_cuda() && z.dtype() == io_dtype &&
               (z.dim() == 2 || z.dim() == 3) && z.stride(-1) == 1);
-  TORCH_CHECK(b.is_cuda() && b.dtype() == torch::kFloat16 && b.dim() == 2 && b.stride(1) == 1);
-  TORCH_CHECK(a.is_cuda() && a.dtype() == torch::kFloat16 && a.dim() == 2 && a.stride(1) == 1);
-  TORCH_CHECK(conv_w.is_cuda() && conv_w.dtype() == torch::kFloat16 &&
+  TORCH_CHECK(b.is_cuda() && b.dtype() == io_dtype && b.dim() == 2 && b.stride(1) == 1);
+  TORCH_CHECK(a.is_cuda() && a.dtype() == io_dtype && a.dim() == 2 && a.stride(1) == 1);
+  TORCH_CHECK(conv_w.is_cuda() && conv_w.dtype() == io_dtype &&
               conv_w.is_contiguous() && conv_w.dim() == 2 && conv_w.size(1) == 4);
-  TORCH_CHECK(conv_state.is_cuda() && conv_state.dtype() == torch::kFloat16 &&
+  TORCH_CHECK(conv_state.is_cuda() && conv_state.dtype() == io_dtype &&
               conv_state.dim() == 3 && conv_state.size(2) == 3);
-  TORCH_CHECK(ssm_state.is_cuda() &&
-              (ssm_state.dtype() == torch::kFloat32 || ssm_state.dtype() == torch::kFloat16) &&
+  const int ssm_mode = gdn_dtype_mode(ssm_state.scalar_type());
+  const int dt_mode = gdn_dtype_mode(dt_bias.scalar_type());
+  const int nw_mode = gdn_dtype_mode(norm_weight.scalar_type());
+  TORCH_CHECK(ssm_state.is_cuda() && ssm_mode >= 0 &&
               ssm_state.dim() == 4 && ssm_state.size(2) == 128 && ssm_state.size(3) == 128 &&
-              ssm_state.stride(3) == 1 && ssm_state.stride(2) == 128 && ssm_state.stride(1) == 16384);
+              ssm_state.stride(3) == 1 && ssm_state.stride(2) == 128 && ssm_state.stride(1) == 16384 &&
+              (ssm_state.stride(0) & (ssm_mode == 0 ? 3 : 7)) == 0);
   TORCH_CHECK(A_log.is_cuda() && A_log.dtype() == torch::kFloat32 && A_log.is_contiguous());
-  TORCH_CHECK(dt_bias.is_cuda() && dt_bias.is_contiguous() &&
-              (dt_bias.dtype() == torch::kFloat32 || dt_bias.dtype() == torch::kFloat16));
+  TORCH_CHECK(dt_bias.is_cuda() && dt_bias.is_contiguous() && dt_mode >= 0);
   TORCH_CHECK(norm_weight.is_cuda() && norm_weight.is_contiguous() && norm_weight.numel() == 128 &&
-              (norm_weight.dtype() == torch::kFloat32 || norm_weight.dtype() == torch::kFloat16));
+              nw_mode >= 0);
   TORCH_CHECK(state_indices.is_cuda() && state_indices.dtype() == torch::kInt32 &&
               state_indices.is_contiguous());
-  TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kFloat16 &&
+  TORCH_CHECK(out.is_cuda() && out.dtype() == io_dtype &&
               (out.dim() == 2 || out.dim() == 3) && out.stride(-1) == 1);
 
   const int32_t B = static_cast<int32_t>(mixed_qkv.size(0));
   const int32_t H = static_cast<int32_t>(num_k_heads);
   const int32_t HV = static_cast<int32_t>(ssm_state.size(1));
   TORCH_CHECK(H > 0 && HV > 0 && (HV % H) == 0);
-  TORCH_CHECK(mixed_qkv.size(1) == (2 * H + HV) * 128);
+  const int64_t cdim = static_cast<int64_t>(2 * H + HV) * 128;
+  TORCH_CHECK(mixed_qkv.size(1) == cdim && conv_w.size(0) == cdim && conv_state.size(1) == cdim);
   if (B == 0) return;
 
   const int64_t s_z0 = z.stride(0);
   const int64_t s_out0 = out.stride(0);
-  if (z.dim() == 3) TORCH_CHECK(z.stride(1) == 128);
-  if (out.dim() == 3) TORCH_CHECK(out.stride(1) == 128);
+  if (z.dim() == 3) {
+    TORCH_CHECK(z.size(1) == HV && z.size(2) == 128 && z.stride(1) == 128);
+  } else {
+    TORCH_CHECK(z.size(1) == HV * 128);
+  }
+  if (out.dim() == 3) {
+    TORCH_CHECK(out.size(1) == HV && out.size(2) == 128 && out.stride(1) == 128);
+  } else {
+    TORCH_CHECK(out.size(1) == HV * 128);
+  }
+  TORCH_CHECK((s_z0 & 7) == 0 && (s_out0 & 7) == 0,
+              "gdn_decode_fused_fp16 requires z/out row stride divisible by 8");
+  TORCH_CHECK(is_aligned16(conv_w.data_ptr()) && is_aligned16(ssm_state.data_ptr()) &&
+              is_aligned16(norm_weight.data_ptr()) && is_aligned16(z.data_ptr()) &&
+              is_aligned16(out.data_ptr()) && is_aligned16(scratch_f32.data_ptr()),
+              "gdn_decode_fused_fp16 requires 16-byte aligned pointers for vectorized loads/stores");
 
   const int64_t bh = static_cast<int64_t>(B) * HV;
   const int64_t q_elems = static_cast<int64_t>(B) * H * 128;
@@ -896,33 +877,31 @@ void gdn_decode_fused_fp16(
               scratch_f32.device() == dev && done_cnt.device() == dev,
               "gdn_decode_fused_fp16 requires all tensors on the same CUDA device");
   TORCH_CHECK(state_indices.numel() >= B && b.size(0) == B && a.size(0) == B &&
+              b.size(1) == HV && a.size(1) == HV &&
               z.size(0) == B && out.size(0) == B &&
               A_log.numel() == HV && dt_bias.numel() == HV,
               "gdn_decode_fused_fp16 metadata shape mismatch");
   const bool has_bias = conv_b.has_value() && conv_b.value().defined();
   if (has_bias) {
     const auto& cb = conv_b.value();
-    TORCH_CHECK(cb.is_cuda() && cb.device() == dev && cb.dtype() == torch::kFloat16 &&
-                cb.is_contiguous() && cb.numel() == (2 * H + HV) * 128);
+    TORCH_CHECK(cb.is_cuda() && cb.device() == dev && cb.dtype() == io_dtype &&
+                cb.is_contiguous() && cb.numel() == cdim);
   }
-  const half* bias_ptr = has_bias ? reinterpret_cast<const half*>(conv_b.value().data_ptr<at::Half>()) : nullptr;
-  const bool dt_fp16 = (dt_bias.dtype() == torch::kFloat16);
-  const bool nw_fp16 = (norm_weight.dtype() == torch::kFloat16);
-  const bool ssm_fp16 = (ssm_state.dtype() == torch::kFloat16);
+  const uint16_t* bias_ptr = has_bias ? reinterpret_cast<const uint16_t*>(conv_b.value().data_ptr()) : nullptr;
 
   c10::DeviceGuard device_guard(dev);
-  const half* qkv_p = reinterpret_cast<const half*>(mixed_qkv.data_ptr<at::Half>());
-  const half* z_p = reinterpret_cast<const half*>(z.data_ptr<at::Half>());
-  const half* b_p = reinterpret_cast<const half*>(b.data_ptr<at::Half>());
-  const half* a_p = reinterpret_cast<const half*>(a.data_ptr<at::Half>());
-  const half* cw_p = reinterpret_cast<const half*>(conv_w.data_ptr<at::Half>());
-  half* cs_p = reinterpret_cast<half*>(conv_state.data_ptr<at::Half>());
+  const uint16_t* qkv_p = reinterpret_cast<const uint16_t*>(mixed_qkv.data_ptr());
+  const uint16_t* z_p = reinterpret_cast<const uint16_t*>(z.data_ptr());
+  const uint16_t* b_p = reinterpret_cast<const uint16_t*>(b.data_ptr());
+  const uint16_t* a_p = reinterpret_cast<const uint16_t*>(a.data_ptr());
+  const uint16_t* cw_p = reinterpret_cast<const uint16_t*>(conv_w.data_ptr());
+  uint16_t* cs_p = reinterpret_cast<uint16_t*>(conv_state.data_ptr());
   void* ss_p = ssm_state.data_ptr();
   const float* alog_p = A_log.data_ptr<float>();
   const void* dtb_p = dt_bias.data_ptr();
   const void* nw_p = norm_weight.data_ptr();
   const int32_t* idx_p = state_indices.data_ptr<int32_t>();
-  half* out_p = reinterpret_cast<half*>(out.data_ptr<at::Half>());
+  uint16_t* out_p = reinterpret_cast<uint16_t*>(out.data_ptr());
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
 
   float* q_tmp = scratch_f32.data_ptr<float>();
@@ -934,88 +913,83 @@ void gdn_decode_fused_fp16(
   int32_t* done_p = done_cnt.data_ptr<int32_t>();
 
   const dim3 grid_conv(2 * H + HV, B);
-  if (!has_bias && !dt_fp16) {
-    gdn_decode_conv_l2_gate_kernel<false, false><<<grid_conv, 128, 0, stream>>>(
-        qkv_p, b_p, a_p, cw_p, bias_ptr, cs_p, alog_p, dtb_p, idx_p,
-        q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp,
-        mixed_qkv.stride(0), b.stride(0), a.stride(0),
-        conv_state.stride(0), conv_state.stride(1), conv_state.stride(2),
-        H, HV, static_cast<float>(scale));
-  } else if (!has_bias && dt_fp16) {
-    gdn_decode_conv_l2_gate_kernel<false, true><<<grid_conv, 128, 0, stream>>>(
-        qkv_p, b_p, a_p, cw_p, bias_ptr, cs_p, alog_p, dtb_p, idx_p,
-        q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp,
-        mixed_qkv.stride(0), b.stride(0), a.stride(0),
-        conv_state.stride(0), conv_state.stride(1), conv_state.stride(2),
-        H, HV, static_cast<float>(scale));
-  } else if (has_bias && !dt_fp16) {
-    gdn_decode_conv_l2_gate_kernel<true, false><<<grid_conv, 128, 0, stream>>>(
-        qkv_p, b_p, a_p, cw_p, bias_ptr, cs_p, alog_p, dtb_p, idx_p,
-        q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp,
-        mixed_qkv.stride(0), b.stride(0), a.stride(0),
-        conv_state.stride(0), conv_state.stride(1), conv_state.stride(2),
-        H, HV, static_cast<float>(scale));
+#define LAUNCH_DEC_CONV(HB, BF)                                                     \
+  gdn_decode_conv_l2_gate_kernel<HB, BF><<<grid_conv, 128, 0, stream>>>(            \
+      qkv_p, b_p, a_p, cw_p, bias_ptr, cs_p, alog_p, dtb_p, idx_p,                  \
+      q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp,                                         \
+      mixed_qkv.stride(0), b.stride(0), a.stride(0),                                \
+      conv_state.stride(0), conv_state.stride(1), conv_state.stride(2),             \
+      H, HV, static_cast<float>(scale), dt_mode)
+  if (!is_bf16) {
+    if (!has_bias) LAUNCH_DEC_CONV(false, false);
+    else           LAUNCH_DEC_CONV(true,  false);
   } else {
-    gdn_decode_conv_l2_gate_kernel<true, true><<<grid_conv, 128, 0, stream>>>(
-        qkv_p, b_p, a_p, cw_p, bias_ptr, cs_p, alog_p, dtb_p, idx_p,
-        q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp,
-        mixed_qkv.stride(0), b.stride(0), a.stride(0),
-        conv_state.stride(0), conv_state.stride(1), conv_state.stride(2),
-        H, HV, static_cast<float>(scale));
+    if (!has_bias) LAUNCH_DEC_CONV(false, true);
+    else           LAUNCH_DEC_CONV(true,  true);
   }
+#undef LAUNCH_DEC_CONV
 
   const dim3 grid_rec(16, static_cast<uint32_t>(bh));
-  if (ssm_fp16) {
-    half* ss_h = reinterpret_cast<half*>(ss_p);
+  const dim3 grid_norm((static_cast<uint32_t>(bh) + 3u) / 4u);
+  const float eps_f = static_cast<float>(norm_eps);
+
+  if (ssm_mode != 0) {
+    uint16_t* ss_16 = reinterpret_cast<uint16_t*>(ss_p);
+    const bool ssm_bf16 = (ssm_mode == 2);
     if (bh >= 512) {
-      const dim3 grid_fp16_noat(8, static_cast<uint32_t>(bh));
-      gdn_decode_recurrence_fp16_bv16_noatomic_kernel<<<grid_fp16_noat, 64, 0, stream>>>(
-          q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp, ss_h, idx_p, o_tmp, ssm_state.stride(0), H, HV);
-      const dim3 grid_norm((static_cast<uint32_t>(bh) + 3u) / 4u);
-      if (nw_fp16) {
-        gdn_decode_rmsnorm_f32_to_fp16_kernel<true><<<grid_norm, 128, 0, stream>>>(
-            o_tmp, z_p, nw_p, idx_p, out_p, s_z0, s_out0, HV, static_cast<int32_t>(bh),
-            static_cast<float>(norm_eps), is_silu);
+      const dim3 grid_16_noat(8, static_cast<uint32_t>(bh));
+      if (ssm_bf16) {
+        gdn_decode_recurrence_16b_bv16_noatomic_kernel<true><<<grid_16_noat, 64, 0, stream>>>(
+            q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp, ss_16, idx_p, o_tmp, ssm_state.stride(0), H, HV);
       } else {
-        gdn_decode_rmsnorm_f32_to_fp16_kernel<false><<<grid_norm, 128, 0, stream>>>(
+        gdn_decode_recurrence_16b_bv16_noatomic_kernel<false><<<grid_16_noat, 64, 0, stream>>>(
+            q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp, ss_16, idx_p, o_tmp, ssm_state.stride(0), H, HV);
+      }
+      if (is_bf16) {
+        gdn_decode_rmsnorm_f32_to_16b_kernel<true><<<grid_norm, 128, 0, stream>>>(
             o_tmp, z_p, nw_p, idx_p, out_p, s_z0, s_out0, HV, static_cast<int32_t>(bh),
-            static_cast<float>(norm_eps), is_silu);
+            eps_f, is_silu, nw_mode);
+      } else {
+        gdn_decode_rmsnorm_f32_to_16b_kernel<false><<<grid_norm, 128, 0, stream>>>(
+            o_tmp, z_p, nw_p, idx_p, out_p, s_z0, s_out0, HV, static_cast<int32_t>(bh),
+            eps_f, is_silu, nw_mode);
       }
     } else {
-      if (nw_fp16) {
-        gdn_decode_recurrence_fp16_bv8_norm_kernel<true><<<grid_rec, 64, 0, stream>>>(
-            q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp, z_p, nw_p, ss_h, idx_p, o_tmp, done_p, out_p,
-            s_z0, ssm_state.stride(0), s_out0, H, HV, static_cast<float>(norm_eps), is_silu);
-      } else {
-        gdn_decode_recurrence_fp16_bv8_norm_kernel<false><<<grid_rec, 64, 0, stream>>>(
-            q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp, z_p, nw_p, ss_h, idx_p, o_tmp, done_p, out_p,
-            s_z0, ssm_state.stride(0), s_out0, H, HV, static_cast<float>(norm_eps), is_silu);
-      }
+#define LAUNCH_REC16(SB, OB)                                                           \
+  gdn_decode_recurrence_16b_bv8_norm_kernel<SB, OB><<<grid_rec, 64, 0, stream>>>(      \
+      q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp, z_p, nw_p, ss_16, idx_p, o_tmp, done_p,    \
+      out_p, s_z0, ssm_state.stride(0), s_out0, H, HV, eps_f, is_silu, nw_mode)
+      if (!ssm_bf16 && !is_bf16)      LAUNCH_REC16(false, false);
+      else if (!ssm_bf16 && is_bf16)  LAUNCH_REC16(false, true);
+      else if (ssm_bf16 && !is_bf16)  LAUNCH_REC16(true,  false);
+      else                            LAUNCH_REC16(true,  true);
+#undef LAUNCH_REC16
     }
   } else if (bh >= 256) {
-    // V5: Zero-fence/zero-atomic BV=16 (128t, 8 splits) + streaming .cs loads/stores for B >= 8!
     const dim3 grid_rec16(8, static_cast<uint32_t>(bh));
-    gdn_decode_recurrence_bv8_noatomic_kernel<false><<<grid_rec16, 128, 0, stream>>>(
-        q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp, ss_p, idx_p, o_tmp, ssm_state.stride(0), H, HV);
-    const dim3 grid_norm((static_cast<uint32_t>(bh) + 3u) / 4u);
-    if (nw_fp16) {
-      gdn_decode_rmsnorm_f32_to_fp16_kernel<true><<<grid_norm, 128, 0, stream>>>(
+    gdn_decode_recurrence_bv8_noatomic_kernel<<<grid_rec16, 128, 0, stream>>>(
+        q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp, reinterpret_cast<float*>(ss_p),
+        idx_p, o_tmp, ssm_state.stride(0), H, HV);
+    if (is_bf16) {
+      gdn_decode_rmsnorm_f32_to_16b_kernel<true><<<grid_norm, 128, 0, stream>>>(
           o_tmp, z_p, nw_p, idx_p, out_p, s_z0, s_out0, HV, static_cast<int32_t>(bh),
-          static_cast<float>(norm_eps), is_silu);
+          eps_f, is_silu, nw_mode);
     } else {
-      gdn_decode_rmsnorm_f32_to_fp16_kernel<false><<<grid_norm, 128, 0, stream>>>(
+      gdn_decode_rmsnorm_f32_to_16b_kernel<false><<<grid_norm, 128, 0, stream>>>(
           o_tmp, z_p, nw_p, idx_p, out_p, s_z0, s_out0, HV, static_cast<int32_t>(bh),
-          static_cast<float>(norm_eps), is_silu);
+          eps_f, is_silu, nw_mode);
     }
   } else {
-    if (nw_fp16) {
-      gdn_decode_recurrence_bv8_norm_kernel<false, true><<<grid_rec, 64, 0, stream>>>(
-          q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp, z_p, nw_p, ss_p, idx_p, o_tmp, done_p, out_p,
-          s_z0, ssm_state.stride(0), s_out0, H, HV, static_cast<float>(norm_eps), is_silu);
+    if (is_bf16) {
+      gdn_decode_recurrence_bv8_norm_kernel<true><<<grid_rec, 64, 0, stream>>>(
+          q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp, z_p, nw_p, reinterpret_cast<float*>(ss_p),
+          idx_p, o_tmp, done_p, out_p, s_z0, ssm_state.stride(0), s_out0, H, HV,
+          eps_f, is_silu, nw_mode);
     } else {
-      gdn_decode_recurrence_bv8_norm_kernel<false, false><<<grid_rec, 64, 0, stream>>>(
-          q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp, z_p, nw_p, ss_p, idx_p, o_tmp, done_p, out_p,
-          s_z0, ssm_state.stride(0), s_out0, H, HV, static_cast<float>(norm_eps), is_silu);
+      gdn_decode_recurrence_bv8_norm_kernel<false><<<grid_rec, 64, 0, stream>>>(
+          q_tmp, k_tmp, v_tmp, g_tmp, beta_tmp, z_p, nw_p, reinterpret_cast<float*>(ss_p),
+          idx_p, o_tmp, done_p, out_p, s_z0, ssm_state.stride(0), s_out0, H, HV,
+          eps_f, is_silu, nw_mode);
     }
   }
 }

@@ -40,17 +40,28 @@ def chunk_gated_delta_rule_fwd(
     if (
         SUPPRESS_LEVEL < 3
         and FLA_CHUNK_SIZE == 64
-        and q.dtype == torch.float16
-        and k.dtype == torch.float16
-        and v.dtype == torch.float16
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and k.dtype == q.dtype
+        and v.dtype == q.dtype
         and q.shape[-1] == 128
         and v.shape[-1] == 128
         and v.shape[-2] % q.shape[-2] == 0
-        and (initial_state is None or initial_state.dtype == torch.float32)
+        and (
+            initial_state is None
+            or initial_state.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        )
     ):
+        from vllm.attpatt_v100 import bf16 as _v100_bf16
         from vllm.attpatt_v100 import ops as _v100_ops
 
-        if _v100_ops.gdn_prefill_enabled(q.device):
+        if (
+            _v100_ops.gdn_prefill_enabled(q.device)
+            and _v100_bf16.sm70_low_prec_dtype_ok(q.dtype)
+            and _v100_ops.is_16b_aligned(q)
+            and _v100_ops.is_16b_aligned(k)
+            and _v100_ops.is_16b_aligned(v)
+            and (core_attn_out is None or _v100_ops.is_16b_aligned(core_attn_out))
+        ):
             o, final_state = _v100_ops.gdn_chunk_prefill(
                 q=q,
                 k=k,

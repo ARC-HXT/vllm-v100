@@ -1342,6 +1342,7 @@ def gdn_prefill_full(
     g_stride = (L * HV + 63) & ~63
     need_f32 = 2 * g_stride
     dev = mixed_qkv.device
+    ensure_prewarmed(dev)
     ws16 = _get_gdn_prefill_scratch(dev, need_f16)
     ws32 = _get_gdn_prefill_scratch_f32(dev, need_f32)
     torch.ops._attpatt_v100_ops.gdn_prefill_full_fp16(
@@ -1443,6 +1444,7 @@ def gdn_prefill_full_norm(
     g_stride = (L * HV + 63) & ~63
     need_f32 = 2 * g_stride
     dev = mixed_qkv.device
+    ensure_prewarmed(dev)
     ws16 = _get_gdn_prefill_scratch(dev, need_f16)
     ws32 = _get_gdn_prefill_scratch_f32(dev, need_f32)
     torch.ops._attpatt_v100_ops.gdn_prefill_full_norm_fp16(
@@ -1506,9 +1508,10 @@ def fused_conv1d_post_conv_prefill(
     H = num_k_heads
     HV = A_log.shape[0]
     dev = mixed_qkv.device
-    q_out = torch.empty((L, H, 128), dtype=torch.float16, device=dev)
-    k_out = torch.empty((L, H, 128), dtype=torch.float16, device=dev)
-    v_out = torch.empty((L, HV, 128), dtype=torch.float16, device=dev)
+    io_dtype = mixed_qkv.dtype
+    q_out = torch.empty((L, H, 128), dtype=io_dtype, device=dev)
+    k_out = torch.empty((L, H, 128), dtype=io_dtype, device=dev)
+    v_out = torch.empty((L, HV, 128), dtype=io_dtype, device=dev)
     g_out = torch.empty((L, HV), dtype=torch.float32, device=dev)
     beta_out = torch.empty((L, HV), dtype=torch.float32, device=dev)
     if L == 0:
@@ -1584,8 +1587,15 @@ def gdn_chunk_prefill(
         g = g.to(torch.float32).contiguous()
     if beta.dtype != torch.float32 or not beta.is_contiguous():
         beta = beta.to(torch.float32).contiguous()
-    if initial_state is not None and (initial_state.dtype != torch.float32 or not initial_state.is_contiguous()):
-        initial_state = initial_state.to(torch.float32).contiguous()
+    if initial_state is not None:
+        if initial_state.dtype not in (
+            torch.float32,
+            torch.float16,
+            torch.bfloat16,
+        ):
+            initial_state = initial_state.to(torch.float32)
+        if not initial_state.is_contiguous():
+            initial_state = initial_state.contiguous()
 
     if cu_seqlens is not None:
         from vllm.third_party.flash_linear_attention.ops.index import (
@@ -1619,8 +1629,10 @@ def gdn_chunk_prefill(
         if output_final_state
         else None
     )
-    # V8 minimum-bytes workspace: ONLY Ai [bth, 64] + Aqk [bth, 64] = bth * 128 halves
-    need_f16 = q.size(0) * q.size(1) * H * 128
+    # V8 minimum-bytes workspace: Ai [bth, 64] + Aqk [bth, 64] (+ e_aqk [bthg] for BF16)
+    ensure_prewarmed(q.device)
+    extra_bf16 = q.size(2) if q.dtype == torch.bfloat16 else 0
+    need_f16 = q.size(0) * q.size(1) * (H * 128 + extra_bf16)
     scratch_f16 = _get_gdn_prefill_scratch(q.device, need_f16)
 
     torch.ops._attpatt_v100_ops.gdn_chunk_prefill_fp16(
@@ -2018,6 +2030,7 @@ def gdn_decode_fused(
     if state_indices.dtype != torch.int32 or not state_indices.is_contiguous():
         state_indices = state_indices.to(torch.int32).contiguous()
 
+    ensure_prewarmed(mixed_qkv.device)
     ws, done = reserve_gdn_decode_workspace(mixed_qkv.device, B, num_k_heads, HV)
     torch.ops._attpatt_v100_ops.gdn_decode_fused_fp16(
         mixed_qkv,

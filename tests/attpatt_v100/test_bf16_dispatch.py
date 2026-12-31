@@ -637,3 +637,22 @@ def test_ops_available_reload_clears_cached_moe_bf16_op(monkeypatch) -> None:
     monkeypatch.setenv("ATTPATT_V100_OPS_SO", "/nonexistent/libattpatt_v100_ops.so")
     assert v100_ops.available() is False
     assert v100_ops._c_moe_decode_bf16_packed is None
+
+
+def test_r5_bf16_gdn_and_qwen2_moe_mlp_dispatch_cpu(monkeypatch) -> None:
+    """CPU check: BF16 GDN dtype gating, rollback, and Qwen2MoeMLP fused wiring."""
+    from vllm.attpatt_v100 import bf16 as v100_bf16
+    from vllm.model_executor.models import qwen2_moe as q2m_mod
+
+    _enable_v100_bf16(monkeypatch, enabled=True)
+    assert v100_bf16.sm70_low_prec_dtype_ok(torch.float16) is True
+    assert v100_bf16.sm70_low_prec_dtype_ok(torch.bfloat16) is True
+    assert v100_bf16.sm70_low_prec_dtype_ok(torch.float32) is False
+
+    # Rollback ATTPATT_V100_BF16=0 disables BF16 GDN while keeping FP16 active.
+    monkeypatch.setenv("ATTPATT_V100_BF16", "0")
+    assert v100_bf16.sm70_low_prec_dtype_ok(torch.bfloat16) is False
+    assert v100_bf16.sm70_low_prec_dtype_ok(torch.float16) is True
+
+    # Qwen2MoeMLP imports _v100_bf16 and delegates BF16 path via apply_bf16_fused_mlp.
+    assert hasattr(q2m_mod, "_v100_bf16")

@@ -369,28 +369,53 @@ __global__ void __launch_bounds__(128, 8) moe_smallm_w2_sum_kernel(
       const int p1 = p0 + 2;
       const int32_t e0 = __ldg(topk_ids + p0);
       const int32_t e1 = __ldg(topk_ids + p1);
-      const uint4* i0 = inter_u4 + static_cast<int64_t>(p0) * n_vecs;
-      const uint4* i1 = inter_u4 + static_cast<int64_t>(p1) * n_vecs;
-      const uint4* w0 = w2_u4 + (static_cast<int64_t>(e0) * K + kr) * n_vecs;
-      const uint4* w1 = w2_u4 + (static_cast<int64_t>(e1) * K + kr) * n_vecs;
-      float dot0 = 0.0f, dot1 = 0.0f;
-      for (int nv = hlane; nv < n_vecs; nv += 16) {
-        dot0 += moe_dot8<IS_BF16>(__ldg(i0 + nv), __ldg(w0 + nv));
-        dot1 += moe_dot8<IS_BF16>(__ldg(i1 + nv), __ldg(w1 + nv));
+      const bool v0 = (static_cast<uint32_t>(e0) < static_cast<uint32_t>(E_local));
+      const bool v1 = (static_cast<uint32_t>(e1) < static_cast<uint32_t>(E_local));
+      if (v0 && v1) {
+        const uint4* i0 = inter_u4 + static_cast<int64_t>(p0) * n_vecs;
+        const uint4* i1 = inter_u4 + static_cast<int64_t>(p1) * n_vecs;
+        const uint4* w0 = w2_u4 + (static_cast<int64_t>(e0) * K + kr) * n_vecs;
+        const uint4* w1 = w2_u4 + (static_cast<int64_t>(e1) * K + kr) * n_vecs;
+        float dot0 = 0.0f, dot1 = 0.0f;
+        for (int nv = hlane; nv < n_vecs; nv += 16) {
+          dot0 += moe_dot8<IS_BF16>(__ldg(i0 + nv), __ldg(w0 + nv));
+          dot1 += moe_dot8<IS_BF16>(__ldg(i1 + nv), __ldg(w1 + nv));
+        }
+        accum_slot(dot0, __ldg(topk_weights + p0), e0);
+        accum_slot(dot1, __ldg(topk_weights + p1), e1);
+      } else {
+        if (v0) {
+          const uint4* i0 = inter_u4 + static_cast<int64_t>(p0) * n_vecs;
+          const uint4* w0 = w2_u4 + (static_cast<int64_t>(e0) * K + kr) * n_vecs;
+          float dot0 = 0.0f;
+          for (int nv = hlane; nv < n_vecs; nv += 16) {
+            dot0 += moe_dot8<IS_BF16>(__ldg(i0 + nv), __ldg(w0 + nv));
+          }
+          accum_slot(dot0, __ldg(topk_weights + p0), e0);
+        }
+        if (v1) {
+          const uint4* i1 = inter_u4 + static_cast<int64_t>(p1) * n_vecs;
+          const uint4* w1 = w2_u4 + (static_cast<int64_t>(e1) * K + kr) * n_vecs;
+          float dot1 = 0.0f;
+          for (int nv = hlane; nv < n_vecs; nv += 16) {
+            dot1 += moe_dot8<IS_BF16>(__ldg(i1 + nv), __ldg(w1 + nv));
+          }
+          accum_slot(dot1, __ldg(topk_weights + p1), e1);
+        }
       }
-      accum_slot(dot0, __ldg(topk_weights + p0), e0);
-      accum_slot(dot1, __ldg(topk_weights + p1), e1);
     }
     if (s < topk) {
       const int p0 = p_base + s;
       const int32_t e0 = __ldg(topk_ids + p0);
-      const uint4* i0 = inter_u4 + static_cast<int64_t>(p0) * n_vecs;
-      const uint4* w0 = w2_u4 + (static_cast<int64_t>(e0) * K + kr) * n_vecs;
-      float dot0 = 0.0f;
-      for (int nv = hlane; nv < n_vecs; nv += 16) {
-        dot0 += moe_dot8<IS_BF16>(__ldg(i0 + nv), __ldg(w0 + nv));
+      if (static_cast<uint32_t>(e0) < static_cast<uint32_t>(E_local)) {
+        const uint4* i0 = inter_u4 + static_cast<int64_t>(p0) * n_vecs;
+        const uint4* w0 = w2_u4 + (static_cast<int64_t>(e0) * K + kr) * n_vecs;
+        float dot0 = 0.0f;
+        for (int nv = hlane; nv < n_vecs; nv += 16) {
+          dot0 += moe_dot8<IS_BF16>(__ldg(i0 + nv), __ldg(w0 + nv));
+        }
+        accum_slot(dot0, __ldg(topk_weights + p0), e0);
       }
-      accum_slot(dot0, __ldg(topk_weights + p0), e0);
     }
   } else {
     for (int s = half_id; s < topk; s += 2) {

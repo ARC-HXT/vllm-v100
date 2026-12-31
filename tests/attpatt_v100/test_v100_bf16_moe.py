@@ -1133,3 +1133,49 @@ def test_moe_decode_bf16_sum_vec8_canonical_nan(
     assert torch.equal(
         bits_nan, torch.full_like(bits_nan, 0x7FC0)
     ), f"Expected 0x7FC0 for payload NaN, got 0x{int(bits_nan[0].item()):04X}"
+
+
+@pytest.mark.parametrize("m", [1, 4])
+@pytest.mark.parametrize("mode", ["all_neg1", "mixed", "oob"])
+def test_moe_decode_bf16_regime1_invalid_topk_ids_no_emap(m: int, mode: str) -> None:
+    """Regime 1 without expert_map must safely skip invalid topk_ids (<0 or >=E).
+
+    Piecewise CUDA Graph capture in vLLM V1 populates dummy topk_ids=-1 when
+    TP>1 and EP=False (expert_map=None).
+    """
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(9100 + m)
+    e_local, k, n_inter, topk = 64, 256, 128, 8
+    x = torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16) * 0.25
+    w1_ref = torch.randn(
+        e_local, 2 * n_inter, k, generator=g, device=dev, dtype=torch.bfloat16
+    ) * 0.05
+    w2_ref = torch.randn(
+        e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
+    ) * 0.05
+    w1, w2, ew_kw = _pack_moe_pair(w1_ref, w2_ref)
+    tw = torch.full((m, topk), 1.0 / topk, dtype=torch.float32, device=dev)
+
+    if mode == "all_neg1":
+        tids = torch.full((m, topk), -1, dtype=torch.int32, device=dev)
+    elif mode == "oob":
+        tids = torch.full((m, topk), e_local + 5, dtype=torch.int32, device=dev)
+    else:
+        tids = torch.full((m, topk), -1, dtype=torch.int32, device=dev)
+        tids[:, 0] = 3
+        tids[:, 3] = 17
+
+    out = v100_ops.moe_decode_bf16(
+        x, w1, w2, tw, tids, expert_map=None, **ew_kw
+    )
+    torch.cuda.synchronize()
+    assert out.shape == (m, k) and out.dtype == torch.bfloat16
+    assert torch.isfinite(out).all()
+    if mode in ("all_neg1", "oob"):
+        assert torch.equal(out, torch.zeros_like(out))
+    else:
+        emap = torch.arange(e_local, dtype=torch.int32, device=dev)
+        out_ep = v100_ops.moe_decode_bf16(
+            x, w1, w2, tw, tids, expert_map=emap, **ew_kw
+        )
+        assert torch.equal(out.view(torch.uint16), out_ep.view(torch.uint16))

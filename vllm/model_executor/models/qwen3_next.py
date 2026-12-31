@@ -9,6 +9,7 @@ import torch
 from torch import nn
 from transformers import Qwen3NextConfig
 
+from vllm.attpatt_v100 import bf16 as _v100_bf16
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.distributed import (
@@ -628,14 +629,35 @@ class Qwen3NextDecoderLayer(nn.Module):
             hidden_states = tensor_model_parallel_reduce_scatter(hidden_states, 0)
 
         # Fully Connected
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        if self.use_attn_reduce_scatter_for_moe:
-            hidden_states = self.mlp(
+        mlp_out = (
+            _v100_bf16.apply_bf16_norm_pack_mlp(
+                self.post_attention_layernorm,
+                self.mlp,
                 hidden_states,
-                already_sequence_parallel=True,
+                residual,
+                0,
+                unit_offset=True,
             )
+            if (
+                not self.use_attn_reduce_scatter_for_moe
+                and type(self.mlp) is Qwen3NextMLP
+                and self.mlp.expert_gate is None
+            )
+            else None
+        )
+        if mlp_out is not None:
+            hidden_states = mlp_out
         else:
-            hidden_states = self.mlp(hidden_states)
+            hidden_states, residual = self.post_attention_layernorm(
+                hidden_states, residual
+            )
+            if self.use_attn_reduce_scatter_for_moe:
+                hidden_states = self.mlp(
+                    hidden_states,
+                    already_sequence_parallel=True,
+                )
+            else:
+                hidden_states = self.mlp(hidden_states)
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:
