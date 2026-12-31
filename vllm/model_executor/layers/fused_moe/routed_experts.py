@@ -278,7 +278,18 @@ class RoutedExperts(PluggableLayer):
         if quant_config is not None:
             quant_method = resolve_quant_method(quant_config, self, prefix)
         if quant_method is None:
-            quant_method = UnquantizedFusedMoEMethod(moe_config)
+            if (
+                quant_config is None
+                and moe_config.in_dtype == torch.bfloat16
+                and self.params_dtype == torch.bfloat16
+            ):
+                from vllm.attpatt_v100 import bf16 as _v100_bf16
+                from vllm.attpatt_v100 import ops as _v100_ops
+
+                if _v100_bf16.v100_bf16_enabled() and _v100_ops.moe_enabled():
+                    quant_method = _v100_bf16.VoltaBF16FusedMoEMethod(moe_config)
+            if quant_method is None:
+                quant_method = UnquantizedFusedMoEMethod(moe_config)
         assert isinstance(quant_method, FusedMoEMethodBase)
         return quant_method
 

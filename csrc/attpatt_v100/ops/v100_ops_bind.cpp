@@ -23,6 +23,31 @@ at::Tensor moe_decode_fp16(
     at::Tensor& scratch_i32,
     at::Tensor& out);
 
+std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_moe_weight_inplace_auto(
+    at::Tensor& w_buf,
+    at::Tensor& ws_buf,
+    int64_t target_exp);
+
+at::Tensor moe_decode_bf16_packed(
+    const at::Tensor& x,
+    const at::Tensor& w1,
+    const at::Tensor& w2,
+    const c10::optional<at::Tensor>& ew1_exp,
+    const c10::optional<at::Tensor>& ew1_rows,
+    const c10::optional<at::Tensor>& ew2_exp,
+    const c10::optional<at::Tensor>& ew2_rows,
+    const at::Tensor& topk_weights,
+    const at::Tensor& topk_ids,
+    const c10::optional<at::Tensor>& expert_map,
+    at::Tensor& inter,
+    at::Tensor& cache3,
+    at::Tensor& scratch_i32,
+    at::Tensor& x16_ws,
+    at::Tensor& ex_ws,
+    at::Tensor& ei_ws,
+    at::Tensor& out,
+    int64_t act_type);
+
 at::Tensor skinny_gemm_fp16(
     const at::Tensor& x,
     const at::Tensor& w,
@@ -531,6 +556,21 @@ inline std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_weight_inplace
   return {at::empty({1}, w_buf.options().dtype(torch::kInt16)), 0, 0, 0.0};
 }
 
+inline std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_moe_weight_inplace_auto_meta(
+    at::Tensor& w_buf, at::Tensor&, int64_t) {
+  return {at::empty_symint({w_buf.sym_size(0)}, w_buf.options().dtype(torch::kInt16)), 0, 0, 0.0};
+}
+
+inline at::Tensor moe_decode_bf16_packed_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&,
+    const at::Tensor&, const at::Tensor&, const c10::optional<at::Tensor>&,
+    at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+    at::Tensor& out, int64_t) {
+  return out;
+}
+
 inline at::Tensor bf16_unpack_fp16_embedding_meta(
     const at::Tensor& w16, const at::Tensor&, const at::Tensor& indices, int64_t) {
   auto out_sizes = indices.sym_sizes().vec();
@@ -609,6 +649,16 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "moe_decode_fp16(Tensor x, Tensor w1, Tensor w2, Tensor topk_weights, "
       "Tensor topk_ids, Tensor? expert_map, Tensor(a!) inter, Tensor(b!) cache3, "
       "Tensor(c!) scratch_i32, Tensor(d!) out) -> Tensor");
+  m.def(
+      "bf16_pack_moe_weight_inplace_auto(Tensor(a!) w_buf, Tensor(b!) ws_buf, "
+      "int target_exp=15) -> (Tensor, int, int, float)");
+  m.def(
+      "moe_decode_bf16_packed(Tensor x, Tensor w1, Tensor w2, "
+      "Tensor? ew1_exp, Tensor? ew1_rows, Tensor? ew2_exp, Tensor? ew2_rows, "
+      "Tensor topk_weights, Tensor topk_ids, Tensor? expert_map, "
+      "Tensor(a!) inter, Tensor(b!) cache3, Tensor(c!) scratch_i32, "
+      "Tensor(d!) x16_ws, Tensor(e!) ex_ws, Tensor(f!) ei_ws, "
+      "Tensor(g!) out, int act_type=0) -> Tensor(g!)");
   m.def(
       "skinny_gemm_fp16(Tensor x, Tensor w, Tensor? bias, Tensor(a!) ws, "
       "Tensor(b!) y) -> Tensor");
@@ -758,6 +808,8 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
 
 TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
   m.impl("moe_decode_fp16", &attpatt_v100::moe_decode_fp16);
+  m.impl("bf16_pack_moe_weight_inplace_auto", &attpatt_v100::bf16_pack_moe_weight_inplace_auto);
+  m.impl("moe_decode_bf16_packed", &attpatt_v100::moe_decode_bf16_packed);
   m.impl("skinny_gemm_fp16", &attpatt_v100::skinny_gemm_fp16);
   m.impl("skinny_gemm_bf16_packed", &attpatt_v100::skinny_gemm_bf16_packed);
   m.impl("bf16_pack_weight_inplace_auto", &attpatt_v100::bf16_pack_weight_inplace_auto);
@@ -815,6 +867,8 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, Meta, m) {
   m.impl("fused_sample_topk_bf16", &attpatt_v100::fused_sample_topk_bf16_meta);
   m.impl("skinny_gemm_bf16_packed", &attpatt_v100::skinny_gemm_bf16_packed_meta);
   m.impl("bf16_pack_weight_inplace_auto", &attpatt_v100::bf16_pack_weight_inplace_auto_meta);
+  m.impl("bf16_pack_moe_weight_inplace_auto", &attpatt_v100::bf16_pack_moe_weight_inplace_auto_meta);
+  m.impl("moe_decode_bf16_packed", &attpatt_v100::moe_decode_bf16_packed_meta);
   m.impl("bf16_unpack_fp16_embedding", &attpatt_v100::bf16_unpack_fp16_embedding_meta);
   m.impl("bf16_linear_rowcol", &attpatt_v100::bf16_linear_rowcol_meta);
   m.impl("bf16_linear_rowcol_f32", &attpatt_v100::bf16_linear_rowcol_f32_meta);

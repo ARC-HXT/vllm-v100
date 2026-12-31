@@ -150,10 +150,14 @@ class GateLinear(ReplicatedLinear):
         # term). The specialized-kernel gate above excludes family-120 Blackwell
         # (GB10 / DGX Spark), which this tier still covers. See #49921.
         self._router_gemm_no_bias = self.is_unquantized and not bias
+        self._is_volta_bf16_linear = (
+            type(self.quant_method).__name__ == "VoltaBF16LinearMethod"
+        )
         self._router_gemm_cublas_capable = (
             (current_platform.is_cuda() or current_platform.is_rocm())
             and self._router_gemm_no_bias
             and not batch_invariant
+            and not self._is_volta_bf16_linear
         )
         self.allow_cublas_router_gemm = (
             self._router_gemm_cublas_capable
@@ -373,6 +377,29 @@ class GateLinear(ReplicatedLinear):
 
                 output = bf16x3_router_gemm(x, self.weight)
             return self._return(output)
+
+        # Volta (sm_70) packed BF16 router weight: never pass raw packed FP16
+        # storage into torch.mm (Tier 6) or cast x to float16 (Tier 7).
+        from vllm.attpatt_v100.bf16 import (
+            apply_packed_bf16_linear_f32,
+            is_packed_bf16_weight,
+        )
+
+        if is_packed_bf16_weight(self.weight):
+            if self.out_dtype == torch.float32:
+                bias = None if self.skip_bias_add else self.bias
+                output = apply_packed_bf16_linear_f32(x, self.weight, bias)
+                output_bias = self.bias if self.skip_bias_add else None
+                return output if not self.return_bias else (output, output_bias)
+            base_output = super().forward(x)
+            output_bias = None
+            if isinstance(base_output, tuple):
+                output, output_bias = base_output
+            else:
+                output = base_output
+            if self.out_dtype is not None and output.dtype != self.out_dtype:
+                output = output.to(self.out_dtype)
+            return output if not self.return_bias else (output, output_bias)
 
         # Tier 6: cuBLAS bf16→fp32
         if self.allow_cublas_router_gemm and x.dtype == torch.bfloat16:

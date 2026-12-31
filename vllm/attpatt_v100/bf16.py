@@ -52,6 +52,7 @@ _attpatt_v100_bf16_linear_op = None
 _attpatt_v100_bf16_linear_f32_op = None
 _attpatt_v100_bf16_embedding_op = None
 _volta_bf16_linear_method_cls: type | None = None
+_volta_bf16_fused_moe_method_cls: type | None = None
 
 
 def _is_cap_sm70(cap: Any) -> bool:
@@ -79,6 +80,17 @@ def _bf16_ops_available() -> bool:
 bf16_ops_available = _bf16_ops_available
 
 
+def bf16_moe_ops_available() -> bool:
+    """Return True when `_attpatt_v100_ops` with BF16 MoE kernels is loaded."""
+    return (
+        _v100_ops.available()
+        and hasattr(
+            torch.ops._attpatt_v100_ops, "bf16_pack_moe_weight_inplace_auto"
+        )
+        and hasattr(torch.ops._attpatt_v100_ops, "moe_decode_bf16_packed")
+    )
+
+
 def v100_bf16_enabled(device_capability: Any = None) -> bool:
     """Return True when native V100 (sm_70) BF16 execution is enabled.
 
@@ -90,6 +102,7 @@ def v100_bf16_enabled(device_capability: Any = None) -> bool:
     Returns:
         True on sm_70 when BF16 ops are loaded and `ATTPATT_V100_BF16` is not
         set to a falsy value (`0`, `false`, `no`, `off`).
+
     """
     raw = os.environ.get("ATTPATT_V100_BF16")
     if raw is not None and raw.strip().lower() in _OFF_VALUES:
@@ -186,6 +199,7 @@ def _clear_packed_attrs(weight: torch.Tensor) -> None:
         "_volta_bf16_packed",
         "_volta_bf16_ew_tensor",
         "_volta_bf16_ew_scalar",
+        "_volta_bf16_ew_exp",
         "_volta_bf16_ew_rows",
         "_volta_bf16_packed_version",
     ):
@@ -205,6 +219,8 @@ def _sync_scale_device(
     setattr(weight, attr, moved)
     if getattr(weight, "_volta_bf16_ew_tensor", None) is ew:
         weight._volta_bf16_ew_tensor = moved
+    if getattr(weight, "_volta_bf16_ew_exp", None) is ew:
+        weight._volta_bf16_ew_exp = moved
     if getattr(weight, "_volta_bf16_ew_rows", None) is ew:
         weight._volta_bf16_ew_rows = moved
     return moved
@@ -222,6 +238,7 @@ def dequantize_packed_bf16_weight(
 
     Returns:
         Unscaled 2D weight tensor in `out_dtype`.
+
     """
     if not is_packed_bf16_weight(weight):
         return weight.to(out_dtype)
@@ -243,6 +260,186 @@ def dequantize_packed_bf16_weight(
     else:
         unscaled = torch.ldexp(weight.float(), exp_i32.unsqueeze(1))
     return unscaled.to(out_dtype)
+
+
+def dequantize_packed_bf16_moe_weight(
+    weight: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Reconstruct logical unscaled 3D MoE weights from a Volta-packed parameter.
+
+    Args:
+        weight: 3D `[E_local, R, C]` packed Volta FP16 or ordinary weight tensor.
+        out_dtype: Desired output dtype (default `torch.bfloat16`).
+
+    Returns:
+        Unscaled 3D weight tensor in `out_dtype`.
+
+    """
+    if not is_packed_bf16_weight(weight):
+        return weight if weight.dtype == out_dtype else weight.to(out_dtype)
+    ew_dev = _sync_scale_device(weight, "_volta_bf16_ew_tensor", weight.device)
+    if ew_dev is None:
+        raise RuntimeError(
+            "Packed BF16 MoE weight is missing _volta_bf16_ew_tensor metadata"
+        )
+    if weight.ndim != 3:
+        raise ValueError(
+            f"Expected 3D packed MoE weight, got shape {tuple(weight.shape)}"
+        )
+    e_local, rows, cols = weight.shape
+    if e_local == 0 or rows == 0 or cols == 0:
+        return torch.empty_like(weight, dtype=out_dtype)
+
+    if weight.is_cuda and _bf16_ops_available():
+        w_c = weight if weight.is_contiguous() else weight.contiguous()
+        w2d = w_c.view(e_local * rows, cols)
+        if ew_dev.ndim == 1:
+            ew_rows_1d = (
+                ew_dev.unsqueeze(1).expand(e_local, rows).contiguous().view(-1)
+            )
+        else:
+            ew_rows_1d = ew_dev.contiguous().view(-1)
+        idx = torch.arange(
+            e_local * rows, dtype=torch.int32, device=weight.device
+        )
+        bf16_w = torch.ops._attpatt_v100_ops.bf16_unpack_fp16_embedding(
+            w2d, ew_rows_1d, idx, -1
+        ).view(e_local, rows, cols)
+        return bf16_w if out_dtype == torch.bfloat16 else bf16_w.to(out_dtype)
+
+    # CPU-offloaded fallback via exact IEEE ldexp.
+    exp_i32 = ew_dev.to(torch.int32)
+    if exp_i32.ndim == 1:
+        unscaled = torch.ldexp(weight.float(), exp_i32.view(e_local, 1, 1))
+    else:
+        unscaled = torch.ldexp(weight.float(), exp_i32.view(e_local, rows, 1))
+    return unscaled.to(out_dtype)
+
+
+def pack_moe_weight_parameter_inplace(
+    weight: torch.nn.Parameter,
+    layer_name: str = "",
+    target_exp: int = 15,
+    layer: torch.nn.Module | None = None,
+    buffer_name: str = "_volta_bf16_ew",
+) -> bool:
+    """Pack a 3D CUDA BF16 MoE weight `[E, R, C]` 2B->2B in-place with audit.
+
+    Tries per-expert scaling first and upgrades to per-row scaling ONLY when
+    per-row strictly reduces loss count or maximum absolute error.
+
+    Args:
+        weight: 3D CUDA `torch.bfloat16` Parameter to pack in-place.
+        layer_name: Optional module prefix for the audit ledger.
+        target_exp: Target FP16 exponent ceiling (default 15).
+        layer: Optional owning module to register non-persistent scale buffer.
+        buffer_name: Non-persistent buffer attribute name on `layer`.
+
+    Returns:
+        True if the parameter is packed (including if already up-to-date).
+
+    """
+    if is_packed_bf16_weight(weight):
+        if getattr(weight, "_volta_bf16_packed_version", None) == weight._version:
+            if layer is not None and not hasattr(layer, buffer_name):
+                ew_existing = getattr(weight, "_volta_bf16_ew_tensor", None)
+                if ew_existing is not None:
+                    layer.register_buffer(
+                        buffer_name, ew_existing, persistent=False
+                    )
+            return True
+        _clear_packed_attrs(weight)
+
+    if getattr(weight, "_volta_bf16_packed", False):
+        _clear_packed_attrs(weight)
+
+    if not (
+        isinstance(weight, torch.Tensor)
+        and weight.is_cuda
+        and weight.dtype == torch.bfloat16
+        and weight.ndim == 3
+    ):
+        return False
+    if not bf16_moe_ops_available():
+        return False
+
+    if not weight.data.is_contiguous():
+        weight.data = weight.data.contiguous()
+
+    ws = _get_max_bits_ws(weight.device)
+    ew_i16, is_per_row, loss_count, max_abs_err = (
+        torch.ops._attpatt_v100_ops.bf16_pack_moe_weight_inplace_auto(
+            weight.data, ws, int(target_exp)
+        )
+    )
+    weight.data = weight.data.view(torch.float16)
+    weight._volta_bf16_packed = True
+    weight._volta_bf16_packed_version = weight._version
+    weight._volta_bf16_ew_tensor = ew_i16
+    weight._volta_bf16_ew_scalar = 0
+    if is_per_row == 0:
+        weight._volta_bf16_ew_exp = ew_i16
+        weight._volta_bf16_ew_rows = None
+        mode = "moe_per_expert"
+    else:
+        weight._volta_bf16_ew_exp = None
+        weight._volta_bf16_ew_rows = ew_i16
+        mode = "moe_per_row"
+
+    exp_min = int(ew_i16.min().item()) if ew_i16.numel() > 0 else 0
+    exp_max = int(ew_i16.max().item()) if ew_i16.numel() > 0 else 0
+
+    if layer is not None:
+        layer.register_buffer(buffer_name, ew_i16, persistent=False)
+
+    numel = int(weight.numel())
+    loss_i = int(loss_count)
+    err_f = float(max_abs_err)
+    with _audit_lock:
+        _pack_audit["total_layers"] += 1
+        if is_per_row == 0:
+            _pack_audit["tensor_scaled"] += 1
+        else:
+            _pack_audit["row_scaled"] += 1
+        _pack_audit["total_loss_count"] += loss_i
+        if err_f > _pack_audit["max_abs_err"]:
+            _pack_audit["max_abs_err"] = err_f
+        _pack_audit["total_elements"] += numel
+        _pack_audit["layers"].append(
+            {
+                "name": layer_name,
+                "shape": tuple(weight.shape),
+                "mode": mode,
+                "exp_range": (exp_min, exp_max),
+                "loss_count": loss_i,
+                "max_abs_err": err_f,
+            }
+        )
+
+    if loss_i > 0:
+        logger.warning(
+            "[attpatt V100 BF16] MoE layer=%s shape=%s mode=%s exp=[%d,%d] "
+            "loss_count=%d max_abs_err=%.3e",
+            layer_name or "<unnamed>",
+            tuple(weight.shape),
+            mode,
+            exp_min,
+            exp_max,
+            loss_i,
+            err_f,
+        )
+    else:
+        logger.debug(
+            "[attpatt V100 BF16] packed MoE layer=%s shape=%s mode=%s "
+            "exp=[%d,%d] loss=0",
+            layer_name or "<unnamed>",
+            tuple(weight.shape),
+            mode,
+            exp_min,
+            exp_max,
+        )
+    return True
 
 
 def unpack_weight_rows(
@@ -283,6 +480,7 @@ def pack_weight_parameter_inplace(
 
     Returns:
         True if the parameter is packed (including if already up-to-date).
+
     """
     if is_packed_bf16_weight(weight):
         if getattr(weight, "_volta_bf16_packed_version", None) == weight._version:
@@ -658,7 +856,140 @@ def _get_volta_bf16_linear_method_cls() -> type:
     return VoltaBF16LinearMethod
 
 
+def _get_volta_bf16_fused_moe_method_cls() -> type:
+    global _volta_bf16_fused_moe_method_cls
+    if _volta_bf16_fused_moe_method_cls is not None:
+        return _volta_bf16_fused_moe_method_cls
+
+    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+        UnquantizedMoeBackend,
+    )
+    from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+        UnquantizedFusedMoEMethod,
+    )
+
+    class VoltaBF16FusedMoEMethod(UnquantizedFusedMoEMethod):
+        """Unquantized MoE method executing BF16 via Volta HMMA.884 kernels."""
+
+        # Prevent ipc_cache from bypassing process_weights_after_loading and
+        # dropping _volta_bf16_* scale metadata.
+        supports_pre_processed_weights = False
+
+        def __init__(self, moe):
+            super().__init__(moe)
+            # Override base class instance attribute unconditionally.
+            self.supports_pre_processed_weights = False
+
+        def _should_pack_layer(self, layer: torch.nn.Module) -> bool:
+            if (
+                not v100_bf16_enabled()
+                or not _v100_ops.moe_enabled()
+                or not bf16_moe_ops_available()
+            ):
+                return False
+            if self.unquantized_backend != UnquantizedMoeBackend.TRITON:
+                return False
+            if self.moe.moe_parallel_config.enable_eplb:
+                return False
+            if (
+                self.moe.has_bias
+                or getattr(layer, "w13_bias", None) is not None
+                or getattr(layer, "w2_bias", None) is not None
+            ):
+                return False
+            if self.moe.is_lora_enabled:
+                return False
+            if not self.moe.is_act_and_mul:
+                return False
+            if getattr(layer, "apply_router_weight_on_input", False):
+                return False
+            if (
+                getattr(layer, "swiglu_limit", None) is not None
+                or getattr(layer, "swiglu_alpha", None) is not None
+                or getattr(layer, "swiglu_beta", None) is not None
+            ):
+                return False
+            act = getattr(layer, "activation", self.moe.activation)
+            act_str = act.value if hasattr(act, "value") else str(act)
+            if act_str not in _v100_ops.MOE_BF16_ACTIVATIONS:
+                return False
+
+            w13 = getattr(layer, "w13_weight", None)
+            w2 = getattr(layer, "w2_weight", None)
+            if not (
+                isinstance(w13, torch.nn.Parameter)
+                and isinstance(w2, torch.nn.Parameter)
+                and w13.is_cuda
+                and w2.is_cuda
+                and w13.dtype == torch.bfloat16
+                and w2.dtype == torch.bfloat16
+                and w13.ndim == 3
+                and w2.ndim == 3
+            ):
+                return False
+            e_local = int(w13.shape[0])
+            k = int(w13.shape[2])
+            n_inter = int(w2.shape[2])
+            return (
+                1 <= e_local <= _v100_ops.MOE_MAX_E
+                and int(w2.shape[0]) == e_local
+                and int(w13.shape[1]) == 2 * n_inter
+                and int(w2.shape[1]) == k
+                and k > 0
+                and n_inter > 0
+                and (k % 8 == 0)
+                and (n_inter % 8 == 0)
+            )
+
+        def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+            super().process_weights_after_loading(layer)
+            if not self._should_pack_layer(layer):
+                return
+            prefix = getattr(layer, "layer_name", "")
+            ok1 = pack_moe_weight_parameter_inplace(
+                layer.w13_weight,
+                layer_name=f"{prefix}.w13_weight" if prefix else "w13_weight",
+                layer=layer,
+                buffer_name="_volta_bf16_w13_ew",
+            )
+            ok2 = pack_moe_weight_parameter_inplace(
+                layer.w2_weight,
+                layer_name=f"{prefix}.w2_weight" if prefix else "w2_weight",
+                layer=layer,
+                buffer_name="_volta_bf16_w2_ew",
+            )
+            if ok1 and ok2 and not torch.cuda.is_current_stream_capturing():
+                _v100_ops.prewarm_attn_carveouts(layer.w13_weight.device)
+                max_m = 512
+                try:
+                    from vllm.config import get_current_vllm_config_or_none
+
+                    vcfg = get_current_vllm_config_or_none()
+                    if vcfg is not None:
+                        cap_m = getattr(
+                            vcfg.compilation_config,
+                            "max_cudagraph_capture_size",
+                            None,
+                        )
+                        if isinstance(cap_m, int) and cap_m > max_m:
+                            max_m = cap_m
+                except Exception:  # noqa: BLE001
+                    pass
+                _v100_ops.reserve_moe_bf16_workspace(
+                    layer.w13_weight.device,
+                    max_m=max_m,
+                    k=int(layer.w13_weight.shape[2]),
+                    topk=int(getattr(layer, "top_k", self.moe.experts_per_token)),
+                    e_local=int(layer.w13_weight.shape[0]),
+                )
+
+    _volta_bf16_fused_moe_method_cls = VoltaBF16FusedMoEMethod
+    return VoltaBF16FusedMoEMethod
+
+
 def __getattr__(name: str) -> Any:
     if name == "VoltaBF16LinearMethod":
         return _get_volta_bf16_linear_method_cls()
+    if name == "VoltaBF16FusedMoEMethod":
+        return _get_volta_bf16_fused_moe_method_cls()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

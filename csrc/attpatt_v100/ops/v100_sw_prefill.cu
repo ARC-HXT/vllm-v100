@@ -3245,6 +3245,7 @@ std::atomic<uint64_t> g_sw_carveout_fast_mask{0};
 
 void prewarm_bidir_attn_carveouts_for_device(int dev_idx);
 void prewarm_decode_attn_carveouts_for_device(int dev_idx);
+void prewarm_moe_big_smem_for_device(int dev_idx);
 
 void prewarm_sw_prefill_carveouts_for_device(int dev_idx) {
   if (dev_idx >= 0 && dev_idx < 64 &&
@@ -3315,6 +3316,7 @@ void prewarm_attn_carveouts(int64_t device_index) {
   prewarm_sw_prefill_carveouts_for_device(dev_idx);
   prewarm_bidir_attn_carveouts_for_device(dev_idx);
   prewarm_decode_attn_carveouts_for_device(dev_idx);
+  prewarm_moe_big_smem_for_device(dev_idx);
 }
 
 template <bool IS_BF16>

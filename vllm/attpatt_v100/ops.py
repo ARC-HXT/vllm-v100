@@ -31,6 +31,7 @@ SOFTCAP = True
 
 MOE_MAX_M = 32768
 MOE_MAX_E = 512
+MOE_BF16_ACTIVATIONS = frozenset({"silu", "gelu_tanh", "gelu_pytorch_tanh"})
 GEMM_MAX_M = 128
 
 _loaded: bool | None = None
@@ -39,6 +40,14 @@ _retired: list[torch.Tensor] = []
 
 # Per-(device, stream) CUDA-graph-safe scratch buffers (allocated lazily outside capture)
 _moe_scratch_i32: dict[int, torch.Tensor] = {}
+_moe_bf16_scratch_i32: dict[tuple[int, int], torch.Tensor] = {}
+_moe_bf16_x16_ws: dict[tuple[int, int], torch.Tensor] = {}
+_moe_bf16_ex_ws: dict[tuple[int, int], torch.Tensor] = {}
+_moe_bf16_ei_ws: dict[tuple[int, int], torch.Tensor] = {}
+_moe_bf16_ws_tuple: dict[
+    tuple[int, int],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+] = {}
 _gemm_ws_f32: dict[tuple[int, int], torch.Tensor] = {}
 _attn_scratch_f32: dict[tuple[int, int], torch.Tensor] = {}
 _sample_scratch_i32: dict[tuple[int, int], torch.Tensor] = {}
@@ -116,6 +125,7 @@ _has_sigmoid_gate_mul: bool | None = None
 _has_bidir_attn_d128: bool | None = None
 _has_sw_prefill_bf16: bool | None = None
 _has_bidir_attn_d128_bf16: bool | None = None
+_has_moe_decode_bf16: bool | None = None
 _prewarmed_attn_devs: set[int] = set()
 _has_dlm_argmax_conf: bool | None = None
 _has_dlm_masked_lm_head: bool | None = None
@@ -253,9 +263,28 @@ def is_sm70(device=None) -> bool:
 def moe_enabled() -> bool:
     """Enabled by default on sm70 when ops extension is loaded; set ATTPATT_V100_MOE=0 to disable."""
     val = os.environ.get("ATTPATT_V100_MOE")
-    if val == "0":
+    if val is not None and val.strip().lower() in ("0", "false", "no", "off"):
         return False
     return is_sm70() and available()
+
+
+def moe_bf16_enabled(device=None) -> bool:
+    """Return True when SM70 native BF16 fused MoE kernels are enabled."""
+    global _has_moe_decode_bf16
+    val = os.environ.get("ATTPATT_V100_MOE")
+    if val is not None and val.strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if not (is_sm70(device) and available()):
+        return False
+    from vllm.attpatt_v100.bf16 import v100_bf16_enabled
+
+    if not v100_bf16_enabled((7, 0)):
+        return False
+    if _has_moe_decode_bf16 is None:
+        _has_moe_decode_bf16 = hasattr(
+            torch.ops._attpatt_v100_ops, "moe_decode_bf16_packed"
+        )
+    return _has_moe_decode_bf16
 
 
 def skinny_gemm_enabled() -> bool:
@@ -303,6 +332,45 @@ def moe_eligible(
         and not has_lora
         and not has_post_hook
         and not has_clamp
+    )
+
+
+def moe_bf16_eligible(
+    *,
+    M: int,
+    E: int,
+    N_inter: int,
+    K: int,
+    is_bf16_input: bool,
+    is_packed_weights: bool,
+    activation: str,
+    has_quant: bool,
+    has_bias: bool,
+    has_expert_map: bool = False,
+    apply_router_weight_on_input: bool = False,
+    has_lora: bool = False,
+    has_post_hook: bool = False,
+    has_clamp: bool = False,
+    is_aligned: bool = True,
+) -> bool:
+    """Pure-Python eligibility predicate for SM70 native BF16 fused MoE."""
+    return (
+        M >= 1
+        and 1 <= E <= MOE_MAX_E
+        and N_inter > 0
+        and K > 0
+        and (N_inter % 8 == 0)
+        and (K % 8 == 0)
+        and is_bf16_input
+        and is_packed_weights
+        and activation in MOE_BF16_ACTIVATIONS
+        and not has_quant
+        and not has_bias
+        and not apply_router_weight_on_input
+        and not has_lora
+        and not has_post_hook
+        and not has_clamp
+        and is_aligned
     )
 
 
@@ -486,6 +554,297 @@ def moe_decode(
     scratch = _get_moe_scratch(x.device, need_i32)
     return torch.ops._attpatt_v100_ops.moe_decode_fp16(
         x, w1, w2, topk_weights, topk_ids, expert_map, inter, cache3, scratch, out
+    )
+
+
+def _ensure_stream_buf(
+    store: dict[tuple[int, int], torch.Tensor],
+    device,
+    need: int,
+    dtype: torch.dtype,
+    label: str,
+    min_cap: int = 1,
+) -> torch.Tensor:
+    key, buf = _lookup_stream_buf(store, device, need)
+    i = key[0]
+    if buf is None or buf.numel() < need:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"attpatt V100 MoE BF16 {label} must be reserved before "
+                "CUDA graph capture"
+            )
+        if buf is not None:
+            _retired.append(buf)
+        cap = max(need, min_cap)
+        buf = torch.empty(cap, dtype=dtype, device=torch.device("cuda", i))
+        store[key] = buf
+        if (i, 0) not in store or store[(i, 0)].numel() < cap:
+            store[(i, 0)] = buf
+    return buf
+
+
+def reserve_moe_bf16_workspace(
+    device,
+    max_m: int = 512,
+    k: int = 2048,
+    topk: int = 8,
+    e_local: int = MOE_MAX_E,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reserve per-(device, stream) CUDA-graph-safe scratch for moe_decode_bf16."""
+    m = max(1, int(max_m))
+    kv = max(8, int(k))
+    tk = max(1, int(topk))
+    e = max(1, min(int(e_local), MOE_MAX_E))
+    total_pairs = m * tk
+    max_tiles = total_pairs // 32 + 2 * e + 4
+    need_i32 = 3 * e + 8 + total_pairs + 3 * max_tiles
+    default_i32 = (
+        3 * MOE_MAX_E
+        + 8
+        + 4096 * 8
+        + 3 * (4096 * 8 // 32 + 2 * MOE_MAX_E + 4)
+    )
+    scratch = _ensure_stream_buf(
+        _moe_bf16_scratch_i32,
+        device,
+        need_i32,
+        torch.int32,
+        "scratch_i32",
+        min_cap=default_i32,
+    )
+    x16_ws = _ensure_stream_buf(
+        _moe_bf16_x16_ws,
+        device,
+        m * kv,
+        torch.float16,
+        "x16_ws",
+        min_cap=512 * kv,
+    )
+    ex_ws = _ensure_stream_buf(
+        _moe_bf16_ex_ws,
+        device,
+        m,
+        torch.int16,
+        "ex_ws",
+        min_cap=512,
+    )
+    ei_ws = _ensure_stream_buf(
+        _moe_bf16_ei_ws,
+        device,
+        total_pairs,
+        torch.int16,
+        "ei_ws",
+        min_cap=512 * tk,
+    )
+    prewarm_attn_carveouts(device)
+    if not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
+        _moe_bf16_ws_tuple[_stream_key(device)] = (scratch, x16_ws, ex_ws, ei_ws)
+    return scratch, x16_ws, ex_ws, ei_ws
+
+
+def moe_decode_bf16(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    out: torch.Tensor | None = None,
+    inter: torch.Tensor | None = None,
+    cache3: torch.Tensor | None = None,
+    expert_map: torch.Tensor | None = None,
+    activation: str = "silu",
+    ew1_exp: torch.Tensor | None = None,
+    ew1_rows: torch.Tensor | None = None,
+    ew2_exp: torch.Tensor | None = None,
+    ew2_rows: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """SM70 native BF16 fused MoE (Regimes 1-3, TP & EP, silu & gelu_tanh)."""
+    if _loaded is None:
+        available()
+    dev = x.device
+    dev_idx = dev.index if (dev.type == "cuda" and dev.index is not None) else -1
+    if dev_idx not in _prewarmed_attn_devs:
+        prewarm_attn_carveouts(dev)
+
+    if activation == "silu":
+        act_type = 0
+    elif activation in ("gelu_tanh", "gelu_pytorch_tanh"):
+        act_type = 1
+    else:
+        raise ValueError(
+            f"moe_decode_bf16 unsupported activation: {activation!r}"
+        )
+
+    # Resolve scale metadata BEFORE any .contiguous() call on w1 / w2.
+    if ew1_exp is None and ew1_rows is None:
+        ew1_exp = getattr(w1, "_volta_bf16_ew_exp", None)
+        ew1_rows = getattr(w1, "_volta_bf16_ew_rows", None)
+        if (ew1_exp is not None and ew1_exp.device != w1.device) or (
+            ew1_rows is not None and ew1_rows.device != w1.device
+        ):
+            from vllm.attpatt_v100.bf16 import _sync_scale_device
+
+            ew1_exp = _sync_scale_device(w1, "_volta_bf16_ew_exp", w1.device)
+            ew1_rows = _sync_scale_device(w1, "_volta_bf16_ew_rows", w1.device)
+    if ew2_exp is None and ew2_rows is None:
+        ew2_exp = getattr(w2, "_volta_bf16_ew_exp", None)
+        ew2_rows = getattr(w2, "_volta_bf16_ew_rows", None)
+        if (ew2_exp is not None and ew2_exp.device != w2.device) or (
+            ew2_rows is not None and ew2_rows.device != w2.device
+        ):
+            from vllm.attpatt_v100.bf16 import _sync_scale_device
+
+            ew2_exp = _sync_scale_device(w2, "_volta_bf16_ew_exp", w2.device)
+            ew2_rows = _sync_scale_device(w2, "_volta_bf16_ew_rows", w2.device)
+
+    num_tokens, k = x.shape
+    num_experts = w1.shape[0]
+    n_inter = w2.shape[2]
+    topk = topk_ids.shape[1]
+
+    if out is None:
+        out = torch.empty((num_tokens, k), dtype=torch.bfloat16, device=dev)
+    if num_tokens == 0:
+        return out
+
+    if topk_weights.dtype != torch.float32 or not topk_weights.is_contiguous():
+        topk_weights = topk_weights.to(torch.float32).contiguous()
+    if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
+        topk_ids = topk_ids.to(torch.int32).contiguous()
+    if expert_map is not None and (
+        expert_map.dtype != torch.int32 or not expert_map.is_contiguous()
+    ):
+        expert_map = expert_map.to(torch.int32).contiguous()
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not w1.is_contiguous():
+        w1 = w1.contiguous()
+    if not w2.is_contiguous():
+        w2 = w2.contiguous()
+
+    max_chunk = min(MOE_MAX_M, (1 << 30) // max(1, topk))
+    if num_tokens > max_chunk:
+        for m0 in range(0, num_tokens, max_chunk):
+            m1 = min(num_tokens, m0 + max_chunk)
+            moe_decode_bf16(
+                x[m0:m1],
+                w1,
+                w2,
+                topk_weights[m0:m1],
+                topk_ids[m0:m1],
+                out=out[m0:m1],
+                inter=inter,
+                cache3=cache3,
+                expert_map=expert_map,
+                activation=activation,
+                ew1_exp=ew1_exp,
+                ew1_rows=ew1_rows,
+                ew2_exp=ew2_exp,
+                ew2_rows=ew2_rows,
+            )
+        return out
+
+    out_stor = out.untyped_storage().data_ptr()
+    regime1 = num_tokens == 1 or (num_tokens <= 4 and num_experts >= 32)
+    need_inter = num_tokens * topk * n_inter
+    need_cache3 = num_tokens * topk * k
+
+    # Regime 1 reads inter and writes out concurrently in w2_sum and never touches
+    # cache3. Redirect aliased workspace13 -> workspace2 (cache3) when possible.
+    if (
+        regime1
+        and inter is not None
+        and inter.untyped_storage().data_ptr() == out_stor
+    ):
+        if (
+            cache3 is not None
+            and cache3.dtype == torch.bfloat16
+            and cache3.is_contiguous()
+            and is_16b_aligned(cache3)
+            and cache3.numel() >= need_inter
+            and cache3.untyped_storage().data_ptr() != out_stor
+        ):
+            inter = cache3
+        else:
+            inter = None
+
+    if (
+        inter is None
+        or inter.numel() < need_inter
+        or inter.dtype != torch.bfloat16
+        or not inter.is_contiguous()
+        or not is_16b_aligned(inter)
+    ):
+        inter = torch.empty(
+            (num_tokens * topk, n_inter), dtype=torch.bfloat16, device=dev
+        )
+    else:
+        inter = inter.view(-1)[:need_inter].view(num_tokens * topk, n_inter)
+
+    inter_stor = inter.untyped_storage().data_ptr()
+    if (
+        cache3 is None
+        or cache3.numel() < need_cache3
+        or cache3.dtype != torch.bfloat16
+        or not cache3.is_contiguous()
+        or not is_16b_aligned(cache3)
+        or (not regime1 and cache3.untyped_storage().data_ptr() == out_stor)
+        or (not regime1 and cache3.untyped_storage().data_ptr() == inter_stor)
+    ):
+        if regime1:
+            cache3 = torch.empty((1,), dtype=torch.bfloat16, device=dev)
+        else:
+            cache3 = torch.empty(
+                (num_tokens * topk, k), dtype=torch.bfloat16, device=dev
+            )
+    else:
+        cache3 = cache3.view(-1)[:need_cache3].view(num_tokens * topk, k)
+
+    ws_tup = None
+    if dev_idx >= 0:
+        stream_id = int(torch.cuda.current_stream(dev_idx).cuda_stream)
+        ws_tup = _moe_bf16_ws_tuple.get((dev_idx, stream_id))
+        if ws_tup is not None and not regime1:
+            scratch, x16_ws, ex_ws, ei_ws = ws_tup
+            total_pairs = num_tokens * topk
+            need_i32 = (
+                3 * num_experts
+                + 8
+                + total_pairs
+                + 3 * (total_pairs // 32 + 2 * num_experts + 4)
+            )
+            if (
+                scratch.numel() < need_i32
+                or x16_ws.numel() < num_tokens * k
+                or ex_ws.numel() < num_tokens
+                or ei_ws.numel() < total_pairs
+            ):
+                ws_tup = None
+    if ws_tup is None:
+        scratch, x16_ws, ex_ws, ei_ws = reserve_moe_bf16_workspace(
+            dev, max_m=num_tokens, k=k, topk=topk, e_local=num_experts
+        )
+    else:
+        scratch, x16_ws, ex_ws, ei_ws = ws_tup
+    return torch.ops._attpatt_v100_ops.moe_decode_bf16_packed(
+        x,
+        w1,
+        w2,
+        ew1_exp,
+        ew1_rows,
+        ew2_exp,
+        ew2_rows,
+        topk_weights,
+        topk_ids,
+        expert_map,
+        inter,
+        cache3,
+        scratch,
+        x16_ws,
+        ex_ws,
+        ei_ws,
+        out,
+        act_type,
     )
 
 
@@ -1968,6 +2327,11 @@ def qkv_rope_inplace_enabled(device=None) -> bool:
 
 def _reset_for_tests() -> None:
     _moe_scratch_i32.clear()
+    _moe_bf16_scratch_i32.clear()
+    _moe_bf16_x16_ws.clear()
+    _moe_bf16_ex_ws.clear()
+    _moe_bf16_ei_ws.clear()
+    _moe_bf16_ws_tuple.clear()
     _gemm_ws_f32.clear()
     _attn_scratch_f32.clear()
     _sample_scratch_i32.clear()

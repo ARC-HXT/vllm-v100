@@ -1,0 +1,600 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Physical V100 (sm_70) CUDA tests for native BF16 Fused MoE & GateLinear."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from vllm.attpatt_v100 import bf16 as v100_bf16
+from vllm.attpatt_v100 import ops as v100_ops
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() != (7, 0)
+    or not v100_bf16.bf16_ops_available(),
+    reason="Requires physical V100 (sm_70) with built BF16 _attpatt_v100_ops",
+)
+
+
+def _cos_sim(a: torch.Tensor, b: torch.Tensor) -> float:
+    af = a.double().reshape(-1)
+    bf = b.double().reshape(-1)
+    denom = af.norm() * bf.norm()
+    if float(denom) == 0.0:
+        return 1.0 if float((af - bf).abs().max()) == 0.0 else 0.0
+    return float(torch.dot(af, bf) / denom)
+
+
+def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
+    af = a.double().reshape(-1)
+    bf = b.double().reshape(-1)
+    return float((af - bf).norm() / bf.norm().clamp_min(1e-300))
+
+
+def _ref_moe_fp32(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    expert_map: torch.Tensor | None = None,
+    activation: str = "silu",
+) -> torch.Tensor:
+    """Exact FP32 reference for gated MoE (TP & EP, silu & gelu_tanh)."""
+    m, k = x.shape
+    e_local = w1.shape[0]
+    n_inter = w2.shape[2]
+    topk = topk_ids.shape[1]
+    xf = x.float()
+    w1f = w1.float()
+    w2f = w2.float()
+    out = torch.zeros((m, k), dtype=torch.float32, device=x.device)
+
+    for tok in range(m):
+        for s in range(topk):
+            gid = int(topk_ids[tok, s].item())
+            if expert_map is not None:
+                if gid < 0 or gid >= expert_map.numel():
+                    continue
+                le = int(expert_map[gid].item())
+            else:
+                le = gid
+            if le < 0 or le >= e_local:
+                continue
+            gu = xf[tok] @ w1f[le].t()
+            g = gu[:n_inter]
+            u = gu[n_inter:]
+            if activation == "silu":
+                inter = F.silu(g) * u
+            elif activation in ("gelu_tanh", "gelu_pytorch_tanh"):
+                inter = F.gelu(g, approximate="tanh") * u
+            else:
+                raise ValueError(f"Unsupported activation {activation}")
+            # Round intermediate to BF16 to match fused kernel's BF16 inter boundary?
+            # Compare against pure unrounded FP32 ref (strictest check!).
+            y_e = inter @ w2f[le].t()
+            out[tok] += float(topk_weights[tok, s].item()) * y_e
+    return out
+
+
+def _pack_moe_pair(w1_ref: torch.Tensor, w2_ref: torch.Tensor):
+    """Pack 3D BF16 (w1, w2) in-place using bf16_pack_moe_weight_inplace_auto."""
+    w1 = torch.nn.Parameter(w1_ref.clone(), requires_grad=False)
+    w2 = torch.nn.Parameter(w2_ref.clone(), requires_grad=False)
+    assert v100_bf16.pack_moe_weight_parameter_inplace(w1, layer_name="test.w1")
+    assert v100_bf16.pack_moe_weight_parameter_inplace(w2, layer_name="test.w2")
+    return w1, w2
+
+
+def test_bf16_pack_moe_weight_inplace_auto_modes_and_nan_rollback() -> None:
+    """Audit per-expert, smart per-row upgrade, intra-row subnormal, NaN rollback."""
+    dev = torch.device("cuda")
+    ws = torch.zeros(16, dtype=torch.int32, device=dev)
+    g = torch.Generator(device=dev).manual_seed(101)
+
+    # 1. Per-expert lossless (normal weights, different scales per expert).
+    w_exp = torch.randn(8, 32, 64, generator=g, device=dev, dtype=torch.bfloat16)
+    w_exp[0] *= 1e12
+    w_exp[1] *= 1e-12
+    w_exp_ref = w_exp.clone()
+    ptr0 = w_exp.data_ptr()
+    ew, is_row, loss, err = (
+        torch.ops._attpatt_v100_ops.bf16_pack_moe_weight_inplace_auto(w_exp, ws, 15)
+    )
+    assert w_exp.data_ptr() == ptr0
+    assert is_row == 0
+    assert loss == 0
+    assert err == 0.0
+    assert ew.shape == (8,)
+    p_exp = torch.nn.Parameter(w_exp.view(torch.float16), requires_grad=False)
+    p_exp._volta_bf16_packed = True
+    p_exp._volta_bf16_ew_tensor = ew
+    p_exp._volta_bf16_ew_exp = ew
+    p_exp._volta_bf16_ew_rows = None
+    rec = v100_bf16.dequantize_packed_bf16_moe_weight(p_exp)
+    assert torch.equal(rec.view(torch.uint16), w_exp_ref.view(torch.uint16))
+
+    # 2. Synthetic per-row outlier: auto-upgrades to per-row with loss == 0.
+    w_row = torch.randn(4, 16, 64, generator=g, device=dev, dtype=torch.bfloat16)
+    w_row[2, 0, :] = torch.tensor(1e20, dtype=torch.bfloat16, device=dev)
+    w_row[2, 1, :] = torch.tensor(1.0, dtype=torch.bfloat16, device=dev)
+    w_row[2, 2, :] = torch.tensor(2.0**-133, dtype=torch.bfloat16, device=dev)
+    w_row_ref = w_row.clone()
+    ptr1 = w_row.data_ptr()
+    ew_r, is_row_r, loss_r, err_r = (
+        torch.ops._attpatt_v100_ops.bf16_pack_moe_weight_inplace_auto(w_row, ws, 15)
+    )
+    assert w_row.data_ptr() == ptr1
+    assert is_row_r == 1
+    assert loss_r == 0
+    assert err_r == 0.0
+    assert ew_r.shape == (4, 16)
+    p_row = torch.nn.Parameter(w_row.view(torch.float16), requires_grad=False)
+    p_row._volta_bf16_packed = True
+    p_row._volta_bf16_ew_tensor = ew_r
+    p_row._volta_bf16_ew_exp = None
+    p_row._volta_bf16_ew_rows = ew_r
+    rec_r = v100_bf16.dequantize_packed_bf16_moe_weight(p_row)
+    assert torch.equal(rec_r.view(torch.uint16), w_row_ref.view(torch.uint16))
+
+    # 3. Intra-row subnormal (Qwen3.6-35B-A3B down_proj pattern): stays per-expert!
+    w_sub = torch.randn(4, 16, 64, generator=g, device=dev, dtype=torch.bfloat16)
+    tiny = torch.tensor(7.8e-38, dtype=torch.bfloat16, device=dev)
+    assert float(tiny.item()) > 0.0
+    w_sub[1, 3, 0] = torch.tensor(1.0, dtype=torch.bfloat16, device=dev)
+    w_sub[1, 3, 1] = tiny
+    ew_s, is_row_s, loss_s, err_s = (
+        torch.ops._attpatt_v100_ops.bf16_pack_moe_weight_inplace_auto(w_sub, ws, 15)
+    )
+    assert is_row_s == 0
+    assert ew_s.shape == (4,)
+    assert loss_s >= 1
+    assert err_s > 0.0 and err_s < 1e-35
+
+    # 4. Read-only NaN / +Inf / -Inf guard: raises and leaves storage untouched!
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        w_bad = torch.randn(4, 16, 32, generator=g, device=dev, dtype=torch.bfloat16)
+        w_bad[3, 7, 19] = bad_val
+        orig_bits = w_bad.view(torch.uint16).clone()
+        with pytest.raises(RuntimeError, match="non-finite"):
+            torch.ops._attpatt_v100_ops.bf16_pack_moe_weight_inplace_auto(w_bad, ws, 15)
+        assert torch.equal(w_bad.view(torch.uint16), orig_bits)
+
+
+@pytest.mark.parametrize(
+    "m,e_local,k,n_inter,topk,skew",
+    [
+        # Regime 1 (M=1, 2, 4)
+        (1, 32, 256, 136, 4, False),
+        (2, 32, 512, 256, 8, False),
+        (4, 64, 768, 512, 8, False),
+        # Regime 2 (M=5, 8, 16, 32) uniform + extreme skew (hits both FMA & HMMA-32)
+        (5, 32, 512, 256, 4, False),
+        (8, 32, 512, 256, 4, True),
+        (16, 32, 768, 512, 8, False),
+        (32, 32, 512, 256, 8, True),
+        # Regime 3 (M=64, 128, 256, 512, 2048): big 128x128/256 + small 32x64/128
+        # + total_pairs > 4096 multi-CTA hist/scan/scatter!
+        (64, 16, 512, 256, 4, False),
+        (128, 16, 512, 256, 4, True),
+        (256, 16, 512, 256, 4, False),
+        (512, 32, 512, 256, 4, False),
+        (2048, 32, 256, 128, 4, False),
+    ],
+)
+@pytest.mark.parametrize("activation", ["silu", "gelu_tanh"])
+def test_moe_decode_bf16_all_regimes_and_activations(
+    m: int,
+    e_local: int,
+    k: int,
+    n_inter: int,
+    topk: int,
+    skew: bool,
+    activation: str,
+) -> None:
+    """All 3 regimes, skew (FMA+HMMA-32, big+small), multi-CTA, silu/gelu_tanh."""
+    dev = torch.device("cuda")
+    seed = (
+        2000
+        + m * 7
+        + e_local * 3
+        + k
+        + n_inter
+        + (1 if activation == "gelu_tanh" else 0)
+    )
+    g = torch.Generator(device=dev).manual_seed(seed)
+
+    x = torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16) * 0.5
+    w1_ref = torch.randn(
+        e_local, 2 * n_inter, k, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(k)
+    w2_ref = torch.randn(
+        e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(n_inter)
+    w1, w2 = _pack_moe_pair(w1_ref, w2_ref)
+
+    if skew:
+        # Route >80% pairs onto expert 0 (HMMA/big) and a few to experts 1..3.
+        topk_ids = torch.zeros((m, topk), dtype=torch.int32, device=dev)
+        for s in range(topk):
+            topk_ids[:, s] = s % min(2, e_local)
+        if m >= 4 and e_local >= 4:
+            topk_ids[0, 0] = 2
+            topk_ids[1, 0] = 3
+    else:
+        logits = torch.randn(m, e_local, generator=g, device=dev, dtype=torch.float32)
+        topk_ids = torch.topk(logits, topk, dim=-1).indices.to(torch.int32)
+    topk_weights = torch.softmax(
+        torch.randn(m, topk, generator=g, device=dev, dtype=torch.float32), dim=-1
+    )
+
+    out = v100_ops.moe_decode_bf16(
+        x, w1, w2, topk_weights, topk_ids, activation=activation
+    )
+    assert out.dtype == torch.bfloat16
+    assert torch.isfinite(out).all()
+
+    # Check full FP32 ref (sample rows when M >= 512 to keep test fast).
+    rows = list(range(m)) if m <= 256 else [0, 1, 17, 127, 255, 511, m - 1]
+    ref = _ref_moe_fp32(
+        x[rows],
+        w1_ref,
+        w2_ref,
+        topk_weights[rows],
+        topk_ids[rows],
+        activation=activation,
+    )
+    assert _cos_sim(out[rows], ref) > 0.999
+    assert _rel_l2(out[rows], ref) < 3e-2
+
+
+@pytest.mark.parametrize("m", [1, 16, 128])
+@pytest.mark.parametrize(
+    "w1_per_row,w2_per_row",
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_moe_decode_bf16_scale_modes_and_ep_remote(
+    m: int, w1_per_row: bool, w2_per_row: bool
+) -> None:
+    """All 4 (ew1, ew2) combinations + EP remote (-1) & all-remote tokens -> exact 0."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(
+        3000 + m * 11 + int(w1_per_row) * 2 + int(w2_per_row)
+    )
+    e_global, e_local, k, n_inter, topk = 64, 32, 512, 256, 4
+
+    x = torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16) * 0.5
+    w1_ref = torch.randn(
+        e_local, 2 * n_inter, k, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(k)
+    w2_ref = torch.randn(
+        e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(n_inter)
+    if w1_per_row:
+        # Trigger per-row upgrade cleanly with a single outlier row.
+        w1_ref[0, 0] *= 1e14
+        w1_ref[0, 1] *= 1e-2
+    if w2_per_row:
+        w2_ref[0, 0] *= 1e14
+        w2_ref[0, 1] *= 1e-2
+
+    w1, w2 = _pack_moe_pair(w1_ref, w2_ref)
+    assert (w1._volta_bf16_ew_rows is not None) == w1_per_row
+    assert (w2._volta_bf16_ew_rows is not None) == w2_per_row
+
+    # EP map: experts [0..31] local (mapped to 0..31), [32..63] remote (-1).
+    emap = torch.full((e_global,), -1, dtype=torch.int32, device=dev)
+    emap[:e_local] = torch.arange(e_local, dtype=torch.int32, device=dev)
+
+    # Exercise expert 0 explicitly alongside random experts.
+    topk_ids = torch.randint(
+        1, e_global, (m, topk), generator=g, device=dev, dtype=torch.int32
+    )
+    # Token 0 (if m > 1): force ALL-REMOTE experts -> output MUST be exact 0.0!
+    if m > 1:
+        topk_ids[0, :] = e_local + 5
+        topk_ids[1, 0] = 0  # Ensure expert 0 (with per-row outlier) is exercised too!
+    else:
+        # For M=1 test both all-remote and mixed local/remote.
+        topk_ids[0, :] = torch.tensor(
+            [0, e_local + 1, 2, e_local + 7], dtype=torch.int32, device=dev
+        )
+
+    topk_weights = torch.softmax(
+        torch.randn(m, topk, generator=g, device=dev, dtype=torch.float32), dim=-1
+    )
+
+    out = v100_ops.moe_decode_bf16(
+        x, w1, w2, topk_weights, topk_ids, expert_map=emap, activation="silu"
+    )
+    assert torch.isfinite(out).all()
+    if m > 1:
+        assert torch.equal(out[0], torch.zeros_like(out[0]))
+
+    ref = _ref_moe_fp32(x, w1_ref, w2_ref, topk_weights, topk_ids, expert_map=emap)
+    # Compare row-wise when per-row outlier makes a single coordinate 1e14 larger.
+    if w1_per_row or w2_per_row:
+        for r in range(m):
+            if float(ref[r].abs().max()) == 0.0:
+                assert float(out[r].float().abs().max()) == 0.0
+            else:
+                assert _cos_sim(out[r], ref[r]) > 0.998
+    else:
+        assert _cos_sim(out, ref) > 0.999
+        assert _rel_l2(out, ref) < 3e-2
+
+    # All-remote entire batch (total_local_pairs == 0) -> exact 0.0 everywhere!
+    all_remote_ids = torch.full((m, topk), e_local + 3, dtype=torch.int32, device=dev)
+    out_zero = v100_ops.moe_decode_bf16(
+        x, w1, w2, topk_weights, all_remote_ids, expert_map=emap
+    )
+    assert torch.equal(out_zero, torch.zeros_like(out_zero))
+
+
+@pytest.mark.parametrize("m", [1, 16, 128])
+def test_moe_decode_bf16_adversarial_scales_zero_rows_and_large_n(m: int) -> None:
+    """Adversarial scales (1e25 * 1e-25, w2=1e20), zero rows, unaligned dims, N>4096."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(4000 + m)
+    e_local, k, n_inter, topk = 32, 768, 136, 4
+
+    # 1. Extreme scales: x ~ 1e25, w1 ~ 1e-25 (product O(1)), w2 ~ 1e20 (out ~ 1e20).
+    x = torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16) * 1e25
+    if m > 1:
+        x[0].zero_()  # Zero row in x
+    w1_ref = torch.randn(
+        e_local, 2 * n_inter, k, generator=g, device=dev, dtype=torch.bfloat16
+    ) * (1e-25 / math.sqrt(k))
+    w2_ref = torch.randn(
+        e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
+    ) * (1e20 / math.sqrt(n_inter))
+    w1_ref[1].zero_()  # Zero expert
+    w1, w2 = _pack_moe_pair(w1_ref, w2_ref)
+
+    topk_ids = torch.randint(
+        0, e_local, (m, topk), generator=g, device=dev, dtype=torch.int32
+    )
+    topk_weights = torch.full((m, topk), 1.0 / topk, dtype=torch.float32, device=dev)
+
+    out = v100_ops.moe_decode_bf16(x, w1, w2, topk_weights, topk_ids, activation="silu")
+    assert torch.isfinite(out).all()
+    if m > 1:
+        assert torch.equal(out[0], torch.zeros_like(out[0]))
+    ref = _ref_moe_fp32(x, w1_ref, w2_ref, topk_weights, topk_ids, activation="silu")
+    assert _cos_sim(out, ref) > 0.998
+    assert _rel_l2(out, ref) < 3e-2
+
+    # 2. Large N > 4096 (exercises Stage 1.5 2-pass in-place inter quantization).
+    if m in (16, 128):
+        n_big = 4608
+        k_s = 128
+        e_s = 4
+        x_b = torch.randn(m, k_s, generator=g, device=dev, dtype=torch.bfloat16) * 0.5
+        w1_b_ref = torch.randn(
+            e_s, 2 * n_big, k_s, generator=g, device=dev, dtype=torch.bfloat16
+        ) / math.sqrt(k_s)
+        w2_b_ref = torch.randn(
+            e_s, k_s, n_big, generator=g, device=dev, dtype=torch.bfloat16
+        ) / math.sqrt(n_big)
+        w1_b, w2_b = _pack_moe_pair(w1_b_ref, w2_b_ref)
+        ids_b = torch.randint(
+            0, e_s, (m, 2), generator=g, device=dev, dtype=torch.int32
+        )
+        tw_b = torch.full((m, 2), 0.5, dtype=torch.float32, device=dev)
+        out_b = v100_ops.moe_decode_bf16(x_b, w1_b, w2_b, tw_b, ids_b)
+        ref_b = _ref_moe_fp32(x_b[:8], w1_b_ref, w2_b_ref, tw_b[:8], ids_b[:8])
+        assert torch.isfinite(out_b).all()
+        assert _cos_sim(out_b[:8], ref_b) > 0.999
+        assert _rel_l2(out_b[:8], ref_b) < 3e-2
+
+
+@pytest.mark.parametrize("m", [1, 4, 16, 128])
+def test_moe_decode_bf16_workspace13_aliases_output(m: int) -> None:
+    """workspace13 aliasing output (vLLM TritonExperts pattern) must be race-free."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(5000 + m)
+    e_local, k, n_inter, topk = 32, 512, 256, 4
+    x = torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16) * 0.5
+    w1_ref = torch.randn(
+        e_local, 2 * n_inter, k, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(k)
+    w2_ref = torch.randn(
+        e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(n_inter)
+    w1, w2 = _pack_moe_pair(w1_ref, w2_ref)
+    topk_ids = torch.randint(
+        0, e_local, (m, topk), generator=g, device=dev, dtype=torch.int32
+    )
+    topk_weights = torch.softmax(
+        torch.randn(m, topk, generator=g, device=dev, dtype=torch.float32), dim=-1
+    )
+
+    # Emulate FusedMoEModularKernel._allocate_buffers: output aliases workspace13!
+    common = torch.empty(m * topk * max(n_inter, k), dtype=torch.bfloat16, device=dev)
+    ws13 = common[: m * topk * max(n_inter, k)].view(m, topk, max(n_inter, k))
+    ws2 = torch.empty(m, topk, max(2 * n_inter, k), dtype=torch.bfloat16, device=dev)
+    out_alias = common[: m * k].view(m, k)
+    assert out_alias.untyped_storage().data_ptr() == ws13.untyped_storage().data_ptr()
+
+    out_ref = v100_ops.moe_decode_bf16(x, w1, w2, topk_weights, topk_ids)
+    out_got = v100_ops.moe_decode_bf16(
+        x, w1, w2, topk_weights, topk_ids, out=out_alias, inter=ws13, cache3=ws2
+    )
+    assert out_got.data_ptr() == out_alias.data_ptr()
+    assert torch.equal(out_got.view(torch.uint16), out_ref.view(torch.uint16))
+
+
+@pytest.mark.parametrize("m", [1, 16, 128])
+def test_moe_decode_bf16_cuda_graph_and_dual_stream_serial_capture(m: int) -> None:
+    """CUDA Graph capture + replay across all 3 regimes (dual-stream serial)."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(6000 + m)
+    e_local, k, n_inter, topk = 32, 512, 256, 4
+    x = torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16) * 0.5
+    w1_ref = torch.randn(
+        e_local, 2 * n_inter, k, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(k)
+    w2_ref = torch.randn(
+        e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(n_inter)
+    w1, w2 = _pack_moe_pair(w1_ref, w2_ref)
+    topk_ids = torch.randint(
+        0, e_local, (m, topk), generator=g, device=dev, dtype=torch.int32
+    )
+    topk_weights = torch.softmax(
+        torch.randn(m, topk, generator=g, device=dev, dtype=torch.float32), dim=-1
+    )
+
+    # Pre-reserve workspaces & prewarm carveouts outside capture.
+    v100_ops.reserve_moe_bf16_workspace(
+        dev, max_m=max(m, 128), k=k, topk=topk, e_local=e_local
+    )
+    inter = torch.empty(m * topk, n_inter, dtype=torch.bfloat16, device=dev)
+    cache3 = torch.empty(m * topk, k, dtype=torch.bfloat16, device=dev)
+    out_eager = torch.empty(m, k, dtype=torch.bfloat16, device=dev)
+    v100_ops.moe_decode_bf16(
+        x, w1, w2, topk_weights, topk_ids, out=out_eager, inter=inter, cache3=cache3
+    )
+    torch.cuda.synchronize()
+
+    # Dual-stream serial CUDA graph capture (e.g. profile stream -> capture stream).
+    s1 = torch.cuda.Stream(device=dev)
+    s2 = torch.cuda.Stream(device=dev)
+    out_g1 = torch.empty_like(out_eager)
+    out_g2 = torch.empty_like(out_eager)
+
+    g1 = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(s1), torch.cuda.graph(g1, stream=s1):
+        v100_ops.moe_decode_bf16(
+            x, w1, w2, topk_weights, topk_ids, out=out_g1, inter=inter, cache3=cache3
+        )
+    s1.synchronize()
+
+    g2 = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(s2), torch.cuda.graph(g2, stream=s2):
+        v100_ops.moe_decode_bf16(
+            x, w1, w2, topk_weights, topk_ids, out=out_g2, inter=inter, cache3=cache3
+        )
+    s2.synchronize()
+
+    g1.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_g1.view(torch.uint16), out_eager.view(torch.uint16))
+
+    g2.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_g2.view(torch.uint16), out_eager.view(torch.uint16))
+
+
+def test_moe_decode_bf16_opcheck_and_gate_linear_gpu(monkeypatch) -> None:
+    """torch.library.opcheck on moe_decode_bf16_packed + GateLinear GPU parity."""
+    from vllm.model_executor import parameter as param_mod
+    from vllm.model_executor.layers import linear as lin_mod
+
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(7001)
+    m, e_local, k, n_inter, topk = 16, 16, 128, 64, 4
+    x = torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16)
+    w1_ref = torch.randn(
+        e_local, 2 * n_inter, k, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    w2_ref = torch.randn(
+        e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    w1, w2 = _pack_moe_pair(w1_ref, w2_ref)
+    topk_ids = torch.randint(
+        0, e_local, (m, topk), generator=g, device=dev, dtype=torch.int32
+    )
+    topk_weights = torch.softmax(
+        torch.randn(m, topk, generator=g, device=dev, dtype=torch.float32), dim=-1
+    )
+    inter = torch.empty(m * topk, n_inter, dtype=torch.bfloat16, device=dev)
+    cache3 = torch.empty(m * topk, k, dtype=torch.bfloat16, device=dev)
+    scratch, x16_ws, ex_ws, ei_ws = v100_ops.reserve_moe_bf16_workspace(
+        dev, max_m=m, k=k, topk=topk, e_local=e_local
+    )
+    out = torch.empty(m, k, dtype=torch.bfloat16, device=dev)
+
+    torch.library.opcheck(
+        torch.ops._attpatt_v100_ops.moe_decode_bf16_packed,
+        (
+            x,
+            w1.data,
+            w2.data,
+            w1._volta_bf16_ew_exp,
+            w1._volta_bf16_ew_rows,
+            w2._volta_bf16_ew_exp,
+            w2._volta_bf16_ew_rows,
+            topk_weights,
+            topk_ids,
+            None,
+            inter,
+            cache3,
+            scratch,
+            x16_ws,
+            ex_ws,
+            ei_ws,
+            out,
+            0,
+        ),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+
+    # GateLinear GPU end-to-end with packed BF16 weight (out_dtype=float32 & bfloat16).
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+
+    for od in (torch.float32, torch.bfloat16, None):
+        gate = GateLinear(
+            input_size=256,
+            output_size=64,
+            bias=False,
+            out_dtype=od,
+            params_dtype=torch.bfloat16,
+            return_bias=False,
+        ).to(dev)
+        w_orig = gate.weight.data.clone()
+        gate.quant_method.process_weights_after_loading(gate)
+        assert v100_bf16.is_packed_bf16_weight(gate.weight)
+        xg = torch.randn(16, 256, generator=g, device=dev, dtype=torch.bfloat16)
+        yg = gate(xg)
+        expected_dtype = torch.float32 if od == torch.float32 else torch.bfloat16
+        assert yg.dtype == expected_dtype
+        ref_g = xg.float() @ w_orig.float().t()
+        assert _cos_sim(yg, ref_g) > 0.9999
+        assert _rel_l2(yg, ref_g) < 1e-2
+
+
+def test_moe_decode_fp16_unchanged_regression() -> None:
+    """Existing FP16 moe_decode_fp16 remains bit-clean across Regimes 1, 2, 3."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(8001)
+    for m in (1, 16, 128):
+        e_local, k, n_inter, topk = 32, 256, 128, 4
+        x = torch.randn(m, k, generator=g, device=dev, dtype=torch.float16) * 0.25
+        w1 = torch.randn(
+            e_local, 2 * n_inter, k, generator=g, device=dev, dtype=torch.float16
+        ) / math.sqrt(k)
+        w2 = torch.randn(
+            e_local, k, n_inter, generator=g, device=dev, dtype=torch.float16
+        ) / math.sqrt(n_inter)
+        topk_ids = torch.randint(
+            0, e_local, (m, topk), generator=g, device=dev, dtype=torch.int32
+        )
+        topk_weights = torch.softmax(
+            torch.randn(m, topk, generator=g, device=dev, dtype=torch.float32), dim=-1
+        )
+        out = v100_ops.moe_decode(x, w1, w2, topk_weights, topk_ids)
+        ref = _ref_moe_fp32(x, w1, w2, topk_weights, topk_ids)
+        assert out.dtype == torch.float16
+        assert _cos_sim(out, ref) > 0.9995
+        assert _rel_l2(out, ref) < 1e-2

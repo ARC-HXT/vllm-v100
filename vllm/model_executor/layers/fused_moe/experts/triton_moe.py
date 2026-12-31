@@ -354,35 +354,111 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             hidden_states, w1, w2, topk_ids
         )
 
-        # attpatt V100 Layer-1 zero-table CUDA MoE + EP fast path (M=1..32768, TP & EP, FP16 unquantized SiLU)
+        # attpatt V100 Layer-1 zero-table CUDA MoE + EP fast path (TP & EP)
+        from vllm.attpatt_v100 import bf16 as _attpatt_bf16
         from vllm.attpatt_v100 import ops as _attpatt_ops
-        if _attpatt_ops.moe_enabled() and _attpatt_ops.moe_eligible(
+
+        _has_quant = (
+            self.quant_dtype is not None
+            or self.quant_config.use_fp8_w8a8
+            or self.quant_config.use_int8_w8a8
+            or self.quant_config.use_int8_w8a16
+            or self.quant_config.use_int4_w4a16
+            or self.block_shape is not None
+            or a1q_scale is not None
+            or a2_scale is not None
+        )
+        _has_bias = self.w1_bias is not None or self.w2_bias is not None
+        _has_lora = self._lora_context is not None
+        _has_post_hook = self._uses_post_gemm2_hook(num_tokens)
+        _has_clamp = self.activation_config.clamp_limit is not None
+        _w1_packed = _attpatt_bf16.is_packed_bf16_weight(w1)
+        _w2_packed = _attpatt_bf16.is_packed_bf16_weight(w2)
+
+        if _w1_packed or _w2_packed:
+            if (
+                _w1_packed
+                and _w2_packed
+                and w1.shape[1] == 2 * w2.shape[2]
+                and _attpatt_ops.moe_bf16_enabled(hidden_states.device)
+                and _attpatt_ops.moe_bf16_eligible(
+                    M=num_tokens,
+                    E=E,
+                    N_inter=w2.shape[2],
+                    K=K,
+                    is_bf16_input=(
+                        hidden_states.is_cuda
+                        and hidden_states.dtype == torch.bfloat16
+                        and output.is_cuda
+                        and output.dtype == torch.bfloat16
+                    ),
+                    is_packed_weights=True,
+                    activation=activation.value,
+                    has_quant=_has_quant,
+                    has_bias=_has_bias,
+                    has_expert_map=(expert_map is not None),
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    has_lora=_has_lora,
+                    has_post_hook=_has_post_hook,
+                    has_clamp=_has_clamp,
+                    is_aligned=(
+                        _attpatt_ops.is_16b_aligned(hidden_states)
+                        and _attpatt_ops.is_16b_aligned(w1)
+                        and _attpatt_ops.is_16b_aligned(w2)
+                        and _attpatt_ops.is_16b_aligned(output)
+                    ),
+                )
+            ):
+                _attpatt_ops.moe_decode_bf16(
+                    hidden_states,
+                    w1,
+                    w2,
+                    topk_weights,
+                    topk_ids,
+                    out=output,
+                    inter=workspace13,
+                    cache3=workspace2,
+                    expert_map=expert_map,
+                    activation=activation.value,
+                )
+                return
+            # Fail-safe dequantization before any Triton fallback.
+            if _w1_packed:
+                w1 = _attpatt_bf16.dequantize_packed_bf16_moe_weight(
+                    w1, out_dtype=torch.bfloat16
+                )
+            if _w2_packed:
+                w2 = _attpatt_bf16.dequantize_packed_bf16_moe_weight(
+                    w2, out_dtype=torch.bfloat16
+                )
+        elif _attpatt_ops.moe_enabled() and _attpatt_ops.moe_eligible(
             M=num_tokens,
             E=E,
             N_inter=w2.shape[2],
             K=K,
-            is_fp16=(hidden_states.dtype == torch.float16 and w1.dtype == torch.float16 and w2.dtype == torch.float16),
-            activation=activation.value,
-            has_quant=(
-                self.quant_dtype is not None
-                or self.quant_config.use_fp8_w8a8
-                or self.quant_config.use_int8_w8a8
-                or self.quant_config.use_int8_w8a16
-                or self.quant_config.use_int4_w4a16
-                or self.block_shape is not None
-                or a1q_scale is not None
-                or a2_scale is not None
+            is_fp16=(
+                hidden_states.dtype == torch.float16
+                and w1.dtype == torch.float16
+                and w2.dtype == torch.float16
             ),
-            has_bias=(self.w1_bias is not None or self.w2_bias is not None),
+            activation=activation.value,
+            has_quant=_has_quant,
+            has_bias=_has_bias,
             has_expert_map=(expert_map is not None),
             apply_router_weight_on_input=apply_router_weight_on_input,
-            has_lora=(self._lora_context is not None),
-            has_post_hook=self._uses_post_gemm2_hook(num_tokens),
-            has_clamp=(self.activation_config.clamp_limit is not None),
+            has_lora=_has_lora,
+            has_post_hook=_has_post_hook,
+            has_clamp=_has_clamp,
         ):
             _attpatt_ops.moe_decode(
-                hidden_states, w1, w2, topk_weights, topk_ids,
-                out=output, inter=workspace13, cache3=workspace2,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                out=output,
+                inter=workspace13,
+                cache3=workspace2,
                 expert_map=expert_map,
             )
             return
