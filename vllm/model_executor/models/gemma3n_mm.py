@@ -635,15 +635,12 @@ class Gemma3nForConditionalGeneration(
 
             # NOTE (NickLucche) In order to be compatible with cudagraph, the
             # buffer needs to be consistent, so we pre-allocate here.
-            from vllm.attpatt_v100.bf16 import get_logical_weight_dtype
-
-            embed_w = self.language_model.model.embed_tokens.weight
             self.per_layer_embeddings = torch.zeros(
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 self.config.text_config.num_hidden_layers,
                 self.config.text_config.hidden_size_per_layer_input,
-                device=embed_w.device,
-                dtype=get_logical_weight_dtype(embed_w),
+                device=self.language_model.model.embed_tokens.weight.device,
+                dtype=self.language_model.model.embed_tokens.weight.dtype,
             )
 
     def _parse_and_validate_image_input(

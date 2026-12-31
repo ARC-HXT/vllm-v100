@@ -165,15 +165,6 @@ class TritonMLABackend(MLACommonBackend):
         return True
 
 
-def _is_bf16_kv_supported_on_cuda(cap) -> bool:
-    """Return True when BF16 KV cache is supported on CUDA (SM80+ or V100 BF16)."""
-    if current_platform.has_device_capability(80):
-        return True
-    from vllm.attpatt_v100.bf16 import v100_bf16_enabled
-
-    return v100_bf16_enabled(cap)
-
-
 class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
@@ -245,8 +236,8 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
                     f"(fp8e4nv) requires SM89+. Re-run with "
                     f"--kv-cache-dtype {suggested}."
                 )
-            if self.kv_cache_dtype == "bfloat16" and not _is_bf16_kv_supported_on_cuda(
-                cap
+            if self.kv_cache_dtype == "bfloat16" and not (
+                current_platform.has_device_capability(80)
             ):
                 raise ValueError(
                     f"bfloat16 KV cache is not supported by the Triton MLA "

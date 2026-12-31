@@ -130,7 +130,6 @@ class LlamaMLP(nn.Module):
             and x.ndim >= 2
             and self.gate_up_proj.weight.device == x.device
             and self.gate_up_proj.weight.dtype == torch.float16
-            and not getattr(self.gate_up_proj.weight, "_volta_bf16_packed", False)
             and self.gate_up_proj.weight.is_contiguous()
         ):
             x = torch.ops._attpatt_v100_ops.fused_gate_up_act_mul_fp16(

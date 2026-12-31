@@ -210,10 +210,6 @@ def process_weights_after_loading(
 
     finalize_model_weights(model, target_device)
 
-    from vllm.attpatt_v100.bf16 import log_packing_audit_summary
-
-    log_packing_audit_summary()
-
     # Needed for torchao model reloading via model.reload_weights
     # @kylesayrs @jerryzh168 this can be removed if callers move to `reload_weights`
     if model_config.quantization == "torchao":

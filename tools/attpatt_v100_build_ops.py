@@ -77,10 +77,14 @@ def main():
         if args.volta_bf16_core
         else os.path.join(repo_root, "third_party", "volta-bf16", "volta_bf16", "core")
     )
-    volta_core_cu = os.path.join(volta_core_dir, "kernels.cu")
-    if not os.path.isfile(volta_core_cu):
+    volta_core_cus = [
+        os.path.join(volta_core_dir, name)
+        for name in ("pack.cu", "act_pack.cu", "epilogue.cu")
+    ]
+    missing_core = [p for p in volta_core_cus if not os.path.isfile(p)]
+    if missing_core:
         print(
-            f"Missing volta-bf16 core source: {volta_core_cu} "
+            f"Missing volta-bf16 core sources: {missing_core} "
             "(run: git submodule update --init third_party/volta-bf16)",
             file=sys.stderr,
         )
@@ -107,14 +111,16 @@ def main():
     if not cu_files and not cpp_files:
         print(f"No source files in {args.src_dir}", file=sys.stderr)
         return 1
-    # Compile ONLY volta_bf16/core/kernels.cu (never volta_bf16/torch or sm75).
+    # Compile ONLY volta_bf16/core/{pack,act_pack,epilogue}.cu (never train_kernels/torch/sm75).
+    volta_core_abs = {os.path.abspath(p) for p in volta_core_cus}
     all_sources = [(p, os.path.basename(p)) for p in cu_files + cpp_files]
-    all_sources.append((volta_core_cu, "volta_bf16_core_kernels.cu"))
+    for p in volta_core_cus:
+        all_sources.append((p, f"volta_bf16_core_{os.path.basename(p)}"))
 
     def compile_src(item):
         path, label = item
         obj = os.path.join(obj_dir, label + ".o")
-        is_volta_core = os.path.abspath(path) == os.path.abspath(volta_core_cu)
+        is_volta_core = os.path.abspath(path) in volta_core_abs
         if path.endswith(".cu"):
             inc_flags = [f"-I{volta_core_dir}", f"-I{cuda_home}/include"] if is_volta_core else includes
             def_flags = [] if is_volta_core else common_defs

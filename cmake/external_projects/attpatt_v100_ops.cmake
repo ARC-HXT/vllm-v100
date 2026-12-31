@@ -20,7 +20,9 @@ set(ATTPATT_V100_OPS_SOURCES
   csrc/attpatt_v100/ops/v100_fused_norm_rope.cu
   csrc/attpatt_v100/ops/v100_dlm_ops.cu
   csrc/attpatt_v100/ops/v100_bf16_linear.cu
-  third_party/volta-bf16/volta_bf16/core/kernels.cu)
+  third_party/volta-bf16/volta_bf16/core/pack.cu
+  third_party/volta-bf16/volta_bf16/core/act_pack.cu
+  third_party/volta-bf16/volta_bf16/core/epilogue.cu)
 
 set_gencode_flags_for_srcs(
   SRCS "${ATTPATT_V100_OPS_SOURCES}"

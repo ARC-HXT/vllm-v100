@@ -18,8 +18,18 @@
 
 namespace attpatt_v100 {
 
-// Sentinel exponent for strictly all-zero rows (never truncate kNegInfExp into int16_t).
-constexpr int16_t kBf16ZeroRowExp = static_cast<int16_t>(-32768);
+// Pure-numeric BF16 micro-scaling helpers imported directly from volta-bf16 core
+// (single numerical source of truth — zero duplicated math in vllm-v100).
+using volta_bf16::core::bf16_combine_max_nf;
+using volta_bf16::core::bf16_ldexp_3step;
+using volta_bf16::core::bf16_packed_to_row_exp;
+using volta_bf16::core::bf16_pow2_f32;
+using volta_bf16::core::bf16_prepare_cold_scale;
+using volta_bf16::core::bf16_u4_max_abs;
+using volta_bf16::core::bf16_u4_scale_single_mul;
+using volta_bf16::core::bf16_u4_scan_max_and_nf;
+using volta_bf16::core::kBf16ZeroRowExp;
+
 // Sentinel indicating a tile is not uniform and must use per-row scales in sE_KV.
 constexpr int kBf16NonUniformTile = volta_bf16::core::kNegInfExp;
 // Scaled Q/K/V amax lands in [2^14, 2^15) = [16384, 32768) (< 65504 FP16 max).
@@ -31,111 +41,10 @@ constexpr int kBf16WeightTargetExp = 14;
 template <bool IS_BF16>
 using Bf16AttnElemT = typename std::conditional<IS_BF16, __nv_bfloat16, half>::type;
 
-__device__ __forceinline__ float bf16_pow2_f32(int e) {
-  return __uint_as_float(static_cast<uint32_t>(127 + e) << 23);
-}
-
 __device__ __forceinline__ float bf16_exp2f_ftz(float x) {
   float y;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
-}
-
-// Branchless 3-step power-of-2 scaling (zero branches, zero integer division,
-// zero stack frame). Exact (bit-identical to ldexpf with --ftz=false) for all
-// normal FP32 results; at most 1 FP32 ULP double-rounding in the FP32 subnormal
-// range (0 ULP deviation after rounding to BF16 output).
-__device__ __forceinline__ float bf16_ldexp_3step(float x, int exp) {
-  const int e = max(-378, min(378, exp));
-  const int e1 = max(-126, min(126, e >> 1));
-  const int r1 = e - e1;
-  const int e2 = r1 >> 1;
-  const int e3 = r1 - e2;
-  return ((x * bf16_pow2_f32(e1)) * bf16_pow2_f32(e2)) * bf16_pow2_f32(e3);
-}
-
-// Branchless 8xBF16 magnitude max in a uint4 (bits [14:0] = max |bf16| bits).
-__device__ __forceinline__ uint32_t bf16_u4_max_abs(const uint4& v) {
-  uint32_t m = max(v.x & 0x7FFFu, (v.x >> 16) & 0x7FFFu);
-  m = max(m, max(v.y & 0x7FFFu, (v.y >> 16) & 0x7FFFu));
-  m = max(m, max(v.z & 0x7FFFu, (v.z >> 16) & 0x7FFFu));
-  m = max(m, max(v.w & 0x7FFFu, (v.w >> 16) & 0x7FFFu));
-  return m;
-}
-
-// Cold-path scan separating finite magnitude max [15:0] and non-finite bit [16].
-__device__ __forceinline__ uint32_t bf16_u4_scan_max_and_nf(const uint4& v) {
-  const uint32_t words[4] = {v.x, v.y, v.z, v.w};
-  uint32_t max_u = 0u;
-  uint32_t nf = 0u;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const uint32_t a0 = words[i] & 0x7FFFu;
-    const uint32_t a1 = (words[i] >> 16) & 0x7FFFu;
-    max_u = (a0 < 0x7F80u) ? max(max_u, a0) : max_u;
-    nf |= static_cast<uint32_t>(a0 >= 0x7F80u);
-    max_u = (a1 < 0x7F80u) ? max(max_u, a1) : max_u;
-    nf |= static_cast<uint32_t>(a1 >= 0x7F80u);
-  }
-  return max_u | (nf << 16);
-}
-
-__device__ __forceinline__ uint32_t bf16_combine_max_nf(uint32_t a, uint32_t b) {
-  return max(a & 0xFFFFu, b & 0xFFFFu) | ((a | b) & 0x10000u);
-}
-
-__device__ __forceinline__ int16_t bf16_packed_to_row_exp(uint32_t packed) {
-  const uint32_t max_u = packed & 0xFFFFu;
-  if (max_u == 0u) {
-    return ((packed & 0x10000u) != 0u) ? static_cast<int16_t>(0) : kBf16ZeroRowExp;
-  }
-  const float amax = volta_bf16::core::bf16_to_f32_fast(static_cast<uint16_t>(max_u));
-  return static_cast<int16_t>(
-      volta_bf16::core::compute_scale_exp(amax, kBf16AttnTargetExp));
-}
-
-// Single shared 8xBF16 -> 8xFP16 converter (emitted ONCE per row, zero duplicate F2F).
-__device__ __forceinline__ uint4 bf16_u4_scale_single_mul(const uint4& raw, float inv_s) {
-  const __half2 h0 = __floats2half2_rn(
-      __uint_as_float((raw.x & 0xFFFFu) << 16) * inv_s,
-      __uint_as_float(raw.x & 0xFFFF0000u) * inv_s);
-  const __half2 h1 = __floats2half2_rn(
-      __uint_as_float((raw.y & 0xFFFFu) << 16) * inv_s,
-      __uint_as_float(raw.y & 0xFFFF0000u) * inv_s);
-  const __half2 h2 = __floats2half2_rn(
-      __uint_as_float((raw.z & 0xFFFFu) << 16) * inv_s,
-      __uint_as_float(raw.z & 0xFFFF0000u) * inv_s);
-  const __half2 h3 = __floats2half2_rn(
-      __uint_as_float((raw.w & 0xFFFFu) << 16) * inv_s,
-      __uint_as_float(raw.w & 0xFFFF0000u) * inv_s);
-  return make_uint4(
-      *reinterpret_cast<const uint32_t*>(&h0),
-      *reinterpret_cast<const uint32_t*>(&h1),
-      *reinterpret_cast<const uint32_t*>(&h2),
-      *reinterpret_cast<const uint32_t*>(&h3));
-}
-
-// Cold-path preparation for zero, tiny subnormal (shift > 126), or non-finite rows.
-// Exact for |x| < 2^-111: x * 2^64 is an exact normal BF16 (lower 16 FP32 bits == 0).
-__device__ __forceinline__ float bf16_prepare_cold_scale(uint4& v, int16_t e) {
-  if (e == kBf16ZeroRowExp) {
-    return 0.0f;
-  }
-  int shift = -static_cast<int>(e);
-  if (shift > 126) {
-    const float s64 = bf16_pow2_f32(64);
-    auto sh64 = [&](uint32_t w) -> uint32_t {
-      const float f0 = __uint_as_float((w & 0xFFFFu) << 16) * s64;
-      const float f1 = __uint_as_float(w & 0xFFFF0000u) * s64;
-      return (__float_as_uint(f0) >> 16) | (__float_as_uint(f1) & 0xFFFF0000u);
-    };
-    v.x = sh64(v.x);
-    v.y = sh64(v.y);
-    v.z = sh64(v.z);
-    v.w = sh64(v.w);
-    shift -= 64;
-  }
-  return bf16_pow2_f32(shift);
 }
 
 // Uniform-tile metadata: when all rows in a K/V tile are normal finite and span

@@ -115,7 +115,13 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: Checkout third_party/volta-bf16 submodule
-        run: git submodule update --init --depth 1 third_party/volta-bf16
+        run: |
+          sha=$(git rev-parse HEAD:third_party/volta-bf16)
+          git submodule init third_party/volta-bf16
+          if ! git submodule update third_party/volta-bf16; then
+            git -C third_party/volta-bf16 fetch --depth 1 origin "$sha"
+            git -C third_party/volta-bf16 checkout "$sha"
+          fi
 
       - name: Free disk space, configure swap/tmp, and install build tools
         run: |
@@ -312,7 +318,13 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: Checkout third_party/volta-bf16 submodule
-        run: git submodule update --init --depth 1 third_party/volta-bf16
+        run: |
+          sha=$(git rev-parse HEAD:third_party/volta-bf16)
+          git submodule init third_party/volta-bf16
+          if ! git submodule update third_party/volta-bf16; then
+            git -C third_party/volta-bf16 fetch --depth 1 origin "$sha"
+            git -C third_party/volta-bf16 checkout "$sha"
+          fi
 
       - name: Free disk space, configure swap/tmp, and install build tools
         run: |

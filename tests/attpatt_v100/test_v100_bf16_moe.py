@@ -83,12 +83,22 @@ def _ref_moe_fp32(
 
 
 def _pack_moe_pair(w1_ref: torch.Tensor, w2_ref: torch.Tensor):
-    """Pack 3D BF16 (w1, w2) in-place using bf16_pack_moe_weight_inplace_auto."""
-    w1 = torch.nn.Parameter(w1_ref.clone(), requires_grad=False)
-    w2 = torch.nn.Parameter(w2_ref.clone(), requires_grad=False)
-    assert v100_bf16.pack_moe_weight_parameter_inplace(w1, layer_name="test.w1")
-    assert v100_bf16.pack_moe_weight_parameter_inplace(w2, layer_name="test.w2")
-    return w1, w2
+    """Pack 3D BF16 (w1, w2) in-place using bf16_pack_groups_inplace_auto."""
+    dev = w1_ref.device
+    e1, r1, _ = w1_ref.shape
+    e2, r2, _ = w2_ref.shape
+    ws = torch.zeros(max(e1, e2, 1), dtype=torch.int32, device=dev)
+    w1_buf = w1_ref.clone()
+    w2_buf = w2_ref.clone()
+    ew1, is_r1, _, _ = torch.ops._attpatt_v100_ops.bf16_pack_groups_inplace_auto(
+        w1_buf, ws, e1, e1 * r1, 15
+    )
+    ew2, is_r2, _, _ = torch.ops._attpatt_v100_ops.bf16_pack_groups_inplace_auto(
+        w2_buf, ws, e2, e2 * r2, 15
+    )
+    ew1_kw = {"ew1_rows": ew1.view(e1, r1)} if is_r1 else {"ew1_exp": ew1}
+    ew2_kw = {"ew2_rows": ew2.view(e2, r2)} if is_r2 else {"ew2_exp": ew2}
+    return w1_buf.view(torch.float16), w2_buf.view(torch.float16), {**ew1_kw, **ew2_kw}
 
 
 def test_bf16_pack_moe_weight_inplace_auto_modes_and_nan_rollback() -> None:
@@ -103,20 +113,12 @@ def test_bf16_pack_moe_weight_inplace_auto_modes_and_nan_rollback() -> None:
     w_exp[1] *= 1e-12
     w_exp_ref = w_exp.clone()
     ptr0 = w_exp.data_ptr()
-    ew, is_row, loss, err = (
-        torch.ops._attpatt_v100_ops.bf16_pack_moe_weight_inplace_auto(w_exp, ws, 15)
+    ew, is_row, loss, err = torch.ops._attpatt_v100_ops.bf16_pack_groups_inplace_auto(
+        w_exp, ws, 8, 8 * 32, 15
     )
-    assert w_exp.data_ptr() == ptr0
-    assert is_row == 0
-    assert loss == 0
-    assert err == 0.0
+    assert w_exp.data_ptr() == ptr0 and is_row == 0 and loss == 0 and err == 0.0
     assert ew.shape == (8,)
-    p_exp = torch.nn.Parameter(w_exp.view(torch.float16), requires_grad=False)
-    p_exp._volta_bf16_packed = True
-    p_exp._volta_bf16_ew_tensor = ew
-    p_exp._volta_bf16_ew_exp = ew
-    p_exp._volta_bf16_ew_rows = None
-    rec = v100_bf16.dequantize_packed_bf16_moe_weight(p_exp)
+    rec = v100_bf16._dequantize_weight(w_exp.view(torch.float16), ew)
     assert torch.equal(rec.view(torch.uint16), w_exp_ref.view(torch.uint16))
 
     # 2. Synthetic per-row outlier: auto-upgrades to per-row with loss == 0.
@@ -127,19 +129,13 @@ def test_bf16_pack_moe_weight_inplace_auto_modes_and_nan_rollback() -> None:
     w_row_ref = w_row.clone()
     ptr1 = w_row.data_ptr()
     ew_r, is_row_r, loss_r, err_r = (
-        torch.ops._attpatt_v100_ops.bf16_pack_moe_weight_inplace_auto(w_row, ws, 15)
+        torch.ops._attpatt_v100_ops.bf16_pack_groups_inplace_auto(
+            w_row, ws, 4, 4 * 16, 15
+        )
     )
-    assert w_row.data_ptr() == ptr1
-    assert is_row_r == 1
-    assert loss_r == 0
-    assert err_r == 0.0
-    assert ew_r.shape == (4, 16)
-    p_row = torch.nn.Parameter(w_row.view(torch.float16), requires_grad=False)
-    p_row._volta_bf16_packed = True
-    p_row._volta_bf16_ew_tensor = ew_r
-    p_row._volta_bf16_ew_exp = None
-    p_row._volta_bf16_ew_rows = ew_r
-    rec_r = v100_bf16.dequantize_packed_bf16_moe_weight(p_row)
+    assert w_row.data_ptr() == ptr1 and is_row_r == 1 and loss_r == 0 and err_r == 0.0
+    assert ew_r.shape == (4 * 16,)
+    rec_r = v100_bf16._dequantize_weight(w_row.view(torch.float16), ew_r.view(4, 16))
     assert torch.equal(rec_r.view(torch.uint16), w_row_ref.view(torch.uint16))
 
     # 3. Intra-row subnormal (Qwen3.6-35B-A3B down_proj pattern): stays per-expert!
@@ -149,12 +145,12 @@ def test_bf16_pack_moe_weight_inplace_auto_modes_and_nan_rollback() -> None:
     w_sub[1, 3, 0] = torch.tensor(1.0, dtype=torch.bfloat16, device=dev)
     w_sub[1, 3, 1] = tiny
     ew_s, is_row_s, loss_s, err_s = (
-        torch.ops._attpatt_v100_ops.bf16_pack_moe_weight_inplace_auto(w_sub, ws, 15)
+        torch.ops._attpatt_v100_ops.bf16_pack_groups_inplace_auto(
+            w_sub, ws, 4, 4 * 16, 15
+        )
     )
-    assert is_row_s == 0
-    assert ew_s.shape == (4,)
-    assert loss_s >= 1
-    assert err_s > 0.0 and err_s < 1e-35
+    assert is_row_s == 0 and ew_s.shape == (4,)
+    assert loss_s >= 1 and 0.0 < err_s < 1e-35
 
     # 4. Read-only NaN / +Inf / -Inf guard: raises and leaves storage untouched!
     for bad_val in (float("nan"), float("inf"), float("-inf")):
@@ -162,7 +158,9 @@ def test_bf16_pack_moe_weight_inplace_auto_modes_and_nan_rollback() -> None:
         w_bad[3, 7, 19] = bad_val
         orig_bits = w_bad.view(torch.uint16).clone()
         with pytest.raises(RuntimeError, match="non-finite"):
-            torch.ops._attpatt_v100_ops.bf16_pack_moe_weight_inplace_auto(w_bad, ws, 15)
+            torch.ops._attpatt_v100_ops.bf16_pack_groups_inplace_auto(
+                w_bad, ws, 4, 4 * 16, 15
+            )
         assert torch.equal(w_bad.view(torch.uint16), orig_bits)
 
 
@@ -216,7 +214,7 @@ def test_moe_decode_bf16_all_regimes_and_activations(
     w2_ref = torch.randn(
         e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
     ) / math.sqrt(n_inter)
-    w1, w2 = _pack_moe_pair(w1_ref, w2_ref)
+    w1, w2, ew_kw = _pack_moe_pair(w1_ref, w2_ref)
 
     if skew:
         # Route >80% pairs onto expert 0 (HMMA/big) and a few to experts 1..3.
@@ -234,7 +232,7 @@ def test_moe_decode_bf16_all_regimes_and_activations(
     )
 
     out = v100_ops.moe_decode_bf16(
-        x, w1, w2, topk_weights, topk_ids, activation=activation
+        x, w1, w2, topk_weights, topk_ids, activation=activation, **ew_kw
     )
     assert out.dtype == torch.bfloat16
     assert torch.isfinite(out).all()
@@ -283,9 +281,9 @@ def test_moe_decode_bf16_scale_modes_and_ep_remote(
         w2_ref[0, 0] *= 1e14
         w2_ref[0, 1] *= 1e-2
 
-    w1, w2 = _pack_moe_pair(w1_ref, w2_ref)
-    assert (w1._volta_bf16_ew_rows is not None) == w1_per_row
-    assert (w2._volta_bf16_ew_rows is not None) == w2_per_row
+    w1, w2, ew_kw = _pack_moe_pair(w1_ref, w2_ref)
+    assert ("ew1_rows" in ew_kw) == w1_per_row
+    assert ("ew2_rows" in ew_kw) == w2_per_row
 
     # EP map: experts [0..31] local (mapped to 0..31), [32..63] remote (-1).
     emap = torch.full((e_global,), -1, dtype=torch.int32, device=dev)
@@ -310,7 +308,7 @@ def test_moe_decode_bf16_scale_modes_and_ep_remote(
     )
 
     out = v100_ops.moe_decode_bf16(
-        x, w1, w2, topk_weights, topk_ids, expert_map=emap, activation="silu"
+        x, w1, w2, topk_weights, topk_ids, expert_map=emap, activation="silu", **ew_kw
     )
     assert torch.isfinite(out).all()
     if m > 1:
@@ -331,7 +329,7 @@ def test_moe_decode_bf16_scale_modes_and_ep_remote(
     # All-remote entire batch (total_local_pairs == 0) -> exact 0.0 everywhere!
     all_remote_ids = torch.full((m, topk), e_local + 3, dtype=torch.int32, device=dev)
     out_zero = v100_ops.moe_decode_bf16(
-        x, w1, w2, topk_weights, all_remote_ids, expert_map=emap
+        x, w1, w2, topk_weights, all_remote_ids, expert_map=emap, **ew_kw
     )
     assert torch.equal(out_zero, torch.zeros_like(out_zero))
 
@@ -354,14 +352,16 @@ def test_moe_decode_bf16_adversarial_scales_zero_rows_and_large_n(m: int) -> Non
         e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
     ) * (1e20 / math.sqrt(n_inter))
     w1_ref[1].zero_()  # Zero expert
-    w1, w2 = _pack_moe_pair(w1_ref, w2_ref)
+    w1, w2, ew_kw = _pack_moe_pair(w1_ref, w2_ref)
 
     topk_ids = torch.randint(
         0, e_local, (m, topk), generator=g, device=dev, dtype=torch.int32
     )
     topk_weights = torch.full((m, topk), 1.0 / topk, dtype=torch.float32, device=dev)
 
-    out = v100_ops.moe_decode_bf16(x, w1, w2, topk_weights, topk_ids, activation="silu")
+    out = v100_ops.moe_decode_bf16(
+        x, w1, w2, topk_weights, topk_ids, activation="silu", **ew_kw
+    )
     assert torch.isfinite(out).all()
     if m > 1:
         assert torch.equal(out[0], torch.zeros_like(out[0]))
@@ -381,12 +381,12 @@ def test_moe_decode_bf16_adversarial_scales_zero_rows_and_large_n(m: int) -> Non
         w2_b_ref = torch.randn(
             e_s, k_s, n_big, generator=g, device=dev, dtype=torch.bfloat16
         ) / math.sqrt(n_big)
-        w1_b, w2_b = _pack_moe_pair(w1_b_ref, w2_b_ref)
+        w1_b, w2_b, ew_b_kw = _pack_moe_pair(w1_b_ref, w2_b_ref)
         ids_b = torch.randint(
             0, e_s, (m, 2), generator=g, device=dev, dtype=torch.int32
         )
         tw_b = torch.full((m, 2), 0.5, dtype=torch.float32, device=dev)
-        out_b = v100_ops.moe_decode_bf16(x_b, w1_b, w2_b, tw_b, ids_b)
+        out_b = v100_ops.moe_decode_bf16(x_b, w1_b, w2_b, tw_b, ids_b, **ew_b_kw)
         ref_b = _ref_moe_fp32(x_b[:8], w1_b_ref, w2_b_ref, tw_b[:8], ids_b[:8])
         assert torch.isfinite(out_b).all()
         assert _cos_sim(out_b[:8], ref_b) > 0.999
@@ -406,7 +406,7 @@ def test_moe_decode_bf16_workspace13_aliases_output(m: int) -> None:
     w2_ref = torch.randn(
         e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
     ) / math.sqrt(n_inter)
-    w1, w2 = _pack_moe_pair(w1_ref, w2_ref)
+    w1, w2, ew_kw = _pack_moe_pair(w1_ref, w2_ref)
     topk_ids = torch.randint(
         0, e_local, (m, topk), generator=g, device=dev, dtype=torch.int32
     )
@@ -421,9 +421,17 @@ def test_moe_decode_bf16_workspace13_aliases_output(m: int) -> None:
     out_alias = common[: m * k].view(m, k)
     assert out_alias.untyped_storage().data_ptr() == ws13.untyped_storage().data_ptr()
 
-    out_ref = v100_ops.moe_decode_bf16(x, w1, w2, topk_weights, topk_ids)
+    out_ref = v100_ops.moe_decode_bf16(x, w1, w2, topk_weights, topk_ids, **ew_kw)
     out_got = v100_ops.moe_decode_bf16(
-        x, w1, w2, topk_weights, topk_ids, out=out_alias, inter=ws13, cache3=ws2
+        x,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        out=out_alias,
+        inter=ws13,
+        cache3=ws2,
+        **ew_kw,
     )
     assert out_got.data_ptr() == out_alias.data_ptr()
     assert torch.equal(out_got.view(torch.uint16), out_ref.view(torch.uint16))
@@ -442,7 +450,7 @@ def test_moe_decode_bf16_cuda_graph_and_dual_stream_serial_capture(m: int) -> No
     w2_ref = torch.randn(
         e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
     ) / math.sqrt(n_inter)
-    w1, w2 = _pack_moe_pair(w1_ref, w2_ref)
+    w1, w2, ew_kw = _pack_moe_pair(w1_ref, w2_ref)
     topk_ids = torch.randint(
         0, e_local, (m, topk), generator=g, device=dev, dtype=torch.int32
     )
@@ -458,7 +466,15 @@ def test_moe_decode_bf16_cuda_graph_and_dual_stream_serial_capture(m: int) -> No
     cache3 = torch.empty(m * topk, k, dtype=torch.bfloat16, device=dev)
     out_eager = torch.empty(m, k, dtype=torch.bfloat16, device=dev)
     v100_ops.moe_decode_bf16(
-        x, w1, w2, topk_weights, topk_ids, out=out_eager, inter=inter, cache3=cache3
+        x,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        out=out_eager,
+        inter=inter,
+        cache3=cache3,
+        **ew_kw,
     )
     torch.cuda.synchronize()
 
@@ -471,14 +487,30 @@ def test_moe_decode_bf16_cuda_graph_and_dual_stream_serial_capture(m: int) -> No
     g1 = torch.cuda.CUDAGraph()
     with torch.cuda.stream(s1), torch.cuda.graph(g1, stream=s1):
         v100_ops.moe_decode_bf16(
-            x, w1, w2, topk_weights, topk_ids, out=out_g1, inter=inter, cache3=cache3
+            x,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            out=out_g1,
+            inter=inter,
+            cache3=cache3,
+            **ew_kw,
         )
     s1.synchronize()
 
     g2 = torch.cuda.CUDAGraph()
     with torch.cuda.stream(s2), torch.cuda.graph(g2, stream=s2):
         v100_ops.moe_decode_bf16(
-            x, w1, w2, topk_weights, topk_ids, out=out_g2, inter=inter, cache3=cache3
+            x,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            out=out_g2,
+            inter=inter,
+            cache3=cache3,
+            **ew_kw,
         )
     s2.synchronize()
 
@@ -511,7 +543,7 @@ def test_moe_decode_bf16_opcheck_and_gate_linear_gpu(monkeypatch) -> None:
     w2_ref = torch.randn(
         e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
     )
-    w1, w2 = _pack_moe_pair(w1_ref, w2_ref)
+    w1, w2, ew_kw = _pack_moe_pair(w1_ref, w2_ref)
     topk_ids = torch.randint(
         0, e_local, (m, topk), generator=g, device=dev, dtype=torch.int32
     )
@@ -529,12 +561,12 @@ def test_moe_decode_bf16_opcheck_and_gate_linear_gpu(monkeypatch) -> None:
         torch.ops._attpatt_v100_ops.moe_decode_bf16_packed,
         (
             x,
-            w1.data,
-            w2.data,
-            w1._volta_bf16_ew_exp,
-            w1._volta_bf16_ew_rows,
-            w2._volta_bf16_ew_exp,
-            w2._volta_bf16_ew_rows,
+            w1,
+            w2,
+            ew_kw.get("ew1_exp"),
+            ew_kw.get("ew1_rows"),
+            ew_kw.get("ew2_exp"),
+            ew_kw.get("ew2_rows"),
             topk_weights,
             topk_ids,
             None,
@@ -550,7 +582,7 @@ def test_moe_decode_bf16_opcheck_and_gate_linear_gpu(monkeypatch) -> None:
         test_utils=("test_schema", "test_faketensor"),
     )
 
-    # GateLinear GPU end-to-end with packed BF16 weight (out_dtype=float32 & bfloat16).
+    # GateLinear GPU E2E with VoltaBF16LinearMethod (0 patches in gate_linear.py).
     from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 
     for od in (torch.float32, torch.bfloat16, None):
@@ -562,9 +594,13 @@ def test_moe_decode_bf16_opcheck_and_gate_linear_gpu(monkeypatch) -> None:
             params_dtype=torch.bfloat16,
             return_bias=False,
         ).to(dev)
+        gate.weight.data.copy_(
+            torch.randn(64, 256, generator=g, device=dev, dtype=torch.bfloat16)
+        )
         w_orig = gate.weight.data.clone()
         gate.quant_method.process_weights_after_loading(gate)
-        assert v100_bf16.is_packed_bf16_weight(gate.weight)
+        assert not hasattr(gate, "weight") and hasattr(gate, "weight_packed")
+        assert gate.is_unquantized is False and gate.allow_cublas_router_gemm is False
         xg = torch.randn(16, 256, generator=g, device=dev, dtype=torch.bfloat16)
         yg = gate(xg)
         expected_dtype = torch.float32 if od == torch.float32 else torch.bfloat16

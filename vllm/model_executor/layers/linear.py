@@ -229,30 +229,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 layer.weight.data = weight.t().contiguous().t()
         elif current_platform.is_rocm():
             layer.weight.data = maybe_pad_weight_avoid_cache_aliasing(layer.weight.data)
-        elif current_platform.is_cuda():
-            if getattr(layer, "_cpu_skip_gemm_dispatch", False):
-                return
-            weight = getattr(layer, "weight", None)
-            if (
-                isinstance(weight, torch.nn.Parameter)
-                and weight.is_cuda
-                and weight.dtype == torch.bfloat16
-                and weight.ndim == 2
-            ):
-                from vllm.attpatt_v100.bf16 import (
-                    pack_weight_parameter_inplace,
-                    v100_bf16_enabled,
-                )
-
-                if v100_bf16_enabled():
-                    pack_weight_parameter_inplace(
-                        weight,
-                        layer_name=getattr(layer, "prefix", ""),
-                        layer=layer,
-                    )
-                    return
-            if self._gemm_impl is cuda_unquantized_gemm:
-                maybe_use_skinny_gemm(layer)
+        elif self._gemm_impl is cuda_unquantized_gemm:
+            maybe_use_skinny_gemm(layer)
 
     def apply(
         self,
@@ -260,10 +238,6 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if getattr(layer.weight, "_volta_bf16_packed", False):
-            from vllm.attpatt_v100.bf16 import apply_packed_bf16_linear
-
-            return apply_packed_bf16_linear(x, layer.weight, bias)
         if envs.VLLM_BATCH_INVARIANT and (
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         ):
@@ -318,18 +292,12 @@ class LinearBase(PluggableLayer):
         self.allow_fp8_block_shape_mismatch = False
         self.quant_method: QuantizeMethodBase
         if quant_config is None:
-            if params_dtype == torch.bfloat16:
-                from vllm.attpatt_v100.bf16 import (
-                    VoltaBF16LinearMethod,
-                    v100_bf16_enabled,
-                )
+            from vllm.attpatt_v100.bf16 import maybe_volta_bf16_linear_method
 
-                if v100_bf16_enabled():
-                    self.quant_method = VoltaBF16LinearMethod()
-                else:
-                    self.quant_method = UnquantizedLinearMethod()
-            else:
-                self.quant_method = UnquantizedLinearMethod()
+            self.quant_method = (
+                maybe_volta_bf16_linear_method(self, params_dtype)
+                or UnquantizedLinearMethod()
+            )
         elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
             self.quant_method = quant_method
         else:

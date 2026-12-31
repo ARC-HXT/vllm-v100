@@ -56,8 +56,37 @@ struct CachedPlan {
   cublasLtMatmulAlgo_t algo{};
 };
 
+struct F32Key {
+  int32_t dev;
+  int64_t M, N, K;
+  int64_t lda, ldb, ldc;
+  uint8_t align_mask;
+  bool operator==(const F32Key& o) const {
+    return dev == o.dev && M == o.M && N == o.N && K == o.K &&
+           lda == o.lda && ldb == o.ldb && ldc == o.ldc &&
+           align_mask == o.align_mask;
+  }
+};
+
+struct F32KeyHash {
+  size_t operator()(const F32Key& k) const {
+    size_t h = std::hash<int64_t>{}(k.M);
+    auto mix = [&](int64_t v) {
+      h ^= std::hash<int64_t>{}(v) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    };
+    mix(k.N);
+    mix(k.K);
+    mix(k.lda);
+    mix(k.ldb);
+    mix(k.ldc);
+    h ^= static_cast<size_t>((k.dev << 4) | k.align_mask);
+    return h;
+  }
+};
+
 static std::mutex g_plan_mu;
 static std::unordered_map<PrefillKey, std::unique_ptr<CachedPlan>, PrefillKeyHash> g_plans;
+static std::unordered_map<F32Key, std::unique_ptr<CachedPlan>, F32KeyHash> g_f32_plans;
 static cublasLtHandle_t g_lt_handles[32] = {};
 
 static cublasLtHandle_t get_lt_handle(int32_t dev, bool capturing) {
@@ -86,11 +115,12 @@ static bool try_init_algo(
     cublasLtMatrixLayout_t b,
     cublasLtMatrixLayout_t c,
     const AlgoSpec& spec,
-    cublasLtMatmulAlgo_t& out_algo) {
+    cublasLtMatmulAlgo_t& out_algo,
+    cudaDataType_t out_type = CUDA_R_16F) {
   cublasLtMatmulAlgo_t algo;
   if (cublasLtMatmulAlgoInit(
           lt, CUBLAS_COMPUTE_32F, CUDA_R_32F,
-          CUDA_R_16F, CUDA_R_16F, CUDA_R_16F, CUDA_R_16F,
+          CUDA_R_16F, CUDA_R_16F, out_type, out_type,
           spec.id, &algo) != CUBLAS_STATUS_SUCCESS) {
     return false;
   }
@@ -115,6 +145,86 @@ static bool try_init_algo(
     return true;
   }
   return false;
+}
+
+static int select_v82_specs(int64_t M, int64_t N, int64_t K, AlgoSpec (&specs)[4]) {
+  int nspec = 0;
+  constexpr uint32_t STG_UNDEF = CUBLASLT_MATMUL_STAGES_UNDEFINED;
+  if (M <= 192) {
+    if (M >= 129 && N >= 12288) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    }
+  } else if (M <= 384) {
+    if (N == 4608 && K == 3584) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    }
+  } else if (M >= 512 && M < 1024) {
+    if (N == 12288 && K == 4096) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (N == 4096 && K >= 10000) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
+    } else if (N >= 5120 && N <= 8192 && K == 4096) {
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
+    } else if (N == 4096 && K == 4096) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (K <= 3072 && N >= 12288 && N <= 19456) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (K <= 3072 && N >= 2048 && N <= 2560) {
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x64, 0, STG_UNDEF};
+    }
+  } else if (M >= 1024 && M < 3072) {
+    if (N >= 20480 && K == 4096) {
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
+    } else if (N == 12288 && K == 4096) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (N == 4096 && K >= 10000) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (N == 4608 && K == 3584) {
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
+    } else if (N == 3584 && K == 3584) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
+    } else if (N >= 32768 && K == 3584 && M >= 2048) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (N == 4096 && K == 4096) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (K <= 3072 && N >= 12288) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (N <= 3072 && K >= 9000 && K <= 9728) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
+    } else if (N <= 3072 && K >= 10000 && K <= 11264) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (N <= 3072 && K == 4096) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
+    } else if (N <= 3072 && K == 2048) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (K <= 3072 && N >= 3072 && N <= 4096) {
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 0, 7};
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    }
+  } else if (M >= 3072) {
+    if (N >= 20480 && K == 4096) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (N == 4096 && K == 4096) {
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
+    } else if (N >= 5120 && N <= 8192 && K == 4096) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (K <= 3072 && N >= 16384) {
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
+    } else if (K <= 3072 && N >= 10240 && N < 16384) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (K <= 3072 && N >= 2048 && N <= 2560) {
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
+      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
+    } else if (N <= 3072 && K >= 10000 && K <= 11264) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (N <= 3072 && (K == 4096 || K == 2048)) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
+    }
+  }
+  return nspec;
 }
 
 static const CachedPlan* get_or_build_plan(
@@ -144,117 +254,10 @@ static const CachedPlan* get_or_build_plan(
   cublasLtMatrixLayoutCreate(&plan->b, CUDA_R_16F, K, M, K);
   cublasLtMatrixLayoutCreate(&plan->c, CUDA_R_16F, N, M, N);
 
-  // V8.2 Strictly-Winning Zero-Workspace Analytical Rules (300W TDP random-data sweep vs cublasGemmEx,
-  // ALL sk=1, red=0, strict FP32 accum, 100% bitwise deterministic, zero workspace!).
-  // Keep in sync with prefill_gemm_eligible(M, N, K) in vllm/attpatt_v100/ops.py.
   AlgoSpec specs[4];
-  int nspec = 0;
-  constexpr uint32_t STG_UNDEF = CUBLASLT_MATMUL_STAGES_UNDEFINED;
-  if (M <= 192) {
-    // Mid-batch wide-N decode (129 <= M <= 192, N >= 12288): algo 21 128x128
-    specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
-  } else if (M <= 384) {
-    if (N == 4608 && K == 3584) {
-      // Dream-7B QKV B=1 (4608x3584, bias): id=21 256x128 swz=1
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
-    }
-  } else if (M >= 512 && M < 1024) {
-    if (N == 12288 && K == 4096) {
-      // LLaDA-8B QKV L=568/576 (12288x4096): id=21 256x128 swz=1
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
-    } else if (N == 4096 && K >= 10000) {
-      // Qwen3-8B / LLaDA-8B Down L=512..576 (4096x12288): id=21 256x128 swz=0 (-0.73 ms vs swz=1)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
-    } else if (N >= 5120 && N <= 8192 && K == 4096) {
-      // Qwen3-8B QKV L=512 (6144x4096): id=3 128x128 swz=1 stg=7 (-1.15 ms)
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
-    } else if (N == 4096 && K == 4096) {
-      // Qwen3-8B / LLaDA-8B O-proj L=512..576 (4096x4096): id=21 256x128 swz=1 (-0.40 ms vs swz=0)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
-    } else if (K <= 3072 && N >= 12288 && N <= 19456) {
-      // Qwen3.5-4B GDNin (12288/12352x2560) & GU (18432x2560) L=512: id=21 128x128 swz=0
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
-    } else if (K <= 3072 && N >= 2048 && N <= 2560) {
-      // Gemma-4-E4B Shared Q L=512 (2048x2560): id=3 128x64 swz=0 (-0.14 ms)
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x64, 0, STG_UNDEF};
-    }
-  } else if (M >= 1024 && M < 3072) {
-    if (N >= 20480 && K == 4096) {
-      // Qwen3-8B GU L=2048 (24576x4096): id=3 128x128 swz=1 stg=7 (-1.14 ms)
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
-    } else if (N == 12288 && K == 4096) {
-      // LLaDA-8B QKV B=4/B=8 (12288x4096): id=21 256x128 swz=1
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
-    } else if (N == 4096 && K >= 10000) {
-      // LLaDA-8B / Qwen3-8B Down (4096x12288): id=21 256x128 swz=1 (-1.8 to -4.4 ms vs PyTorch 128x128)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
-    } else if (N == 4608 && K == 3584) {
-      // Dream-7B QKV B=4 (4608x3584, bias): id=3 128x128 swz=1 (-1.5 ms E2E vs PyTorch heuristic)
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
-    } else if (N == 3584 && K == 3584) {
-      // Dream-7B O-proj B=4 (3584x3584): id=21 256x128 swz=0
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
-    } else if (N >= 32768 && K == 3584 && M >= 2048) {
-      // Dream-7B GU B=8 (37888x3584): id=21 256x128 swz=1 (-2.1 ms)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
-    } else if (N == 4096 && K == 4096) {
-      // LLaDA-8B / Qwen3-8B O-proj (4096x4096): id=21 256x128 swz=1 (-0.49 to -1.45 ms)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
-    } else if (K <= 3072 && N >= 12288) {
-      // Qwen3.5-4B GDNin (12288/12352), GU (18432), Gemma-4 GU (20480) L=2048: id=21 128x128 swz=0 (-0.4 to -2.4 ms)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
-    } else if (N <= 3072 && K >= 9000 && K <= 9728) {
-      // Qwen3.5-4B Down L=2048 (2560x9216): id=21 256x128 swz=0 (90.0 TF, -1.44 ms!)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
-    } else if (N <= 3072 && K >= 10000 && K <= 11264) {
-      // Gemma-4 Down L=2048 (2560x10240): id=21 128x128 swz=0 (-0.92 ms)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
-    } else if (N <= 3072 && K == 4096) {
-      // Qwen3.5 GDNo & Gemma-4 O_FULL L=2048 (2560x4096): id=21 256x128 swz=0 (90.5 TF, -0.31 ms)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
-    } else if (N <= 3072 && K == 2048) {
-      // Gemma-4 O_SW L=2048 (2560x2048): id=21 256x128 swz=1 (-0.32 ms)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
-    } else if (K <= 3072 && N >= 3072 && N <= 4096) {
-      // Gemma-4 QKV_SW L=2048 (3072x2560): id=3 128x128 swz=0 stg=7 (-0.12 ms)
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 0, 7};
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
-    }
-  } else if (M >= 3072) {
-    if (N >= 20480 && K == 4096) {
-      // Qwen3-8B GU L=4096 (24576x4096): id=21 256x128 swz=1 (88.6 TF, -6.20 ms!)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
-    } else if (N == 4096 && K == 4096) {
-      // Qwen3-8B O-proj L=4096 (4096x4096): id=3 128x128 swz=1 stg=7 (-2.66 ms)
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
-    } else if (N >= 5120 && N <= 8192 && K == 4096) {
-      // Qwen3-8B QKV L=4096 (6144x4096): id=21 128x128 swz=0 (-0.29 ms)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
-    } else if (K <= 3072 && N >= 16384) {
-      // Qwen3.5 GU (18432) & Gemma-4 GU (20480) L=4096: id=3 256x128 swz=1 (-2.81 / -5.35 ms!)
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF};
-    } else if (K <= 3072 && N >= 10240 && N < 16384) {
-      // Qwen3.5 GDNin (12288/12352) & QKV (10240) L=4096: id=21 128x128 swz=0 (-1.27 / -0.28 ms!)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
-    } else if (K <= 3072 && N >= 2048 && N <= 2560) {
-      // Gemma-4 Shared Q L=4096 (2048x2560): id=3 128x128 swz=1 stg=7 (-1.16 ms!)
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, 7};
-      specs[nspec++] = {3, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
-    } else if (N <= 3072 && K >= 10000 && K <= 11264) {
-      // Gemma-4 Down L=4096 (2560x10240): id=21 128x128 swz=0 (-1.74 ms!)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
-    } else if (N <= 3072 && (K == 4096 || K == 2048)) {
-      // Qwen3.5 GDNo, Gemma-4 O_SW & O_FULL L=4096: id=21 256x128 swz=0 (-0.46 / -0.26 / -0.12 ms)
-      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF};
-    }
-  }
-  // All other shapes fall back cleanly to cublasGemmEx with zero overhead!
-
+  const int nspec = select_v82_specs(M, N, K, specs);
   for (int i = 0; i < nspec; ++i) {
-    if (try_init_algo(lt, plan->op, plan->a, plan->b, plan->c, specs[i], plan->algo)) {
+    if (try_init_algo(lt, plan->op, plan->a, plan->b, plan->c, specs[i], plan->algo, CUDA_R_16F)) {
       plan->valid = true;
       break;
     }
@@ -269,6 +272,87 @@ static const CachedPlan* get_or_build_plan(
   }
   CachedPlan* raw = plan.get();
   g_plans.emplace(key, std::move(plan));
+  return raw;
+}
+
+static const CachedPlan* get_or_build_f32_plan(
+    cublasLtHandle_t lt,
+    int32_t dev,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t lda,
+    int64_t ldb,
+    int64_t ldc,
+    uint8_t align_mask) {
+  const F32Key key{dev, M, N, K, lda, ldb, ldc, align_mask};
+  std::lock_guard<std::mutex> lock(g_plan_mu);
+  auto it = g_f32_plans.find(key);
+  if (it != g_f32_plans.end()) return it->second.get();
+
+  auto plan = std::make_unique<CachedPlan>();
+  if (cublasLtMatmulDescCreate(&plan->op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
+    CachedPlan* raw = plan.get();
+    g_f32_plans.emplace(key, std::move(plan));
+    return raw;
+  }
+  cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+  cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
+  cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
+  cublasLtMatrixLayoutCreate(&plan->a, CUDA_R_16F, K, N, lda);
+  cublasLtMatrixLayoutCreate(&plan->b, CUDA_R_16F, K, M, ldb);
+  cublasLtMatrixLayoutCreate(&plan->c, CUDA_R_32F, N, M, ldc);
+
+  if (align_mask == 7 && (N & 7) == 0 && (K & 7) == 0 &&
+      (lda & 7) == 0 && (ldb & 7) == 0 && (ldc & 3) == 0) {
+    AlgoSpec specs[4];
+    const int nspec = select_v82_specs(M, N, K, specs);
+    for (int i = 0; i < nspec; ++i) {
+      if (try_init_algo(lt, plan->op, plan->a, plan->b, plan->c, specs[i], plan->algo, CUDA_R_32F)) {
+        plan->valid = true;
+        break;
+      }
+    }
+  }
+  if (!plan->valid) {
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+      size_t ws_zero = 0;
+      uint32_t align_a = (align_mask & 1) ? 16u : 2u;
+      uint32_t align_b = (align_mask & 2) ? 16u : 2u;
+      uint32_t align_c = (align_mask & 4) ? 16u : 4u;
+      cublasLtMatmulPreferenceSetAttribute(
+          pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_zero, sizeof(ws_zero));
+      cublasLtMatmulPreferenceSetAttribute(
+          pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &align_a, sizeof(align_a));
+      cublasLtMatmulPreferenceSetAttribute(
+          pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &align_b, sizeof(align_b));
+      cublasLtMatmulPreferenceSetAttribute(
+          pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &align_c, sizeof(align_c));
+      cublasLtMatmulPreferenceSetAttribute(
+          pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &align_c, sizeof(align_c));
+      cublasLtMatmulHeuristicResult_t res{};
+      int found = 0;
+      if (cublasLtMatmulAlgoGetHeuristic(
+              lt, plan->op, plan->a, plan->b, plan->c, plan->c, pref, 1, &res, &found) ==
+              CUBLAS_STATUS_SUCCESS &&
+          found > 0 && res.state == CUBLAS_STATUS_SUCCESS && res.workspaceSize == 0) {
+        plan->algo = res.algo;
+        plan->valid = true;
+      }
+      cublasLtMatmulPreferenceDestroy(pref);
+    }
+  }
+  if (!plan->valid) {
+    cublasLtMatrixLayoutDestroy(plan->a);
+    cublasLtMatrixLayoutDestroy(plan->b);
+    cublasLtMatrixLayoutDestroy(plan->c);
+    cublasLtMatmulDescDestroy(plan->op);
+    plan->op = nullptr;
+    plan->a = plan->b = plan->c = nullptr;
+  }
+  CachedPlan* raw = plan.get();
+  g_f32_plans.emplace(key, std::move(plan));
   return raw;
 }
 
@@ -353,6 +437,68 @@ bool prefill_gemm_fp16(
       lt, plan.op, &alpha, w.data_ptr(), plan.a, x.data_ptr(), plan.b,
       &beta, y.data_ptr(), plan.c, y.data_ptr(), plan.c,
       &plan.algo, nullptr, 0, stream);
+  return st == CUBLAS_STATUS_SUCCESS;
+}
+
+void prewarm_cublaslt_for_device(int32_t dev) {
+  if (dev < 0 || dev >= 32) return;
+  c10::DeviceGuard device_guard(
+      c10::Device(c10::kCUDA, static_cast<c10::DeviceIndex>(dev)));
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+  const bool capturing =
+      (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+       cap_status != cudaStreamCaptureStatusNone);
+  (void)get_lt_handle(dev, capturing);
+}
+
+bool cublaslt_gemm_f16_to_f32(
+    const at::Tensor& x16,
+    const at::Tensor& w16,
+    at::Tensor& c_f32) {
+  if (!x16.is_cuda() || !w16.is_cuda() || !c_f32.is_cuda()) return false;
+  if (x16.device() != w16.device() || x16.device() != c_f32.device()) return false;
+  if (x16.dtype() != torch::kFloat16 || w16.dtype() != torch::kFloat16 ||
+      c_f32.dtype() != torch::kFloat32) {
+    return false;
+  }
+  if (x16.dim() != 2 || w16.dim() != 2 || c_f32.dim() != 2) return false;
+  if (x16.stride(1) != 1 || w16.stride(1) != 1 || c_f32.stride(1) != 1) return false;
+  const int64_t M = x16.size(0);
+  const int64_t K = x16.size(1);
+  const int64_t N = w16.size(0);
+  if (w16.size(1) != K || c_f32.size(0) != M || c_f32.size(1) != N) return false;
+  if (M <= 0 || N <= 0 || K <= 0 || M > INT32_MAX || N > INT32_MAX || K > INT32_MAX) {
+    return false;
+  }
+  const int64_t lda = w16.stride(0);
+  const int64_t ldb = x16.stride(0);
+  const int64_t ldc = c_f32.stride(0);
+  if (lda < K || ldb < K || ldc < N) return false;
+
+  c10::DeviceGuard device_guard(x16.device());
+  const int32_t dev = x16.device().index();
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+  const bool capturing =
+      (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+       cap_status != cudaStreamCaptureStatusNone);
+  cublasLtHandle_t lt = get_lt_handle(dev, capturing);
+  if (lt == nullptr) return false;
+
+  const uint8_t align_mask =
+      static_cast<uint8_t>(((reinterpret_cast<uintptr_t>(w16.data_ptr()) & 15) == 0 ? 1 : 0) |
+                           ((reinterpret_cast<uintptr_t>(x16.data_ptr()) & 15) == 0 ? 2 : 0) |
+                           ((reinterpret_cast<uintptr_t>(c_f32.data_ptr()) & 15) == 0 ? 4 : 0));
+  const CachedPlan* plan_ptr =
+      get_or_build_f32_plan(lt, dev, M, N, K, lda, ldb, ldc, align_mask);
+  if (plan_ptr == nullptr || !plan_ptr->valid) return false;
+
+  float alpha = 1.0f, beta = 0.0f;
+  cublasStatus_t st = cublasLtMatmul(
+      lt, plan_ptr->op, &alpha, w16.data_ptr(), plan_ptr->a, x16.data_ptr(), plan_ptr->b,
+      &beta, c_f32.data_ptr(), plan_ptr->c, c_f32.data_ptr(), plan_ptr->c,
+      &plan_ptr->algo, nullptr, 0, stream);
   return st == CUBLAS_STATUS_SUCCESS;
 }
 

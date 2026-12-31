@@ -631,8 +631,6 @@ class FullSeqDiffusionSampler:
         w = getattr(lm_head, "weight", None)
         if not isinstance(w, torch.Tensor) or not w.is_cuda or w.ndim != 2:
             return None
-        if getattr(w, "_volta_bf16_packed", False):
-            return None
         if w.dtype not in (torch.float16, torch.bfloat16) or not w.is_contiguous():
             return None
         org_vocab_size = int(lp.org_vocab_size)

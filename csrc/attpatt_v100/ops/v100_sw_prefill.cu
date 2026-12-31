@@ -320,17 +320,6 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
   const float softcap_log2 = SOFTCAP ? (softcap * SW_LOG2E) : 0.0f;
   const int full_mask_lo = (window > 0) ? (q_abs_0 + valid_m - window) : 0;
 
-  const int a_r = (lane & 3) | ((lane & 16) >> 2) | ((lane & 4) << 1);
-  const int b_r = (lane & 3) | ((lane & 16) >> 2) | (lane & 8);
-  const int swz_a = sw_swz_row(a_r);
-  const int swz_b = sw_swz_row(b_r);
-  const uint4* q_ptr0 = &sQ[wm * (16 * MTILES) + a_r][0];
-
-  const int vk_off = lane & 3;
-  const int vc_u4_bit = (lane & 8) >> 3;
-  const int vc_half_off = (lane & 16) >> 4;
-  const uint2* v_base_zbc = reinterpret_cast<const uint2*>(&sV[vk_off][0]) + vc_half_off;
-
   float o_acc[MTILES][8][8];
 #pragma unroll
   for (int m = 0; m < MTILES; ++m)
@@ -363,21 +352,28 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
 #pragma unroll
         for (int e = 0; e < 8; ++e) s_acc[m][j][e] = 0.0f;
 
+    {
+      const int a_r = (lane & 3) | ((lane & 16) >> 2) | ((lane & 4) << 1);
+      const int b_r = (lane & 3) | ((lane & 16) >> 2) | (lane & 8);
+      const int swz_a = sw_swz_row(a_r);
+      const int swz_b = sw_swz_row(b_r);
+      const uint4* q_ptr0 = &sQ[wm * (16 * MTILES) + a_r][0];
 #pragma unroll 2
-    for (int ks = 0; ks < 16; ++ks) {
-      uint4 qa[MTILES];
+      for (int ks = 0; ks < 16; ++ks) {
+        uint4 qa[MTILES];
 #pragma unroll
-      for (int m = 0; m < MTILES; ++m) {
-        qa[m] = q_ptr0[(m * 16) * 16 + (ks ^ swz_a)];
-      }
-      const uint4 kb0 = sK[b_r][ks ^ swz_b];
-      const uint4 kb1 = sK[16 + b_r][ks ^ swz_b];
+        for (int m = 0; m < MTILES; ++m) {
+          qa[m] = q_ptr0[(m * 16) * 16 + (ks ^ swz_a)];
+        }
+        const uint4 kb0 = sK[b_r][ks ^ swz_b];
+        const uint4 kb1 = sK[16 + b_r][ks ^ swz_b];
 #pragma unroll
-      for (int m = 0; m < MTILES; ++m) {
-        sw_mma_rc(s_acc[m][0], qa[m].x, qa[m].y, kb0.x, kb0.y);
-        sw_mma_rc(s_acc[m][0], qa[m].z, qa[m].w, kb0.z, kb0.w);
-        sw_mma_rc(s_acc[m][1], qa[m].x, qa[m].y, kb1.x, kb1.y);
-        sw_mma_rc(s_acc[m][1], qa[m].z, qa[m].w, kb1.z, kb1.w);
+        for (int m = 0; m < MTILES; ++m) {
+          sw_mma_rc(s_acc[m][0], qa[m].x, qa[m].y, kb0.x, kb0.y);
+          sw_mma_rc(s_acc[m][0], qa[m].z, qa[m].w, kb0.z, kb0.w);
+          sw_mma_rc(s_acc[m][1], qa[m].x, qa[m].y, kb1.x, kb1.y);
+          sw_mma_rc(s_acc[m][1], qa[m].z, qa[m].w, kb1.z, kb1.w);
+        }
       }
     }
 
@@ -584,26 +580,32 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
       if (has_next) load_kv(kc_h, s_kb, s_kp, k0 + BN, reg_kv);
     }
 
+    {
+      const int vk_off = lane & 3;
+      const int vc_u4_bit = (lane & 8) >> 3;
+      const int vc_half_off = (lane & 16) >> 4;
+      const uint2* v_base_zbc = reinterpret_cast<const uint2*>(&sV[vk_off][0]) + vc_half_off;
 #pragma unroll
-    for (int j = 0; j < N_TILES; ++j) {
+      for (int j = 0; j < N_TILES; ++j) {
 #pragma unroll
-      for (int k4 = 0; k4 < 4; ++k4) {
-        const int row_u2 = (j * 16 + k4 * 4) * 32;
-        uint2 vv = v_base_zbc[row_u2 + (((0 ^ vk_off) << 1) | vc_u4_bit) * 2];
+        for (int k4 = 0; k4 < 4; ++k4) {
+          const int row_u2 = (j * 16 + k4 * 4) * 32;
+          uint2 vv = v_base_zbc[row_u2 + (((0 ^ vk_off) << 1) | vc_u4_bit) * 2];
 #pragma unroll
-        for (int d = 0; d < 8; ++d) {
-          uint2 vv_next;
-          if (d + 1 < 8) {
-            const int u4_n = (((d + 1) << 1) ^ (vk_off << 1)) | vc_u4_bit;
-            vv_next = v_base_zbc[row_u2 + u4_n * 2];
+          for (int d = 0; d < 8; ++d) {
+            uint2 vv_next;
+            if (d + 1 < 8) {
+              const int u4_n = (((d + 1) << 1) ^ (vk_off << 1)) | vc_u4_bit;
+              vv_next = v_base_zbc[row_u2 + u4_n * 2];
+            }
+#pragma unroll
+            for (int m = 0; m < MTILES; ++m) {
+              const uint32_t a_x = __float_as_uint(s_acc[m][j][k4 * 2]);
+              const uint32_t a_y = __float_as_uint(s_acc[m][j][k4 * 2 + 1]);
+              sw_mma_rr(o_acc[m][d], a_x, a_y, vv.x, vv.y);
+            }
+            if (d + 1 < 8) vv = vv_next;
           }
-#pragma unroll
-          for (int m = 0; m < MTILES; ++m) {
-            const uint32_t a_x = __float_as_uint(s_acc[m][j][k4 * 2]);
-            const uint32_t a_y = __float_as_uint(s_acc[m][j][k4 * 2 + 1]);
-            sw_mma_rr(o_acc[m][d], a_x, a_y, vv.x, vv.y);
-          }
-          if (d + 1 < 8) vv = vv_next;
         }
       }
     }
@@ -621,14 +623,15 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
     }
   }
 
+  const int q_base_ep = __ldg(cu_seqlens_q + blockIdx.z) + ((gridDim.y - 1) - blockIdx.y) * BM;
+  const int64_t o_qh_ep = static_cast<int64_t>(blockIdx.x) * s_o1;
 #pragma unroll
   for (int m = 0; m < MTILES; ++m) {
     const int r0 = r0_base + m * 16;
     const float inv0 = IS_BF16 ? bf16_safe_inv_l(l0[m]) : ((l0[m] > 0.0f) ? (1.0f / l0[m]) : 0.0f);
     const float inv1 = IS_BF16 ? bf16_safe_inv_l(l1[m]) : ((l1[m] > 0.0f) ? (1.0f / l1[m]) : 0.0f);
     if (r0 < valid_m) {
-      ElemT* o0_row = out + static_cast<int64_t>(q_start + q_tile_off + r0) * s_o0 +
-                      static_cast<int64_t>(qh) * s_o1;
+      ElemT* o0_row = out + static_cast<int64_t>(q_base_ep + r0) * s_o0 + o_qh_ep;
       const Bf16RowEpilogue ep0 = IS_BF16 ? bf16_make_row_epilogue(inv0, eo0[m]) : Bf16RowEpilogue{};
 #pragma unroll
       for (int d = 0; d < 8; ++d) {
@@ -643,8 +646,7 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
       }
     }
     if (r0 + 2 < valid_m) {
-      ElemT* o1_row = out + static_cast<int64_t>(q_start + q_tile_off + r0 + 2) * s_o0 +
-                      static_cast<int64_t>(qh) * s_o1;
+      ElemT* o1_row = out + static_cast<int64_t>(q_base_ep + r0 + 2) * s_o0 + o_qh_ep;
       const Bf16RowEpilogue ep1 = IS_BF16 ? bf16_make_row_epilogue(inv1, eo1[m]) : Bf16RowEpilogue{};
 #pragma unroll
       for (int d = 0; d < 8; ++d) {
@@ -3308,6 +3310,8 @@ void prewarm_sw_prefill_carveouts_for_device(int dev_idx) {
   }
 }
 
+void prewarm_cublaslt_for_device(int32_t dev);
+
 void prewarm_attn_carveouts(int64_t device_index) {
   int dev_idx = static_cast<int>(device_index);
   if (dev_idx < 0) {
@@ -3317,6 +3321,7 @@ void prewarm_attn_carveouts(int64_t device_index) {
   prewarm_bidir_attn_carveouts_for_device(dev_idx);
   prewarm_decode_attn_carveouts_for_device(dev_idx);
   prewarm_moe_big_smem_for_device(dev_idx);
+  prewarm_cublaslt_for_device(dev_idx);
 }
 
 template <bool IS_BF16>

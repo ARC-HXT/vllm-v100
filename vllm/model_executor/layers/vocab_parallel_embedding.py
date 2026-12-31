@@ -73,25 +73,6 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
 
             dispatch_cpu_unquantized_gemm(layer, remove_weight=False)
         elif current_platform.is_cuda() and isinstance(layer, ParallelLMHead):
-            weight = getattr(layer, "weight", None)
-            if (
-                isinstance(weight, torch.nn.Parameter)
-                and weight.is_cuda
-                and weight.dtype == torch.bfloat16
-                and weight.ndim == 2
-            ):
-                from vllm.attpatt_v100.bf16 import (
-                    pack_weight_parameter_inplace,
-                    v100_bf16_enabled,
-                )
-
-                if v100_bf16_enabled():
-                    pack_weight_parameter_inplace(
-                        weight,
-                        layer_name=getattr(layer, "prefix", "lm_head"),
-                        layer=layer,
-                    )
-                    return
             maybe_use_skinny_gemm(layer)
 
     def apply(
@@ -100,10 +81,6 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if getattr(layer.weight, "_volta_bf16_packed", False):
-            from vllm.attpatt_v100.bf16 import apply_packed_bf16_linear
-
-            return apply_packed_bf16_linear(x, layer.weight, bias)
         if envs.VLLM_BATCH_INVARIANT and (
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         ):
@@ -111,10 +88,6 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
-        if getattr(layer.weight, "_volta_bf16_packed", False):
-            from vllm.attpatt_v100.bf16 import unpack_embedding_weight
-
-            return unpack_embedding_weight(layer.weight, input_)
         return F.embedding(input_, layer.weight)
 
     def tie_weights(
@@ -350,7 +323,16 @@ class VocabParallelEmbedding(PluggableLayer):
         if quant_method is None and quant_config is not None:
             quant_method = resolve_quant_method(quant_config, self, prefix=prefix)
         if quant_method is None:
-            quant_method = UnquantizedEmbeddingMethod()
+            from vllm.attpatt_v100.bf16 import maybe_volta_bf16_embedding_method
+
+            eff_dtype = (
+                params_dtype if params_dtype is not None else torch.get_default_dtype()
+            )
+            quant_method = (
+                maybe_volta_bf16_embedding_method(self, eff_dtype)
+                if quant_config is None
+                else None
+            ) or UnquantizedEmbeddingMethod()
 
         # If we are making an embedding layer, then our quantization linear
         # method must implement the embedding operation. If we are another
@@ -556,10 +538,7 @@ class VocabParallelEmbedding(PluggableLayer):
         if self.tp_size == 1:
             return self.quant_method.embedding(self, input_.long())
 
-        use_fused = self.use_fused_embedding and not getattr(
-            self.weight, "_volta_bf16_packed", False
-        )
-        if use_fused:
+        if self.use_fused_embedding:
             output_parallel = ops.vocab_parallel_embedding(
                 input_ if input_.ndim == 1 else input_.reshape(-1),
                 self.weight,
@@ -588,7 +567,7 @@ class VocabParallelEmbedding(PluggableLayer):
         if is_fp8(output_dtype):
             # Each vocab token has one owner, so FP8 bytes can use int8 SUM.
             output_parallel = output_parallel.view(torch.int8)
-        if not use_fused:
+        if not self.use_fused_embedding:
             output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
         if self.reduce_results:
             output_parallel = (

@@ -374,8 +374,6 @@ def dlm_masked_lm_head_argmax_conf(
         return False
     if os.environ.get("VLLM_DLM_MASKED_LM_HEAD", "1") == "0":
         return False
-    if getattr(lm_head_weight, "_volta_bf16_packed", False):
-        return False
 
     v, k = lm_head_weight.shape
     if org_vocab_size <= 0 or org_vocab_size > v or hidden_states.shape[1] != k:

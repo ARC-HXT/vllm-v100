@@ -23,9 +23,11 @@ at::Tensor moe_decode_fp16(
     at::Tensor& scratch_i32,
     at::Tensor& out);
 
-std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_moe_weight_inplace_auto(
+std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_groups_inplace_auto(
     at::Tensor& w_buf,
     at::Tensor& ws_buf,
+    int64_t num_groups_coarse,
+    int64_t num_groups_fine,
     int64_t target_exp);
 
 at::Tensor moe_decode_bf16_packed(
@@ -63,11 +65,6 @@ at::Tensor skinny_gemm_bf16_packed(
     const c10::optional<at::Tensor>& bias,
     at::Tensor& ws,
     at::Tensor& y_bf16);
-
-std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_weight_inplace_auto(
-    at::Tensor& w_buf,
-    at::Tensor& max_bits_ws,
-    int64_t target_exp);
 
 at::Tensor bf16_unpack_fp16_embedding(
     const at::Tensor& w16,
@@ -551,14 +548,9 @@ inline at::Tensor skinny_gemm_bf16_packed_meta(
   return y_bf16;
 }
 
-inline std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_weight_inplace_auto_meta(
-    at::Tensor& w_buf, at::Tensor&, int64_t) {
-  return {at::empty({1}, w_buf.options().dtype(torch::kInt16)), 0, 0, 0.0};
-}
-
-inline std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_moe_weight_inplace_auto_meta(
-    at::Tensor& w_buf, at::Tensor&, int64_t) {
-  return {at::empty_symint({w_buf.sym_size(0)}, w_buf.options().dtype(torch::kInt16)), 0, 0, 0.0};
+inline std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_groups_inplace_auto_meta(
+    at::Tensor& w_buf, at::Tensor&, int64_t num_groups_coarse, int64_t, int64_t) {
+  return {at::empty({num_groups_coarse}, w_buf.options().dtype(torch::kInt16)), 0, 0, 0.0};
 }
 
 inline at::Tensor moe_decode_bf16_packed_meta(
@@ -650,8 +642,8 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "Tensor topk_ids, Tensor? expert_map, Tensor(a!) inter, Tensor(b!) cache3, "
       "Tensor(c!) scratch_i32, Tensor(d!) out) -> Tensor");
   m.def(
-      "bf16_pack_moe_weight_inplace_auto(Tensor(a!) w_buf, Tensor(b!) ws_buf, "
-      "int target_exp=15) -> (Tensor, int, int, float)");
+      "bf16_pack_groups_inplace_auto(Tensor(a!) w_buf, Tensor(b!) ws_buf, "
+      "int num_groups_coarse, int num_groups_fine, int target_exp=15) -> (Tensor, int, int, float)");
   m.def(
       "moe_decode_bf16_packed(Tensor x, Tensor w1, Tensor w2, "
       "Tensor? ew1_exp, Tensor? ew1_rows, Tensor? ew2_exp, Tensor? ew2_rows, "
@@ -665,9 +657,6 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
   m.def(
       "skinny_gemm_bf16_packed(Tensor x_bf16, Tensor w16, Tensor? ew_rows, "
       "int ew_scalar, Tensor? bias, Tensor(a!) ws, Tensor(b!) y_bf16) -> Tensor(b!)");
-  m.def(
-      "bf16_pack_weight_inplace_auto(Tensor(a!) w_buf, Tensor(b!) max_bits_ws, "
-      "int target_exp=15) -> (Tensor, int, int, float)");
   m.def(
       "bf16_unpack_fp16_embedding(Tensor w16, Tensor ew_i16, Tensor indices, "
       "int padding_idx=-1) -> Tensor");
@@ -808,11 +797,10 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
 
 TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
   m.impl("moe_decode_fp16", &attpatt_v100::moe_decode_fp16);
-  m.impl("bf16_pack_moe_weight_inplace_auto", &attpatt_v100::bf16_pack_moe_weight_inplace_auto);
+  m.impl("bf16_pack_groups_inplace_auto", &attpatt_v100::bf16_pack_groups_inplace_auto);
   m.impl("moe_decode_bf16_packed", &attpatt_v100::moe_decode_bf16_packed);
   m.impl("skinny_gemm_fp16", &attpatt_v100::skinny_gemm_fp16);
   m.impl("skinny_gemm_bf16_packed", &attpatt_v100::skinny_gemm_bf16_packed);
-  m.impl("bf16_pack_weight_inplace_auto", &attpatt_v100::bf16_pack_weight_inplace_auto);
   m.impl("bf16_unpack_fp16_embedding", &attpatt_v100::bf16_unpack_fp16_embedding);
   m.impl("bf16_linear_rowcol", &attpatt_v100::bf16_linear_rowcol);
   m.impl("bf16_linear_rowcol_f32", &attpatt_v100::bf16_linear_rowcol_f32);
@@ -866,8 +854,7 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, Meta, m) {
   m.impl("decode_attn_bf16", &attpatt_v100::decode_attn_bf16_meta);
   m.impl("fused_sample_topk_bf16", &attpatt_v100::fused_sample_topk_bf16_meta);
   m.impl("skinny_gemm_bf16_packed", &attpatt_v100::skinny_gemm_bf16_packed_meta);
-  m.impl("bf16_pack_weight_inplace_auto", &attpatt_v100::bf16_pack_weight_inplace_auto_meta);
-  m.impl("bf16_pack_moe_weight_inplace_auto", &attpatt_v100::bf16_pack_moe_weight_inplace_auto_meta);
+  m.impl("bf16_pack_groups_inplace_auto", &attpatt_v100::bf16_pack_groups_inplace_auto_meta);
   m.impl("moe_decode_bf16_packed", &attpatt_v100::moe_decode_bf16_packed_meta);
   m.impl("bf16_unpack_fp16_embedding", &attpatt_v100::bf16_unpack_fp16_embedding_meta);
   m.impl("bf16_linear_rowcol", &attpatt_v100::bf16_linear_rowcol_meta);

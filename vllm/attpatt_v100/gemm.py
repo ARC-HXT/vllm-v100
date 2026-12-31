@@ -460,7 +460,6 @@ def gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
             return F.linear(x, weight, bias)
         prepare(x.device)
     if (x.dtype != torch.float16 or weight.dtype != torch.float16
-            or getattr(weight, "_volta_bf16_packed", False)
             or not x.is_contiguous()
             or not weight.is_contiguous() or x.shape[-1] != K or K <= 0 or N <= 0 or x.numel() == 0):
         return F.linear(x, weight, bias)
@@ -528,11 +527,7 @@ def register(direct_register_custom_op, target_lib=None, op_name="attpatt_v100_g
 
 def linear(layer, x, weight, bias=None):
     """drop-in for vllm default_unquantized_gemm; Layer 2 offline table + Layer 1 zero-table CUDA skinny-GEMM."""
-    if (
-        x.dtype == torch.float16
-        and weight.dtype == torch.float16
-        and not getattr(weight, "_volta_bf16_packed", False)
-    ):
+    if x.dtype == torch.float16 and weight.dtype == torch.float16:
         N, K = weight.shape
         if not torch.compiler.is_compiling():
             if K % 8 == 0 or (K, N, bias is not None) in ON_SHAPES:

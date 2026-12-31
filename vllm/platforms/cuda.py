@@ -373,27 +373,35 @@ class CudaPlatformBase(Platform):
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         model_config = vllm_config.model_config
         compilation_config = vllm_config.compilation_config
-        if (
-            model_config is not None
-            and model_config.dtype == torch.bfloat16
-            and compilation_config.backend in ("", "inductor")
-        ):
+        if model_config is not None and model_config.dtype == torch.bfloat16:
             cap = cls.get_device_capability()
             if cap is not None and cap == (7, 0):
                 from vllm.attpatt_v100.bf16 import v100_bf16_enabled
 
                 if v100_bf16_enabled(cap):
-                    logger.info_once(
-                        "SM70 native bfloat16: auto-switching "
-                        "compilation_config.backend='eager' (disabling "
-                        "use_inductor_graph_partition) because TorchInductor "
-                        "skips bfloat16 with SkipFrame on < sm_80; "
-                        "piecewise/full CUDA graphs and custom ops remain "
-                        "enabled."
-                    )
-                    compilation_config.backend = "eager"
-                    if hasattr(compilation_config, "use_inductor_graph_partition"):
-                        compilation_config.use_inductor_graph_partition = False
+                    if compilation_config.backend in ("", "inductor"):
+                        logger.info_once(
+                            "SM70 native bfloat16: auto-switching "
+                            "compilation_config.backend='eager' (disabling "
+                            "use_inductor_graph_partition) because TorchInductor "
+                            "skips bfloat16 with SkipFrame on < sm_80; "
+                            "piecewise/full CUDA graphs and custom ops remain "
+                            "enabled."
+                        )
+                        compilation_config.backend = "eager"
+                        if hasattr(compilation_config, "use_inductor_graph_partition"):
+                            compilation_config.use_inductor_graph_partition = False
+                    parallel_config = getattr(vllm_config, "parallel_config", None)
+                    if parallel_config is not None and not getattr(
+                        parallel_config, "disable_custom_all_reduce", False
+                    ):
+                        logger.info_once(
+                            "SM70 native bfloat16: setting "
+                            "disable_custom_all_reduce=True because "
+                            "custom_all_reduce omits nv_bfloat16 kernels "
+                            "on < sm_80 (falling back to PYNCCL)."
+                        )
+                        parallel_config.disable_custom_all_reduce = True
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:

@@ -145,15 +145,14 @@ class LogitsProcessor(PluggableLayer):
                 lm_head, hidden_states, bias=embedding_bias
             )
 
-        if getattr(lm_head.weight, "_volta_bf16_packed", False):
-            from vllm.attpatt_v100.bf16 import apply_packed_bf16_linear_f32
-
-            logits_f32 = apply_packed_bf16_linear_f32(
-                hidden_states, lm_head.weight, embedding_bias
+        apply_f32 = getattr(lm_head.quant_method, "apply_f32", None)
+        if apply_f32 is not None:
+            logits_f32 = apply_f32(lm_head, hidden_states, bias=embedding_bias)
+            return (
+                logits_f32
+                if self.head_dtype == torch.float32
+                else logits_f32.to(self.head_dtype)
             )
-            if self.head_dtype == torch.float32:
-                return logits_f32
-            return logits_f32.to(self.head_dtype)
 
         # A quant config that excludes lm_head hands out UnquantizedLinearMethod
         # rather than UnquantizedEmbeddingMethod, so accept both: either way the

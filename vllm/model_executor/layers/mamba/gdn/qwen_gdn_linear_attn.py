@@ -776,7 +776,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if (
             overlap_ba_proj
             and current_platform.is_cuda()
-            and type(ba_method) is UnquantizedLinearMethod
+            and isinstance(ba_method, UnquantizedLinearMethod)
             and ba_method._gemm_impl is cuda_unquantized_gemm
             and not vllm_config.parallel_config.use_ubatching
             and vllm_config.lora_config is None
@@ -1378,8 +1378,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and wb.is_cuda
                     and wq.dtype == torch.float16
                     and wb.dtype == torch.float16
-                    and not getattr(wq, "_volta_bf16_packed", False)
-                    and not getattr(wb, "_volta_bf16_packed", False)
                     and wq.shape[1] == wb.shape[1]
                     and ((wq.shape[0] + wb.shape[0]) & 7) == 0
                 ):
