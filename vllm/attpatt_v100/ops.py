@@ -73,6 +73,7 @@ class _Bf16ScratchManager:
         ] = {}
 
     def get_pack_ws(self, device, min_elems: int = 1) -> torch.Tensor:
+        ensure_prewarmed(device)
         key, buf = _lookup_stream_buf(self._pack_ws, device, min_elems)
         if buf is None or buf.numel() < min_elems:
             buf = torch.zeros(
@@ -337,6 +338,23 @@ def prewarm_attn_carveouts(device=None) -> None:
             return
         fn(i)
     _prewarmed_attn_devs.add(i)
+
+
+def ensure_prewarmed(device=None) -> None:
+    """Idempotently prewarm SM70 carveouts and cuBLASLt for `device` outside capture."""
+    if torch.compiler.is_compiling():
+        return
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return
+        idx = device.index if device.index is not None else -1
+    elif isinstance(device, int):
+        idx = device
+    else:
+        idx = -1
+    if idx >= 0 and idx in _prewarmed_attn_devs:
+        return
+    prewarm_attn_carveouts(device)
 
 
 def is_sm70(device=None) -> bool:
@@ -715,9 +733,7 @@ def moe_decode_bf16(
     if _loaded is None:
         available()
     dev = x.device
-    dev_idx = dev.index if (dev.type == "cuda" and dev.index is not None) else -1
-    if dev_idx not in _prewarmed_attn_devs:
-        prewarm_attn_carveouts(dev)
+    ensure_prewarmed(dev)
 
     if activation == "silu":
         act_type = 0
@@ -758,6 +774,23 @@ def moe_decode_bf16(
 
     max_chunk = min(MOE_MAX_M, (1 << 30) // max(1, topk))
     if num_tokens > max_chunk:
+        out_stor = out.untyped_storage().data_ptr()
+        chunk_inter = inter
+        if (
+            chunk_inter is not None
+            and chunk_inter.untyped_storage().data_ptr() == out_stor
+        ):
+            chunk_inter = torch.empty(
+                (max_chunk * topk, n_inter), dtype=torch.bfloat16, device=dev
+            )
+        chunk_cache3 = cache3
+        if (
+            chunk_cache3 is not None
+            and chunk_cache3.untyped_storage().data_ptr() == out_stor
+        ):
+            chunk_cache3 = torch.empty(
+                (max_chunk * topk, k), dtype=torch.bfloat16, device=dev
+            )
         for m0 in range(0, num_tokens, max_chunk):
             m1 = min(num_tokens, m0 + max_chunk)
             moe_decode_bf16(
@@ -767,8 +800,8 @@ def moe_decode_bf16(
                 topk_weights[m0:m1],
                 topk_ids[m0:m1],
                 out=out[m0:m1],
-                inter=inter,
-                cache3=cache3,
+                inter=chunk_inter,
+                cache3=chunk_cache3,
                 expert_map=expert_map,
                 activation=activation,
                 ew1_exp=ew1_exp,
@@ -895,6 +928,7 @@ def skinny_gemm_workspace_floats(M: int, N: int, K: int) -> int:
 
 def reserve_gemm_workspace(device, min_floats: int = 8 * 1024 * 1024) -> torch.Tensor:
     """Reserve per-(device, stream) zero-initialized FP32 workspace for skinny_gemm (default 32 MB = 8M floats)."""
+    ensure_prewarmed(device)
     key, buf = _lookup_stream_buf(_gemm_ws_f32, device, min_floats)
     i = key[0]
     if buf is None or buf.numel() < min_floats:
@@ -964,6 +998,7 @@ def reserve_cuda_decode_scratch(
     exact: bool = False,
 ) -> torch.Tensor:
     """Reserve per-(device, stream) FP32 scratch for CUDA AOT decode (FP16 & BF16)."""
+    ensure_prewarmed(device)
     hkv = num_kv_heads or max(1, num_q_heads // 4)
     need = decode_attn_scratch_floats(max_rows, num_q_heads, head_dim, hkv)
     key, buf = _lookup_stream_buf(_attn_scratch_f32, device, need)
@@ -1011,6 +1046,7 @@ def decode_attention_bf16(
     """SM70 native BF16 split-KV decode attention (zero scaling, FP32 softmax)."""
     if _loaded is None:
         available()
+    ensure_prewarmed(q.device)
     B, nq, D = q.shape
     hkv = k_cache.shape[2]
     need = decode_attn_scratch_floats(B, nq, D, hkv)
@@ -1733,6 +1769,7 @@ def sw_prefill(
     """Volta HMMA.884 paged causal/SW/softcap prefill (D=128/256/512, FP16 I/O)."""
     if _loaded is None:
         available()
+    ensure_prewarmed(query.device)
     block_table, cu_seqlens_q, seqused_k = _norm_sw_prefill_meta(
         block_table, cu_seqlens_q, seqused_k
     )
@@ -1768,6 +1805,7 @@ def sw_prefill_bf16(
     """Volta HMMA.884 native BF16 paged causal/SW/softcap prefill (D=128/256/512)."""
     if _loaded is None:
         available()
+    ensure_prewarmed(query.device)
     block_table, cu_seqlens_q, seqused_k = _norm_sw_prefill_meta(
         block_table, cu_seqlens_q, seqused_k
     )
@@ -1861,6 +1899,7 @@ def prefill_gemm(
     M = x.numel() // K
     if not prefill_gemm_eligible(M, N, K):
         return None
+    ensure_prewarmed(x.device)
     y = torch.empty((*x.shape[:-1], N), dtype=torch.float16, device=x.device)
     ok = torch.ops._attpatt_v100_ops.prefill_gemm_fp16(x.view(M, K), weight, bias, y.view(M, N))
     return y if ok else None
@@ -2137,6 +2176,7 @@ def bidir_attn_d128(
     """Volta HMMA.884 varlen bidirectional attention (D=128, MHA+GQA, CG-safe)."""
     if _loaded is None:
         available()
+    ensure_prewarmed(query.device)
     if cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_contiguous():
         cu_seqlens = cu_seqlens.to(torch.int32).contiguous()
     torch.ops._attpatt_v100_ops.bidir_attn_d128_fp16(
@@ -2175,6 +2215,7 @@ def bidir_attn_d128_bf16(
     """Volta HMMA.884 native BF16 varlen bidirectional attention (D=128, MHA+GQA)."""
     if _loaded is None:
         available()
+    ensure_prewarmed(query.device)
     if cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_contiguous():
         cu_seqlens = cu_seqlens.to(torch.int32).contiguous()
     torch.ops._attpatt_v100_ops.bidir_attn_d128_bf16(

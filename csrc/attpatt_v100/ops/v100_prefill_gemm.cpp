@@ -54,6 +54,16 @@ struct CachedPlan {
   cublasLtMatrixLayout_t b = nullptr;
   cublasLtMatrixLayout_t c = nullptr;
   cublasLtMatmulAlgo_t algo{};
+
+  CachedPlan() = default;
+  CachedPlan(const CachedPlan&) = delete;
+  CachedPlan& operator=(const CachedPlan&) = delete;
+  ~CachedPlan() {
+    if (a != nullptr) cublasLtMatrixLayoutDestroy(a);
+    if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
+    if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
+    if (op != nullptr) cublasLtMatmulDescDestroy(op);
+  }
 };
 
 struct F32Key {
@@ -84,9 +94,12 @@ struct F32KeyHash {
   }
 };
 
+constexpr size_t kMaxCachedPlans = 2048;
 static std::mutex g_plan_mu;
-static std::unordered_map<PrefillKey, std::unique_ptr<CachedPlan>, PrefillKeyHash> g_plans;
-static std::unordered_map<F32Key, std::unique_ptr<CachedPlan>, F32KeyHash> g_f32_plans;
+static auto& g_plans =
+    *new std::unordered_map<PrefillKey, std::shared_ptr<CachedPlan>, PrefillKeyHash>();
+static auto& g_f32_plans =
+    *new std::unordered_map<F32Key, std::shared_ptr<CachedPlan>, F32KeyHash>();
 static cublasLtHandle_t g_lt_handles[32] = {};
 
 static cublasLtHandle_t get_lt_handle(int32_t dev, bool capturing) {
@@ -227,19 +240,21 @@ static int select_v82_specs(int64_t M, int64_t N, int64_t K, AlgoSpec (&specs)[4
   return nspec;
 }
 
-static const CachedPlan* get_or_build_plan(
+static std::shared_ptr<CachedPlan> get_or_build_plan(
     cublasLtHandle_t lt, int32_t dev, int64_t M, int64_t N, int64_t K, bool has_bias, bool capturing) {
   const PrefillKey key{dev, M, N, K, has_bias};
   std::lock_guard<std::mutex> lock(g_plan_mu);
   auto it = g_plans.find(key);
-  if (it != g_plans.end()) return it->second.get();
+  if (it != g_plans.end()) return it->second;
   if (capturing) return nullptr;
 
-  auto plan = std::make_unique<CachedPlan>();
+  if (g_plans.size() >= kMaxCachedPlans) {
+    g_plans.clear();
+  }
+  auto plan = std::make_shared<CachedPlan>();
   if (cublasLtMatmulDescCreate(&plan->op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
-    CachedPlan* raw = plan.get();
-    g_plans.emplace(key, std::move(plan));
-    return raw;
+    g_plans.emplace(key, plan);
+    return plan;
   }
   cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
   cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
@@ -270,12 +285,11 @@ static const CachedPlan* get_or_build_plan(
     plan->op = nullptr;
     plan->a = plan->b = plan->c = nullptr;
   }
-  CachedPlan* raw = plan.get();
-  g_plans.emplace(key, std::move(plan));
-  return raw;
+  g_plans.emplace(key, plan);
+  return plan;
 }
 
-static const CachedPlan* get_or_build_f32_plan(
+static std::shared_ptr<CachedPlan> get_or_build_f32_plan(
     cublasLtHandle_t lt,
     int32_t dev,
     int64_t M,
@@ -284,17 +298,20 @@ static const CachedPlan* get_or_build_f32_plan(
     int64_t lda,
     int64_t ldb,
     int64_t ldc,
-    uint8_t align_mask) {
+    uint8_t align_mask,
+    bool capturing) {
   const F32Key key{dev, M, N, K, lda, ldb, ldc, align_mask};
   std::lock_guard<std::mutex> lock(g_plan_mu);
   auto it = g_f32_plans.find(key);
-  if (it != g_f32_plans.end()) return it->second.get();
+  if (it != g_f32_plans.end()) return it->second;
 
-  auto plan = std::make_unique<CachedPlan>();
+  if (!capturing && g_f32_plans.size() >= kMaxCachedPlans) {
+    g_f32_plans.clear();
+  }
+  auto plan = std::make_shared<CachedPlan>();
   if (cublasLtMatmulDescCreate(&plan->op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
-    CachedPlan* raw = plan.get();
-    g_f32_plans.emplace(key, std::move(plan));
-    return raw;
+    g_f32_plans.emplace(key, plan);
+    return plan;
   }
   cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
   cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
@@ -351,9 +368,8 @@ static const CachedPlan* get_or_build_f32_plan(
     plan->op = nullptr;
     plan->a = plan->b = plan->c = nullptr;
   }
-  CachedPlan* raw = plan.get();
-  g_f32_plans.emplace(key, std::move(plan));
-  return raw;
+  g_f32_plans.emplace(key, plan);
+  return plan;
 }
 
 }  // namespace
@@ -418,7 +434,7 @@ bool prefill_gemm_fp16(
       (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone);
   cublasLtHandle_t lt = get_lt_handle(dev, capturing);
   if (lt == nullptr) return false;
-  const CachedPlan* plan_ptr = get_or_build_plan(lt, dev, M, N, K, has_bias, capturing);
+  auto plan_ptr = get_or_build_plan(lt, dev, M, N, K, has_bias, capturing);
   if (plan_ptr == nullptr || !plan_ptr->valid) return false;
   const CachedPlan& plan = *plan_ptr;
 
@@ -490,8 +506,8 @@ bool cublaslt_gemm_f16_to_f32(
       static_cast<uint8_t>(((reinterpret_cast<uintptr_t>(w16.data_ptr()) & 15) == 0 ? 1 : 0) |
                            ((reinterpret_cast<uintptr_t>(x16.data_ptr()) & 15) == 0 ? 2 : 0) |
                            ((reinterpret_cast<uintptr_t>(c_f32.data_ptr()) & 15) == 0 ? 4 : 0));
-  const CachedPlan* plan_ptr =
-      get_or_build_f32_plan(lt, dev, M, N, K, lda, ldb, ldc, align_mask);
+  auto plan_ptr =
+      get_or_build_f32_plan(lt, dev, M, N, K, lda, ldb, ldc, align_mask, capturing);
   if (plan_ptr == nullptr || !plan_ptr->valid) return false;
 
   float alpha = 1.0f, beta = 0.0f;

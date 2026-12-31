@@ -156,6 +156,41 @@ def test_gate_linear_disables_sm80_cublas_tier_with_zero_patches(monkeypatch) ->
     assert isinstance(gate_f32.quant_method, lin_mod.UnquantizedLinearMethod)
     assert gate_f32.weight.dtype == torch.float32
 
+    # Pre-PWAL GateLinear(out_dtype=float32) must also compute true FP32.
+    torch.manual_seed(7)
+    gate.weight.data.copy_(torch.randn(32, 128, dtype=torch.bfloat16))
+    x = torch.randn(4, 128, dtype=torch.bfloat16)
+    y_pre, _ = gate(x)
+    assert not hasattr(gate, "weight_packed")
+    assert y_pre.dtype == torch.float32
+    assert torch.allclose(
+        y_pre, torch.nn.functional.linear(x.float(), gate.weight.float()), atol=1e-5
+    )
+
+
+def test_replicated_linear_get_and_maybe_dequant_weights(monkeypatch) -> None:
+    """ReplicatedLinear exposes input_size_per_partition for quant_utils."""
+    from vllm.model_executor import parameter as param_mod
+    from vllm.model_executor.layers import linear as lin_mod
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        get_and_maybe_dequant_weights,
+    )
+
+    _enable_v100_bf16(monkeypatch, enabled=True)
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    layer = lin_mod.ReplicatedLinear(16, 8, bias=False, params_dtype=torch.bfloat16)
+    assert layer.input_size_per_partition == 16
+    w_ref = torch.randn(8, 16, dtype=torch.bfloat16)
+    layer.weight.data.copy_(w_ref)
+    dq = get_and_maybe_dequant_weights(layer, out_dtype=torch.bfloat16)
+    assert dq.dtype == torch.bfloat16 and torch.equal(
+        dq.view(torch.uint16), w_ref.view(torch.uint16)
+    )
+
 
 def test_embedding_method_lm_head_only_and_tied_tp(monkeypatch) -> None:
     """Only ParallelLMHead uses VoltaBF16EmbeddingMethod; tie disables fused."""
@@ -207,9 +242,7 @@ def test_mla_and_quant_utils_work_with_zero_patches(monkeypatch) -> None:
     w16 = torch.ldexp(w_ref.float(), torch.tensor(10)).to(torch.float16)
     ew = torch.tensor([-10], dtype=torch.int16)
     layer.register_parameter("weight_packed", nn.Parameter(w16, requires_grad=False))
-    layer.register_buffer("weight_exp", ew, persistent=False)
-    layer._volta_bf16_is_per_row = False
-    layer._volta_bf16_ew_scalar = -10
+    layer.register_buffer("weight_exp", ew, persistent=True)
 
     assert not hasattr(layer, "weight")
     assert _get_kv_b_proj_input_dtype(layer, use_fp8_prefill=False) == torch.bfloat16

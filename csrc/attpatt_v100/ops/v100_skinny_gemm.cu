@@ -206,8 +206,10 @@ __device__ __forceinline__ SgOutT<BF16_OUT> sg_epi_scalar(
     int32_t gm,
     int32_t gn) {
   if constexpr (BF16_OUT) {
-    const int e = static_cast<int>(__ldg(ea + gm)) +
-                  (ew_rows != nullptr ? static_cast<int>(__ldg(ew_rows + gn)) : ew_scalar);
+    const int ew = (ew_rows != nullptr)
+                       ? static_cast<int>(__ldg(ew_scalar ? ew_rows : (ew_rows + gn)))
+                       : ew_scalar;
+    const int e = static_cast<int>(__ldg(ea + gm)) + ew;
     float v = ldexpf(acc, e);
     if constexpr (HAS_BIAS) v += __bfloat162float(__ldg(bias + gn));
     return __float2bfloat16_rn(v);
@@ -228,8 +230,19 @@ __device__ __forceinline__ uint32_t sg_epi_pair(
     int32_t gn) {
   if constexpr (BF16_OUT) {
     const int ea_m = static_cast<int>(__ldg(ea + gm));
-    const int e0 = ea_m + (ew_rows != nullptr ? static_cast<int>(__ldg(ew_rows + gn)) : ew_scalar);
-    const int e1 = ea_m + (ew_rows != nullptr ? static_cast<int>(__ldg(ew_rows + gn + 1)) : ew_scalar);
+    int ew0, ew1;
+    if (ew_rows != nullptr) {
+      if (ew_scalar) {
+        ew0 = ew1 = static_cast<int>(__ldg(ew_rows));
+      } else {
+        ew0 = static_cast<int>(__ldg(ew_rows + gn));
+        ew1 = static_cast<int>(__ldg(ew_rows + gn + 1));
+      }
+    } else {
+      ew0 = ew1 = ew_scalar;
+    }
+    const int e0 = ea_m + ew0;
+    const int e1 = ea_m + ew1;
     float v0 = ldexpf(a0, e0);
     float v1 = ldexpf(a1, e1);
     if constexpr (HAS_BIAS) {
@@ -5263,13 +5276,15 @@ at::Tensor skinny_gemm_bf16_packed(
   const bool has_ew_rows = ew_rows.has_value() && ew_rows.value().defined();
   at::Tensor ew_rows_c;
   const int16_t* ew_rows_ptr = nullptr;
+  int32_t eff_ew_scalar = static_cast<int32_t>(ew_scalar);
   if (has_ew_rows) {
     const auto& er = ew_rows.value();
     TORCH_CHECK(er.is_cuda() && er.device() == dev && er.dtype() == torch::kInt16 &&
-                er.dim() == 1 && er.size(0) == N,
-                "skinny_gemm_bf16_packed ew_rows must be 1D CUDA int16 of length N");
+                er.dim() == 1 && (er.size(0) == N || er.size(0) == 1),
+                "skinny_gemm_bf16_packed ew_rows must be 1D CUDA int16 of length N or 1");
     ew_rows_c = er.contiguous();
     ew_rows_ptr = ew_rows_c.data_ptr<int16_t>();
+    eff_ew_scalar = (ew_rows_c.size(0) == 1) ? 1 : 0;
   }
 
   const bool has_bias = bias.has_value() && bias.value().defined();
@@ -5301,7 +5316,7 @@ at::Tensor skinny_gemm_bf16_packed(
   skinny_gemm_dispatch_impl<true>(
       x16_ptr, w16_ptr, b_ptr, y_ptr, ws.data_ptr<float>(), ws.numel(),
       M, N, K, has_bias, dev_idx,
-      ea.data_ptr<int16_t>(), ew_rows_ptr, has_ew_rows ? 0 : static_cast<int32_t>(ew_scalar), stream);
+      ea.data_ptr<int16_t>(), ew_rows_ptr, eff_ew_scalar, stream);
   return y_bf16;
 }
 

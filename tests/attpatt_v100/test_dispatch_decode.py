@@ -22,6 +22,8 @@ def T(monkeypatch):
     calls = Calls()
     monkeypatch.setattr(T, "_attpatt_v100_decode", calls.kernel("decode"))
     monkeypatch.setattr(T, "_attpatt_v100_reserve", calls.kernel("reserve"))
+    monkeypatch.setattr(T, "_attpatt_ops_mod", None)
+    monkeypatch.setattr(T, "_attpatt_is_sm70_cuda", lambda q: True)
     monkeypatch.setattr(T, "_attpatt_decode_dims", (128, 256, 512))
     monkeypatch.setattr(T, "_attpatt_decode_groups", tuple(range(1, 9)))
     monkeypatch.setattr(T, "_attpatt_decode_softcap", True)

@@ -169,6 +169,7 @@ def _bf16_linear_impl(
     ew_scalar: int,
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
+    _v100_ops.ensure_prewarmed(x.device)
     n, k = w16.shape
     if k > 0 and n > 0 and x.numel() > 0:
         m = x.numel() // k
@@ -202,6 +203,7 @@ def _bf16_linear_f32_impl(
     ew_scalar: int,
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
+    _v100_ops.ensure_prewarmed(x.device)
     if bias is not None and bias.dtype not in (torch.bfloat16, torch.float32):
         bias = bias.to(torch.float32)
     return torch.ops._attpatt_v100_ops.bf16_linear_rowcol_f32(
@@ -257,16 +259,58 @@ def _ensure_custom_ops_registered() -> None:
         _ops_registered = True
 
 
-def _attach_packed_2d(layer, packed_param, ew, is_per_row: bool) -> None:
+def _reconcile_reload_exp_buffer(
+    layer: torch.nn.Module,
+    buf_name: str,
+    new_ew: torch.Tensor,
+    tied_partner: torch.nn.Module | None = None,
+) -> torch.Tensor:
+    """Keep layerwise reload copy_() valid if coarse/fine exponent shape changes."""
+    from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
+
+    info = LAYERWISE_INFO.get(layer)
+    if info is None or info.kernel_tensors is None:
+        return new_ew
+    orig_bufs = info.kernel_tensors[1]
+    orig_ew = orig_bufs.get(buf_name)
+    if orig_ew is None or orig_ew.shape == new_ew.shape:
+        return new_ew
+    # Fine buffer can absorb a coarse exponent in-place, preserving CUDA graph addr.
+    if orig_ew.ndim == 1 and new_ew.numel() == 1:
+        return new_ew.expand(orig_ew.shape).contiguous()
+    if orig_ew.ndim == 2 and new_ew.ndim == 1 and new_ew.shape[0] == orig_ew.shape[0]:
+        return new_ew.unsqueeze(1).expand(orig_ew.shape).contiguous()
+    # Coarse buffer cannot hold a fine exponent in-place: swap buffer in reload state.
+    orig_bufs[buf_name] = new_ew
+    if tied_partner is not None:
+        p_info = LAYERWISE_INFO.get(tied_partner)
+        if p_info is not None and p_info.kernel_tensors is not None:
+            if p_info.kernel_tensors[1].get(buf_name) is orig_ew:
+                p_info.kernel_tensors[1][buf_name] = new_ew
+        elif getattr(tied_partner, buf_name, None) is orig_ew:
+            tied_partner.register_buffer(buf_name, new_ew, persistent=True)
+    return new_ew
+
+
+def _attach_packed_2d(
+    layer,
+    packed_param: Parameter,
+    ew: torch.Tensor,
+    tied_partner: torch.nn.Module | None = None,
+) -> torch.Tensor:
+    ew = _reconcile_reload_exp_buffer(layer, "weight_exp", ew, tied_partner)
     if hasattr(layer, "weight"):
         delattr(layer, "weight")
     layer.register_parameter("weight_packed", packed_param)
-    layer.register_buffer("weight_exp", ew, persistent=False)
-    layer._volta_bf16_is_per_row = is_per_row
-    layer._volta_bf16_ew_scalar = 0 if is_per_row else int(ew.item())
+    layer.register_buffer("weight_exp", ew, persistent=True)
+    return ew
 
 
-def _pack_2d_layer(layer: torch.nn.Module, default_pfx: str):
+def _pack_2d_layer(
+    layer: torch.nn.Module,
+    default_pfx: str,
+    tied_partner: torch.nn.Module | None = None,
+):
     w = getattr(layer, "weight", None)
     if not (
         isinstance(w, Parameter)
@@ -276,20 +320,22 @@ def _pack_2d_layer(layer: torch.nn.Module, default_pfx: str):
     ):
         return None
     _ensure_custom_ops_registered()
-    w16, ew, is_row = _pack_inplace(
+    w16, ew, _ = _pack_inplace(
         w.data, 1, int(w.shape[0]), getattr(layer, "prefix", default_pfx),
         "per_tensor", "per_row",
     )
     packed = Parameter(w16, requires_grad=False)
-    _attach_packed_2d(layer, packed, ew, is_row)
+    ew = _attach_packed_2d(layer, packed, ew, tied_partner=tied_partner)
     if not torch.cuda.is_current_stream_capturing():
+        _v100_ops.ensure_prewarmed(w16.device)
         _v100_ops.reserve_gemm_workspace(w16.device)
-    return packed, ew, is_row
+    return packed, ew
 
 
 def _apply_2d(layer, x, bias=None, *, force_f32: bool = False) -> torch.Tensor:
+    want_f32 = force_f32 or getattr(layer, "out_dtype", None) == torch.float32
     if not hasattr(layer, "weight_packed"):
-        if force_f32:
+        if want_f32:
             b = bias.float() if bias is not None else None
             return F.linear(x.float(), layer.weight.float(), b)
         return F.linear(x, layer.weight, bias)
@@ -298,9 +344,6 @@ def _apply_2d(layer, x, bias=None, *, force_f32: bool = False) -> torch.Tensor:
     if ew.device != w16.device:
         ew = ew.to(w16.device)
         layer.weight_exp = ew
-    ew_rows = ew if getattr(layer, "_volta_bf16_is_per_row", False) else None
-    ew_scalar = int(getattr(layer, "_volta_bf16_ew_scalar", 0))
-    want_f32 = force_f32 or getattr(layer, "out_dtype", None) == torch.float32
     if want_f32 or x.dtype != torch.bfloat16:
         out_dt = torch.float32 if want_f32 else x.dtype
         x_in = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
@@ -309,11 +352,11 @@ def _apply_2d(layer, x, bias=None, *, force_f32: bool = False) -> torch.Tensor:
             if (bias is None or bias.dtype in (torch.bfloat16, torch.float32))
             else bias.to(torch.float32)
         )
-        out = _bf16_linear_f32_op(x_in, w16, ew_rows, ew_scalar, b_in)
+        out = _bf16_linear_f32_op(x_in, w16, ew, 0, b_in)
         return out if out_dt == torch.float32 else out.to(out_dt)
     if bias is not None and bias.dtype != torch.bfloat16:
         bias = bias.to(torch.bfloat16)
-    return _bf16_linear_op(x, w16, ew_rows, ew_scalar, bias)
+    return _bf16_linear_op(x, w16, ew, 0, bias)
 
 
 class _Volta2DMethodMixin:
@@ -359,7 +402,34 @@ def _get_linear_method_cls() -> type:
         from vllm.model_executor.layers.linear import LinearMethodBase
 
         class VoltaBF16LinearMethod(_Volta2DMethodMixin, LinearMethodBase):
+            def create_weights(
+                self,
+                layer: torch.nn.Module,
+                input_size_per_partition: int,
+                output_partition_sizes: list[int],
+                input_size: int,
+                output_size: int,
+                params_dtype: torch.dtype,
+                **extra_weight_attrs,
+            ):
+                super().create_weights(
+                    layer,
+                    input_size_per_partition,
+                    output_partition_sizes,
+                    input_size,
+                    output_size,
+                    params_dtype,
+                    **extra_weight_attrs,
+                )
+                if not hasattr(layer, "input_size_per_partition"):
+                    layer.input_size_per_partition = input_size_per_partition
+
             def process_weights_after_loading(self, layer) -> None:
+                if (
+                    not hasattr(layer, "input_size_per_partition")
+                    and hasattr(layer, "input_size")
+                ):
+                    layer.input_size_per_partition = layer.input_size
                 if not getattr(layer, "_cpu_skip_gemm_dispatch", False):
                     _pack_2d_layer(layer, "")
 
@@ -380,20 +450,41 @@ def _get_embedding_method_cls() -> type:
                 embed_tokens.quant_method = layer.quant_method
                 embed_tokens.use_fused_embedding = False
                 layer._volta_bf16_tied_embed = weakref.ref(embed_tokens)
+                embed_tokens._volta_bf16_tied_lm_head = weakref.ref(layer)
                 return layer
 
             def process_weights_after_loading(self, layer) -> None:
-                if not isinstance(layer, ParallelLMHead):
+                orig_w = getattr(layer, "weight", None)
+                if orig_w is None:
                     return
-                res = _pack_2d_layer(layer, "lm_head")
+                is_lm_head = isinstance(layer, ParallelLMHead)
+                ref = getattr(
+                    layer,
+                    "_volta_bf16_tied_embed"
+                    if is_lm_head
+                    else "_volta_bf16_tied_lm_head",
+                    None,
+                )
+                partner = ref() if ref is not None else None
+                if not is_lm_head and partner is None:
+                    return
+                partner_shared = (
+                    partner is not None and getattr(partner, "weight", None) is orig_w
+                )
+                res = _pack_2d_layer(
+                    layer,
+                    "lm_head" if is_lm_head else "embed_tokens",
+                    tied_partner=partner,
+                )
                 if res is None:
                     return
-                packed, ew, is_row = res
-                ref = getattr(layer, "_volta_bf16_tied_embed", None)
-                tied = ref() if ref is not None else None
-                if tied is not None:
-                    tied.use_fused_embedding = False
-                    _attach_packed_2d(tied, packed, ew, is_row)
+                packed, ew = res
+                if not is_lm_head:
+                    layer.use_fused_embedding = False
+                if partner_shared and partner is not None:
+                    if is_lm_head:
+                        partner.use_fused_embedding = False
+                    _attach_packed_2d(partner, packed, ew)
 
             def embedding(self, layer, input_: torch.Tensor) -> torch.Tensor:
                 if not hasattr(layer, "weight_packed"):
@@ -605,13 +696,14 @@ def _get_moe_method_cls() -> type:
                         w.data, e, e * r, f"{pfx}.{nm}" if pfx else nm,
                         "moe_per_expert", "moe_per_row",
                     )
+                    ew_t = _reconcile_reload_exp_buffer(
+                        layer, f"{nm}_exp", ew.view(e, r) if fine else ew
+                    )
                     delattr(layer, nm)
                     layer.register_parameter(
                         f"{nm}_packed", Parameter(w16, requires_grad=False)
                     )
-                    layer.register_buffer(
-                        f"{nm}_exp", ew.view(e, r) if fine else ew, persistent=False
-                    )
+                    layer.register_buffer(f"{nm}_exp", ew_t, persistent=True)
                 self.moe_quant_config = self.get_fused_moe_quant_config(layer)
                 rt = (
                     layer._expert_routing_tables()
@@ -627,7 +719,7 @@ def _get_moe_method_cls() -> type:
                     raise RuntimeError("VoltaBF16FusedMoEMethod: no post_gemm2_hook")
                 if not torch.cuda.is_current_stream_capturing():
                     dev = layer.w13_weight_packed.device
-                    _v100_ops.prewarm_attn_carveouts(dev)
+                    _v100_ops.ensure_prewarmed(dev)
                     max_m = 512
                     try:
                         from vllm.config import get_current_vllm_config_or_none

@@ -30,6 +30,8 @@ def T(monkeypatch):
     calls = Calls()
     monkeypatch.setattr(T, "_attpatt_v100_decode", calls.kernel("decode"))
     monkeypatch.setattr(T, "_attpatt_v100_reserve", calls.kernel("reserve"))
+    monkeypatch.setattr(T, "_attpatt_ops_mod", None)
+    monkeypatch.setattr(T, "_attpatt_is_sm70_cuda", lambda q: True)
     monkeypatch.setattr(T, "_attpatt_decode_dims", (128, 256, 512))
     monkeypatch.setattr(T, "_attpatt_mixed", True)
     monkeypatch.setattr(T, "_attpatt_prefill", calls.kernel("cutlass"))
@@ -242,3 +244,22 @@ def test_encoder_prefill_dispatch_rules_and_forward(T, monkeypatch):
     assert names(_run_encoder(T, monkeypatch, 32, 32, 128, [256], window=128)) == ["enc_triton"]
     assert names(_run_encoder(T, monkeypatch, 32, 32, 128, [256], softcap=30.0)) == ["enc_triton"]
     assert names(_run_encoder(T, monkeypatch, 32, 32, 128, [256], enable_encoder_cutlass=False)) == ["enc_triton"]
+
+
+def test_cpu_fp16_does_not_dispatch_to_v100_decode(monkeypatch):
+    """CPU FP16 tensors must stay on unified_attention even when V100 decode is enabled."""
+    import vllm.v1.attention.backends.triton_attn as T_mod
+
+    calls = Calls()
+
+    def _fail_v100(*a, **k):
+        raise AssertionError("CPU FP16 tensor must not dispatch to _attpatt_v100_decode")
+
+    monkeypatch.setattr(T_mod, "_attpatt_v100_decode", _fail_v100)
+    monkeypatch.setattr(T_mod, "_attpatt_v100_reserve", calls.kernel("reserve"))
+    monkeypatch.setattr(T_mod, "_attpatt_decode_dims", (128, 256, 512))
+    monkeypatch.setattr(T_mod, "unified_attention", calls.kernel("triton"))
+    T_mod.calls = calls
+
+    got = run(T_mod, 32, 8, 128, nd=2, prefill=[])
+    assert names(got) == ["triton"] and rows(got[0]) == 2

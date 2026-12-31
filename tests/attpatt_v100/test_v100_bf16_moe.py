@@ -634,3 +634,175 @@ def test_moe_decode_fp16_unchanged_regression() -> None:
         assert out.dtype == torch.float16
         assert _cos_sim(out, ref) > 0.9995
         assert _rel_l2(out, ref) < 1e-2
+
+
+def test_moe_decode_bf16_chunked_workspace13_aliases_output(monkeypatch) -> None:
+    """Chunked moe_decode_bf16 must not let chunk i+1 clobber chunk i via ws13."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(8101)
+    monkeypatch.setattr(v100_ops, "MOE_MAX_M", 16)
+    # 35 tokens -> chunks [0:16] (R2), [16:32] (R2), [32:35] (R1).
+    m, e_local, k, n_inter, topk = 35, 32, 256, 128, 4
+    x = torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16) * 0.5
+    w1_ref = torch.randn(
+        e_local, 2 * n_inter, k, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(k)
+    w2_ref = torch.randn(
+        e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(n_inter)
+    w1, w2, ew_kw = _pack_moe_pair(w1_ref, w2_ref)
+    topk_ids = torch.randint(
+        0, e_local, (m, topk), generator=g, device=dev, dtype=torch.int32
+    )
+    topk_weights = torch.softmax(
+        torch.randn(m, topk, generator=g, device=dev, dtype=torch.float32), dim=-1
+    )
+
+    common = torch.empty(m * topk * max(n_inter, k), dtype=torch.bfloat16, device=dev)
+    ws13 = common.view(m, topk, max(n_inter, k))
+    ws2 = torch.empty(m, topk, max(2 * n_inter, k), dtype=torch.bfloat16, device=dev)
+    out_alias = common[: m * k].view(m, k)
+    assert out_alias.untyped_storage().data_ptr() == ws13.untyped_storage().data_ptr()
+
+    out_ref = v100_ops.moe_decode_bf16(x, w1, w2, topk_weights, topk_ids, **ew_kw)
+    out_got = v100_ops.moe_decode_bf16(
+        x,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        out=out_alias,
+        inter=ws13,
+        cache3=ws2,
+        **ew_kw,
+    )
+    assert out_got.data_ptr() == out_alias.data_ptr()
+    assert torch.equal(out_got.view(torch.uint16), out_ref.view(torch.uint16))
+    ref = _ref_moe_fp32(x, w1_ref, w2_ref, topk_weights, topk_ids)
+    for sl in (slice(0, 16), slice(16, 32), slice(32, 35)):
+        assert _cos_sim(out_got[sl], ref[sl]) > 0.999
+        assert _rel_l2(out_got[sl], ref[sl]) < 3e-2
+
+
+def test_layerwise_weight_hot_reload_moe() -> None:
+    """Layerwise reload updates MoE weight_packed + weight_exp (4x + mode flips)."""
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        finalize_layerwise_reload,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    dev = torch.device("cuda")
+    init_workspace_manager(dev)
+    g = torch.Generator(device=dev).manual_seed(8201)
+    e_local, k, n_inter, topk, m = 8, 128, 64, 2, 16
+
+    moe_cfg = FusedMoEConfig(
+        num_experts=e_local,
+        experts_per_token=topk,
+        hidden_dim=k,
+        intermediate_size=n_inter,
+        num_local_experts=e_local,
+        num_logical_experts=e_local,
+        activation=MoEActivation.SILU,
+        device=dev,
+        routing_method=RoutingMethodType.Default,
+        moe_parallel_config=FusedMoEParallelConfig(
+            tp_size=1,
+            pcp_size=1,
+            dp_size=1,
+            ep_size=1,
+            tp_rank=0,
+            pcp_rank=0,
+            dp_rank=0,
+            ep_rank=0,
+            sp_size=1,
+            use_ep=False,
+            all2all_backend="naive",
+            enable_eplb=False,
+        ),
+        in_dtype=torch.bfloat16,
+    )
+    method = v100_bf16.VoltaBF16FusedMoEMethod(moe_cfg)
+    with torch.device(dev):
+        layer = torch.nn.Module()
+        layer.quant_method = method
+        layer.activation = MoEActivation.SILU
+        layer.apply_router_weight_on_input = False
+        layer.global_num_experts = e_local
+        layer.expert_map = None
+        layer.top_k = topk
+        method.create_weights(
+            layer,
+            num_experts=e_local,
+            hidden_size=k,
+            intermediate_size_per_partition=n_inter,
+            params_dtype=torch.bfloat16,
+            weight_loader=default_weight_loader,
+        )
+        model = torch.nn.Module()
+        model.moe = layer
+        record_metadata_for_reloading(model)
+
+    w13_0 = torch.randn(
+        e_local, 2 * n_inter, k, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(k)
+    w2_0 = torch.randn(
+        e_local, k, n_inter, generator=g, device=dev, dtype=torch.bfloat16
+    ) / math.sqrt(n_inter)
+    layer.w13_weight.weight_loader(layer.w13_weight, w13_0)
+    layer.w2_weight.weight_loader(layer.w2_weight, w2_0)
+    method.process_weights_after_loading(layer)
+
+    p13_ptr = layer.w13_weight_packed.data_ptr()
+    e13_ptr = layer.w13_weight_exp.data_ptr()
+    x = torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16) * 0.5
+    topk_ids = torch.randint(
+        0, e_local, (m, topk), generator=g, device=dev, dtype=torch.int32
+    )
+    topk_weights = torch.softmax(
+        torch.randn(m, topk, generator=g, device=dev, dtype=torch.float32), dim=-1
+    )
+
+    def _reload_and_check(w13_new: torch.Tensor, w2_new: torch.Tensor) -> None:
+        initialize_layerwise_reload(model)
+        layer.w13_weight.weight_loader(layer.w13_weight, w13_new)
+        layer.w2_weight.weight_loader(layer.w2_weight, w2_new)
+        finalize_layerwise_reload(model, None)
+        _, dq13, dq2 = next(method.dequantize_weight(layer))
+        assert torch.equal(dq13.view(torch.uint16), w13_new.view(torch.uint16))
+        assert torch.equal(dq2.view(torch.uint16), w2_new.view(torch.uint16))
+        out = method.apply(layer, x, topk_weights, topk_ids, None, None)
+        ref = _ref_moe_fp32(x, w13_new, w2_new, topk_weights, topk_ids)
+        assert _cos_sim(out, ref) > 0.999
+        assert _rel_l2(out, ref) < 3e-2
+
+    # 1. Scale 4x (same per-expert mode: preserves packed + exp storage pointers).
+    _reload_and_check(w13_0 * 4.0, w2_0 * 4.0)
+    assert layer.w13_weight_packed.data_ptr() == p13_ptr
+    assert layer.w13_weight_exp.data_ptr() == e13_ptr
+
+    # 2. Coarse -> Fine transition (per-row outlier in expert 0), then Fine -> Coarse.
+    w13_row = w13_0.clone()
+    w13_row[0, 0] *= 1e14
+    w13_row[0, 1] *= 1e-2
+    initialize_layerwise_reload(model)
+    layer.w13_weight.weight_loader(layer.w13_weight, w13_row)
+    layer.w2_weight.weight_loader(layer.w2_weight, w2_0 * 2.0)
+    finalize_layerwise_reload(model, None)
+    _, dq13_r, dq2_r = next(method.dequantize_weight(layer))
+    assert torch.equal(dq13_r.view(torch.uint16), w13_row.view(torch.uint16))
+    assert torch.equal(dq2_r.view(torch.uint16), (w2_0 * 2.0).view(torch.uint16))
+    fine_e13_ptr = layer.w13_weight_exp.data_ptr()
+
+    # 3. Fine -> Coarse transition preserves fine exp buffer address + exact output.
+    _reload_and_check(w13_0 * 2.0, w2_0 * 2.0)
+    assert layer.w13_weight_exp.data_ptr() == fine_e13_ptr

@@ -1043,6 +1043,21 @@ def test_bf16_ops_torch_library_opcheck() -> None:
         test_utils=("test_schema", "test_faketensor"),
     )
     torch.library.opcheck(
+        torch.ops._attpatt_v100_ops.skinny_gemm_bf16_packed,
+        (x_s, w16, ew, 0, bias, ws, y_s),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+    torch.library.opcheck(
+        torch.ops._attpatt_v100_ops.bf16_linear_rowcol,
+        (x_s, w16, ew, 0, bias, 128),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+    torch.library.opcheck(
+        torch.ops._attpatt_v100_ops.bf16_linear_rowcol_f32,
+        (x_s, w16, ew, 0, bias, 128),
+        test_utils=("test_schema", "test_faketensor"),
+    )
+    torch.library.opcheck(
         torch.ops._attpatt_v100_ops.bf16_linear_rowcol_f32,
         (x_s, w16, ew_rows, ew_scalar, bias, 128),
         test_utils=("test_schema", "test_faketensor"),
@@ -1119,3 +1134,293 @@ def test_bf16_linear_rowcol_concurrent_graphs_and_streams() -> None:
         torch.cuda.synchronize()
         for i in range(num_graphs):
             assert torch.isfinite(ys[i]).all() and _cos_sim(ys[i], refs[i]) > 0.9999
+
+
+def test_bf16_pack_rejects_zero_coarse_groups_on_nonempty() -> None:
+    """num_groups_coarse == 0 must raise on non-empty tensor, succeed on empty."""
+    dev = torch.device("cuda")
+    ws = torch.zeros(1, dtype=torch.int32, device=dev)
+    w = torch.randn(4, 16, device=dev, dtype=torch.bfloat16)
+    bits_before = w.view(torch.uint16).clone()
+    with pytest.raises(RuntimeError, match="num_groups_coarse"):
+        torch.ops._attpatt_v100_ops.bf16_pack_groups_inplace_auto(w, ws, 0, 4, 15)
+    assert torch.equal(w.view(torch.uint16), bits_before)
+
+    w_empty = torch.empty(0, 16, device=dev, dtype=torch.bfloat16)
+    ew, is_fine, loss, err = (
+        torch.ops._attpatt_v100_ops.bf16_pack_groups_inplace_auto(w_empty, ws, 0, 0, 15)
+    )
+    assert ew.shape == (0,) and is_fine == 0 and loss == 0 and err == 0.0
+
+
+def test_get_and_maybe_dequant_weights_replicated_linear(monkeypatch) -> None:
+    """quant_utils.get_and_maybe_dequant_weights works on real ReplicatedLinear."""
+    from vllm.model_executor import parameter as param_mod
+    from vllm.model_executor.layers import linear as lin_mod
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        get_and_maybe_dequant_weights,
+    )
+
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(2027)
+    layer = lin_mod.ReplicatedLinear(64, 128, bias=False, params_dtype=torch.bfloat16)
+    layer = layer.to(dev)
+    w_ref = torch.randn(128, 64, generator=g, device=dev, dtype=torch.bfloat16) * 0.25
+    layer.weight.data.copy_(w_ref)
+    layer.quant_method.process_weights_after_loading(layer)
+    assert layer.input_size_per_partition == 64
+
+    dq_f32 = get_and_maybe_dequant_weights(layer, out_dtype=torch.float32)
+    dq_bf16 = get_and_maybe_dequant_weights(layer, out_dtype=torch.bfloat16)
+    assert dq_f32.dtype == torch.float32 and torch.allclose(
+        dq_f32, w_ref.float(), atol=1e-6
+    )
+    assert torch.equal(dq_bf16.view(torch.uint16), w_ref.view(torch.uint16))
+
+
+def test_layerwise_weight_hot_reload_linear_and_tied_embedding(monkeypatch) -> None:
+    """Layerwise reload updates per-tensor/per-row Linear, CUDA Graph, and tied Emb."""
+    from vllm.model_executor import parameter as param_mod
+    from vllm.model_executor.layers import linear as lin_mod
+    from vllm.model_executor.layers import vocab_parallel_embedding as vpe
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        finalize_layerwise_reload,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(vpe, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(vpe, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(vpe.current_platform, "is_cuda", lambda: True)
+
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(2028)
+    with torch.device(dev):
+        model = nn.Module()
+        model.lin_tensor = lin_mod.ReplicatedLinear(
+            128, 64, bias=False, params_dtype=torch.bfloat16
+        )
+        model.lin_row = lin_mod.ReplicatedLinear(
+            128, 64, bias=False, params_dtype=torch.bfloat16
+        )
+        model.lin_flip = lin_mod.ReplicatedLinear(
+            128, 64, bias=False, params_dtype=torch.bfloat16
+        )
+        model.embed_tokens = vpe.VocabParallelEmbedding(
+            64, 128, params_dtype=torch.bfloat16
+        )
+        model.lm_head = vpe.ParallelLMHead(64, 128, params_dtype=torch.bfloat16)
+        model.lm_head.tie_weights(model.embed_tokens)
+        record_metadata_for_reloading(model)
+
+    w_t0 = torch.randn(64, 128, generator=g, device=dev, dtype=torch.bfloat16) * 0.25
+    w_r0 = torch.randn(64, 128, generator=g, device=dev, dtype=torch.bfloat16) * 0.25
+    w_r0[0] *= 1e14
+    w_r0[1] *= 1e-2
+    w_f0 = torch.randn(64, 128, generator=g, device=dev, dtype=torch.bfloat16) * 0.25
+    w_e0 = torch.randn(64, 128, generator=g, device=dev, dtype=torch.bfloat16) * 0.25
+
+    model.lin_tensor.weight.weight_loader(model.lin_tensor.weight, w_t0)
+    model.lin_row.weight.weight_loader(model.lin_row.weight, w_r0)
+    model.lin_flip.weight.weight_loader(model.lin_flip.weight, w_f0)
+    model.embed_tokens.weight.weight_loader(model.embed_tokens.weight, w_e0)
+
+    # Cold-start PWAL in model.modules() order (embed_tokens BEFORE lm_head).
+    for mod in (
+        model.lin_tensor,
+        model.lin_row,
+        model.lin_flip,
+        model.embed_tokens,
+        model.lm_head,
+    ):
+        mod.quant_method.process_weights_after_loading(mod)
+
+    assert model.embed_tokens.weight_packed is model.lm_head.weight_packed
+    assert model.embed_tokens.weight_exp is model.lm_head.weight_exp
+    assert model.lin_tensor.weight_exp.shape == (1,)
+    assert model.lin_row.weight_exp.shape == (64,)
+
+    # Capture CUDA Graph BEFORE reload to prove device-side weight_exp tracks reload!
+    x_s = torch.randn(16, 128, generator=g, device=dev, dtype=torch.bfloat16)
+    x_b = torch.randn(256, 128, generator=g, device=dev, dtype=torch.bfloat16)
+    _ = model.lin_tensor(x_s)[0]
+    _ = model.lin_tensor(x_b)[0]
+    torch.cuda.synchronize()
+    cg = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(cg):
+        cg_ys = model.lin_tensor(x_s)[0]
+        cg_yb = model.lin_tensor(x_b)[0]
+        cg_yf = model.lin_tensor.quant_method.apply_f32(model.lin_tensor, x_s)
+
+    # Reload 1: 16x scale on lin_tensor, lin_row, tied embed_tokens (ONLY embed loaded),
+    # and Coarse -> Fine flip on lin_flip!
+    w_t1, w_r1, w_e1 = w_t0 * 16.0, w_r0 * 16.0, w_e0 * 16.0
+    w_f1 = w_f0.clone()
+    w_f1[0] *= 1e14
+    w_f1[1] *= 1e-2
+
+    initialize_layerwise_reload(model)
+    model.lin_tensor.weight.weight_loader(model.lin_tensor.weight, w_t1)
+    model.lin_row.weight.weight_loader(model.lin_row.weight, w_r1)
+    model.lin_flip.weight.weight_loader(model.lin_flip.weight, w_f1)
+    model.embed_tokens.weight.weight_loader(model.embed_tokens.weight, w_e1)
+    finalize_layerwise_reload(model, None)
+
+    # 1. Per-tensor Linear: eager + dequantize + pre-reload CUDA Graph = exact 16x!
+    assert torch.equal(
+        model.lin_tensor.quant_method.dequantize_weight(model.lin_tensor).view(
+            torch.uint16
+        ),
+        w_t1.view(torch.uint16),
+    )
+    ref_ts = x_s.float() @ w_t1.float().t()
+    ref_tb = x_b.float() @ w_t1.float().t()
+    assert _rel_l2(model.lin_tensor(x_s)[0], ref_ts) < 1.5e-2
+    assert _rel_l2(model.lin_tensor(x_b)[0], ref_tb) < 1.5e-2
+    cg_ys.zero_()
+    cg_yb.zero_()
+    cg_yf.zero_()
+    cg.replay()
+    torch.cuda.synchronize()
+    assert _rel_l2(cg_ys, ref_ts) < 1.5e-2
+    assert _rel_l2(cg_yb, ref_tb) < 1.5e-2
+    assert _rel_l2(cg_yf, ref_ts) < 5e-3
+
+    # 2. Per-row Linear & Coarse->Fine Linear.
+    assert torch.equal(
+        model.lin_row.quant_method.dequantize_weight(model.lin_row).view(torch.uint16),
+        w_r1.view(torch.uint16),
+    )
+    assert _rel_l2(
+        model.lin_row(x_s)[0][:, 1:], (x_s.float() @ w_r1.float().t())[:, 1:]
+    ) < 1.5e-2
+    assert torch.equal(
+        model.lin_flip.quant_method.dequantize_weight(model.lin_flip).view(
+            torch.uint16
+        ),
+        w_f1.view(torch.uint16),
+    )
+    assert _rel_l2(
+        model.lin_flip(x_s)[0][:, 1:], (x_s.float() @ w_f1.float().t())[:, 1:]
+    ) < 1.5e-2
+
+    # 3. Tied embed_tokens + lm_head: both updated and still tied!
+    assert model.embed_tokens.weight_packed is model.lm_head.weight_packed
+    assert model.embed_tokens.weight_exp is model.lm_head.weight_exp
+    toks = torch.tensor([0, 7, 31, 63], dtype=torch.int64, device=dev)
+    emb_out = model.embed_tokens(toks)
+    assert torch.equal(emb_out.view(torch.uint16), w_e1[toks].view(torch.uint16))
+    ref_lm = x_s.float() @ w_e1.float().t()
+    assert (
+        _rel_l2(model.lm_head.quant_method.apply(model.lm_head, x_s), ref_lm) < 1.5e-2
+    )
+    assert (
+        _rel_l2(model.lm_head.quant_method.apply_f32(model.lm_head, x_s), ref_lm) < 5e-3
+    )
+
+    # 4. Reload 2: Fine -> Coarse keeps lin_row addr; Coarse -> Fine on tied!
+    row_exp_ptr = model.lin_row.weight_exp.data_ptr()
+    w_e2 = w_e0.clone()
+    w_e2[0] *= 1e14
+    w_e2[1] *= 1e-2
+    initialize_layerwise_reload(model)
+    model.lin_row.weight.weight_loader(model.lin_row.weight, w_t0 * 2.0)
+    model.embed_tokens.weight.weight_loader(model.embed_tokens.weight, w_e2)
+    finalize_layerwise_reload(model, None)
+    assert model.lin_row.weight_exp.data_ptr() == row_exp_ptr
+    assert torch.equal(
+        model.lin_row.quant_method.dequantize_weight(model.lin_row).view(torch.uint16),
+        (w_t0 * 2.0).view(torch.uint16),
+    )
+    assert model.embed_tokens.weight_exp is model.lm_head.weight_exp
+    assert torch.equal(
+        model.embed_tokens(toks).view(torch.uint16), w_e2[toks].view(torch.uint16)
+    )
+
+
+def test_prewarm_after_deferred_cuda_init_and_f32_plan_eviction() -> None:
+    """Deferred CUDA init prewarms cuBLASLt before capture; g_f32_plans evicts."""
+    import os
+    import subprocess
+    import sys
+
+    # Part A: fresh process calling ops.available() BEFORE CUDA init, then skinny
+    # linear eagerly + CUDA Graph capture of rowcol/rowcol_f32 (cuBLASLt).
+    script = """
+import torch
+from vllm.attpatt_v100 import bf16 as v100_bf16, ops as v100_ops
+
+assert not torch.cuda.is_initialized()
+assert v100_ops.available()
+assert not torch.cuda.is_initialized()
+
+dev = torch.device("cuda:0")
+w_bf16 = torch.randn(128, 128, device=dev, dtype=torch.bfloat16) * 0.25
+w16 = w_bf16.to(torch.float16)
+ew = torch.tensor([0], dtype=torch.int16, device=dev)
+
+layer = torch.nn.Module()
+layer.register_parameter("weight_packed", torch.nn.Parameter(w16, requires_grad=False))
+layer.register_buffer("weight_exp", ew, persistent=True)
+layer.quant_method = v100_bf16.VoltaBF16LinearMethod()
+
+x_s = torch.randn(16, 128, device=dev, dtype=torch.bfloat16)
+x_b = torch.randn(256, 128, device=dev, dtype=torch.bfloat16)
+# First eager call hits skinny_gemm (NOT rowcol!), must still prewarm cuBLASLt!
+_ = layer.quant_method.apply(layer, x_s)
+torch.cuda.synchronize()
+
+g = torch.cuda.CUDAGraph()
+with torch.cuda.graph(g):
+    yb = layer.quant_method.apply(layer, x_b)
+    yf = layer.quant_method.apply_f32(layer, x_s)
+yb.zero_()
+yf.zero_()
+g.replay()
+torch.cuda.synchronize()
+ref_b = x_b.float() @ w_bf16.float().t()
+ref_s = x_s.float() @ w_bf16.float().t()
+assert torch.isfinite(yb).all() and torch.isfinite(yf).all()
+assert float((yb.float() - ref_b).norm() / ref_b.norm()) < 1.5e-2
+assert float((yf - ref_s).norm() / ref_s.norm()) < 5e-3
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+        timeout=120,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    # Part B: trigger >2048 distinct shapes to exercise bounded g_f32_plans eviction
+    # + ~CachedPlan() descriptor destruction without error or corruption.
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(2029)
+    ws = torch.zeros(1, dtype=torch.int32, device=dev)
+    w_ref = torch.randn(16, 16, generator=g, device=dev, dtype=torch.bfloat16) * 0.25
+    w_buf = w_ref.clone()
+    ew, _, loss, _ = torch.ops._attpatt_v100_ops.bf16_pack_groups_inplace_auto(
+        w_buf, ws, 1, 16, 15
+    )
+    assert loss == 0
+    w16 = w_buf.view(torch.float16)
+    x_all = torch.randn(2060, 16, generator=g, device=dev, dtype=torch.bfloat16)
+    for m in range(1, 2061):
+        _ = torch.ops._attpatt_v100_ops.bf16_linear_rowcol_f32(
+            x_all[:m], w16, ew, 0, None, 128
+        )
+    y_post = torch.ops._attpatt_v100_ops.bf16_linear_rowcol_f32(
+        x_all[:64], w16, ew, 0, None, 128
+    )
+    ref_post = x_all[:64].float() @ w_ref.float().t()
+    assert _rel_l2(y_post, ref_post) < 5e-3

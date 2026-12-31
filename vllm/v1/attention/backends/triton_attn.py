@@ -961,7 +961,11 @@ class TritonAttentionImpl(AttentionImpl):
             and (self._use_sm70_bf16_decode or self._attpatt_sw_bf16_en)
             and _attpatt_is_sm70_cuda(query)
         )
-        fp16_active = is_fp16 and _attpatt_v100_decode is not None
+        fp16_active = (
+            is_fp16
+            and _attpatt_v100_decode is not None
+            and _attpatt_is_sm70_cuda(query)
+        )
         if (bf16_active or fp16_active) and _attpatt_dispatch.call_ok(
             kv_fp16=is_fp16,
             kv_bf16=is_bf16,

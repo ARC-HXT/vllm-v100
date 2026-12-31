@@ -44,11 +44,17 @@ at::Tensor bf16_linear_rowcol_impl(
 
   at::Tensor ew_c, bias_c;
   const int16_t* eb_base = nullptr;
+  bool ew_is_scalar_tensor = false;
   if (ew_rows.has_value() && ew_rows->defined()) {
     TORCH_CHECK(ew_rows->is_cuda() && ew_rows->device() == dev &&
-                ew_rows->dtype() == torch::kInt16 && ew_rows->dim() == 1 && ew_rows->size(0) == N);
+                ew_rows->dtype() == torch::kInt16 && ew_rows->dim() == 1 &&
+                (ew_rows->size(0) == N || ew_rows->size(0) == 1));
     ew_c = ew_rows->contiguous();
-    eb_base = ew_c.data_ptr<int16_t>();
+    if (ew_c.size(0) == 1) {
+      ew_is_scalar_tensor = true;
+    } else {
+      eb_base = ew_c.data_ptr<int16_t>();
+    }
   }
   const bool has_bias = bias.has_value() && bias->defined();
   bool bias_f32 = false;
@@ -83,6 +89,9 @@ at::Tensor bf16_linear_rowcol_impl(
       reinterpret_cast<__half*>(a16.data_ptr()), ea.data_ptr<int16_t>(),
       M, K, x2.stride(0), x2.stride(1), K, volta_bf16::core::kDefaultTargetExp, stream),
       "quantize_rows");
+  if (ew_is_scalar_tensor) {
+    ea.add_(ew_c);
+  }
 
   const int64_t chunk_bytes = std::max<int64_t>(16, chunk_mb) * 1024LL * 1024LL;
   int64_t n_chunk = N, m_chunk = M;
@@ -100,7 +109,7 @@ at::Tensor bf16_linear_rowcol_impl(
   at::Tensor scratch = inplace_f32
       ? out.view({M, N}) : at::empty({m_chunk, n_chunk}, x_bf16.options().dtype(torch::kFloat32));
   const int16_t* ea_base = ea.data_ptr<int16_t>();
-  const int eb_s = eb_base ? 0 : static_cast<int>(ew_scalar);
+  const int eb_s = (eb_base || ew_is_scalar_tensor) ? 0 : static_cast<int>(ew_scalar);
 
   for (int64_t m0 = 0; m0 < M; m0 += m_chunk) {
     const int64_t mc = std::min<int64_t>(m_chunk, M - m0);
@@ -153,14 +162,16 @@ std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_groups_inplace_auto(
   prewarm_cublaslt_for_device(dev.index());
 
   const int64_t numel = w_buf.numel();
-  at::Tensor ew_c = at::empty({num_groups_coarse}, w_buf.options().dtype(torch::kInt16));
-  if (numel == 0 || num_groups_coarse == 0) {
-    ew_c.zero_();
+  if (numel == 0) {
+    at::Tensor ew_c = at::zeros({num_groups_coarse}, w_buf.options().dtype(torch::kInt16));
     w_buf.unsafeGetTensorImpl()->bump_version();
     return {ew_c, 0, 0, 0.0};
   }
+  TORCH_CHECK(num_groups_coarse >= 1,
+              "bf16_pack_groups_inplace_auto: num_groups_coarse must be >= 1 for non-empty tensor");
   TORCH_CHECK(numel % num_groups_coarse == 0 &&
               (num_groups_fine == 0 || numel % num_groups_fine == 0));
+  at::Tensor ew_c = at::empty({num_groups_coarse}, w_buf.options().dtype(torch::kInt16));
 
   __nv_bfloat16* x_ptr = reinterpret_cast<__nv_bfloat16*>(w_buf.data_ptr());
   // Zero-init so upper 32-bit halves of uint32_t slots [1],[2] are defined for initcheck.
