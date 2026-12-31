@@ -617,3 +617,23 @@ def test_r3_bf16_qkv_clone_and_mlp_guard_order_cpu(monkeypatch) -> None:
         is None
     )
     assert called == []
+
+
+def test_ops_available_reload_clears_cached_moe_bf16_op(monkeypatch) -> None:
+    """P2-3: Reloading ops.available() must clear _c_moe_decode_bf16_packed."""
+    from vllm.attpatt_v100 import ops as v100_ops
+
+    # Default reload path
+    sentinel = object()
+    monkeypatch.setattr(v100_ops, "_c_moe_decode_bf16_packed", sentinel)
+    monkeypatch.setattr(v100_ops, "_loaded", None)
+    monkeypatch.delenv("ATTPATT_V100_OPS_SO", raising=False)
+    v100_ops.available()
+    assert v100_ops._c_moe_decode_bf16_packed is None
+
+    # ATTPATT_V100_OPS_SO override reload path
+    monkeypatch.setattr(v100_ops, "_c_moe_decode_bf16_packed", sentinel)
+    monkeypatch.setattr(v100_ops, "_loaded", None)
+    monkeypatch.setenv("ATTPATT_V100_OPS_SO", "/nonexistent/libattpatt_v100_ops.so")
+    assert v100_ops.available() is False
+    assert v100_ops._c_moe_decode_bf16_packed is None

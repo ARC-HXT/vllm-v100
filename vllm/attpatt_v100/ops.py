@@ -274,9 +274,11 @@ def _log(msg: str) -> None:
 
 def available() -> bool:
     """Try loading precompiled V100 ops extension (or ATTPATT_V100_OPS_SO); idempotent."""
-    global _loaded
+    global _loaded, _c_moe_decode_bf16_packed, _has_moe_decode_bf16
     if _loaded is not None:
         return _loaded
+    _c_moe_decode_bf16_packed = None
+    _has_moe_decode_bf16 = None
     override = os.environ.get("ATTPATT_V100_OPS_SO")
     if override:
         try:
@@ -829,7 +831,6 @@ def moe_decode_bf16(
     mt = num_tokens * topk
     need_inter = mt * n_inter
     need_cache3 = mt * k
-    compiling = torch.compiler.is_compiling()
 
     # Regime 1 reads inter and writes out concurrently in w2_sum and never touches
     # cache3. Redirect aliased workspace13 -> workspace2 (cache3) when possible.
@@ -842,7 +843,7 @@ def moe_decode_bf16(
             cache3 is not None
             and cache3.dtype == torch.bfloat16
             and cache3.is_contiguous()
-            and (compiling or (cache3.data_ptr() & 15) == 0)
+            and (cache3.data_ptr() & 15) == 0
             and cache3.numel() >= need_inter
             and cache3.untyped_storage().data_ptr() != out_stor
         ):
@@ -855,7 +856,7 @@ def moe_decode_bf16(
         or inter.numel() < need_inter
         or inter.dtype != torch.bfloat16
         or not inter.is_contiguous()
-        or (not compiling and (inter.data_ptr() & 15) != 0)
+        or (inter.data_ptr() & 15) != 0
     ):
         inter = torch.empty((mt, n_inter), dtype=torch.bfloat16, device=dev)
     elif inter.shape != (mt, n_inter):
@@ -876,7 +877,7 @@ def moe_decode_bf16(
             or cache3.numel() < need_cache3
             or cache3.dtype != torch.bfloat16
             or not cache3.is_contiguous()
-            or (not compiling and (cache3.data_ptr() & 15) != 0)
+            or (cache3.data_ptr() & 15) != 0
             or cache3.untyped_storage().data_ptr() == out_stor
             or cache3.untyped_storage().data_ptr() == inter_stor
         ):

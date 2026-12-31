@@ -133,18 +133,27 @@ __device__ __forceinline__ void moe_st_cs_h2(half2* p, half2 v) {
   asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(p), "r"(u) : "memory");
 }
 
-__device__ __forceinline__ uint32_t moe_f32x2_to_bf16x2_rn(float a, float b) {
-  const uint32_t ua = __float_as_uint(a);
-  const uint32_t ub = __float_as_uint(b);
-  const uint32_t ra = ua + 0x7FFFu + ((ua >> 16) & 1u);
-  const uint32_t rb = ub + 0x7FFFu + ((ub >> 16) & 1u);
-  const uint32_t ha = (a == a) ? ra : 0x7FC00000u;
-  const uint32_t hb = (b == b) ? rb : 0x7FC00000u;
-  return __byte_perm(ha, hb, 0x7632u);
-}
-
 __device__ __forceinline__ void moe_st_cs_b2(__nv_bfloat162* p, uint32_t u) {
   asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(p), "r"(u) : "memory");
+}
+
+__device__ __forceinline__ float moe_scale_mul_tw_exact(float acc, int exp, float tw) {
+  if (tw == 0.0f) return acc * tw;
+  if (volta_bf16::core::is_finite_f32(tw)) {
+    const int e_tw = volta_bf16::core::frexp_exp_pos_finite(fabsf(tw));
+    const float m_tw = volta_bf16::core::bf16_ldexp_3step(tw, -e_tw);
+    return volta_bf16::core::bf16_ldexp_3step(acc * m_tw, exp + e_tw);
+  }
+  return volta_bf16::core::bf16_ldexp_3step(acc, exp) * tw;
+}
+
+__device__ __forceinline__ float moe_scale_mul_tw(float acc, int exp, float tw) {
+  const uint32_t tb = __float_as_uint(tw) & 0x7F800000u;
+  if (static_cast<uint32_t>(exp + 60) <= 120u &&
+      (tw == 0.0f || (tb >= (67u << 23) && tb <= (187u << 23)))) {
+    return acc * (tw * volta_bf16::core::bf16_pow2_f32(exp));
+  }
+  return moe_scale_mul_tw_exact(acc, exp, tw);
 }
 
 __device__ __forceinline__ float moe_silu_mul(float g, float u) {
@@ -173,25 +182,25 @@ __device__ __forceinline__ float moe_dot8(const uint4& a, const uint4& b) {
 }
 
 template <bool IS_BF16>
-__device__ __forceinline__ void moe_store_elem(void* base, int64_t idx, float v) {
+__device__ __forceinline__ uint16_t moe_float_to_u16(float v) {
   if constexpr (IS_BF16) {
-    reinterpret_cast<__nv_bfloat16*>(base)[idx] = __float2bfloat16_rn(v);
+    return static_cast<uint16_t>(
+        volta_bf16::core::f32x2_to_bf16x2_rn(v, 0.0f) & 0xFFFFu);
   } else {
-    reinterpret_cast<half*>(base)[idx] = __float2half(v);
+    uint16_t u;
+    const half h = __float2half(v);
+    std::memcpy(&u, &h, sizeof(u));
+    return u;
   }
 }
 
 template <bool IS_BF16>
-__device__ __forceinline__ uint16_t moe_float_to_u16(float v) {
-  uint16_t u;
+__device__ __forceinline__ void moe_store_elem(void* base, int64_t idx, float v) {
   if constexpr (IS_BF16) {
-    const __nv_bfloat16 b = __float2bfloat16_rn(v);
-    std::memcpy(&u, &b, sizeof(u));
+    reinterpret_cast<uint16_t*>(base)[idx] = moe_float_to_u16<true>(v);
   } else {
-    const half h = __float2half(v);
-    std::memcpy(&u, &h, sizeof(u));
+    reinterpret_cast<half*>(base)[idx] = __float2half(v);
   }
-  return u;
 }
 
 template <bool IS_BF16>
@@ -199,165 +208,11 @@ __device__ __forceinline__ void moe_st_cs_pair(void* base, int64_t elem_off, flo
   if constexpr (IS_BF16) {
     moe_st_cs_b2(
         reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(base) + elem_off),
-        moe_f32x2_to_bf16x2_rn(v0, v1));
+        volta_bf16::core::f32x2_to_bf16x2_rn(v0, v1));
   } else {
     moe_st_cs_h2(
         reinterpret_cast<half2*>(reinterpret_cast<half*>(base) + elem_off),
         __floats2half2_rn(v0, v1));
-  }
-}
-
-// Fast 1-pass activation quantization for x[M, K] (K <= 4096, 16B aligned).
-// Reuses volta_bf16::core numerical primitives directly while avoiding 2-pass global reads.
-template <int THREADS, int CACHE_VECS>
-__global__ void __launch_bounds__(THREADS) moe_quantize_x_1pass_kernel(
-    const uint4* __restrict__ x,
-    uint4* __restrict__ y,
-    int16_t* __restrict__ ex_out,
-    int32_t M,
-    int32_t K8) {
-  const int32_t row = blockIdx.x;
-  if (row >= M) return;
-  const uint4* xr = x + static_cast<int64_t>(row) * K8;
-  uint4* yr = y + static_cast<int64_t>(row) * K8;
-  const int tid = threadIdx.x;
-
-  uint4 r[CACHE_VECS];
-  float amax = 0.0f;
-#pragma unroll
-  for (int c = 0; c < CACHE_VECS; ++c) {
-    const int idx = tid + c * THREADS;
-    if (idx < K8) {
-      r[c] = __ldg(xr + idx);
-      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].x);
-      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].y);
-      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].z);
-      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].w);
-    }
-  }
-
-  amax = volta_bf16::core::warp_max_f32(amax);
-  if constexpr (THREADS > 32) {
-    constexpr int NWARPS = THREADS / 32;
-    __shared__ float smem[NWARPS];
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    if (lane == 0) smem[warp] = amax;
-    __syncthreads();
-    if (warp == 0) {
-      float v = (lane < NWARPS) ? smem[lane] : 0.0f;
-#pragma unroll
-      for (int off = NWARPS >> 1; off > 0; off >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
-      }
-      if (lane == 0) smem[0] = v;
-    }
-    __syncthreads();
-    amax = smem[0];
-  }
-
-  const int e_inv = volta_bf16::core::compute_scale_exp(
-      amax, volta_bf16::core::kDefaultTargetExp);
-  if (tid == 0) {
-    ex_out[row] = static_cast<int16_t>(e_inv);
-  }
-  const int shift = -e_inv;
-  const bool fast_s = static_cast<uint32_t>(shift + 126) <= 252u;
-  const float s_fast = fast_s ? volta_bf16::core::bf16_pow2_f32(shift) : 1.0f;
-
-#pragma unroll
-  for (int c = 0; c < CACHE_VECS; ++c) {
-    const int idx = tid + c * THREADS;
-    if (idx < K8) {
-      if (fast_s) {
-        yr[idx] = volta_bf16::core::bf16_u4_scale_single_mul(r[c], s_fast);
-      } else {
-        uint4 out_v;
-        out_v.x = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].x, shift);
-        out_v.y = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].y, shift);
-        out_v.z = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].z, shift);
-        out_v.w = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].w, shift);
-        yr[idx] = out_v;
-      }
-    }
-  }
-}
-
-__device__ __forceinline__ float moe_fast_ldexp_bf16(float v, int e) {
-  if (static_cast<uint32_t>(e + 126) <= 252u) {
-    return v * volta_bf16::core::bf16_pow2_f32(e);
-  }
-  return bf16_ldexp_3step(v, e);
-}
-
-// Fast subwarp/warp Stage 1.5 in-place BF16 -> FP16 quantization for N <= 1024.
-// Reuses volta_bf16::core numerical primitives directly while packing 8-16 rows
-// per 256-thread CTA (zero __syncthreads(), zero SMEM, Volta ITS-safe mask).
-template <int SUBWARP, int VECS_PER_LANE>
-__global__ void __launch_bounds__(256) moe_quantize_inter_subwarp_kernel(
-    uint4* __restrict__ buf,
-    int16_t* __restrict__ e_inv_out,
-    int64_t max_rows,
-    int32_t N8,
-    const int32_t* __restrict__ active_rows_ptr) {
-  static_assert(SUBWARP == 16 || SUBWARP == 32);
-  constexpr int ROWS_PER_CTA = 256 / SUBWARP;
-  const int sub_id = threadIdx.x / SUBWARP;
-  const int slane = threadIdx.x & (SUBWARP - 1);
-  const int64_t row = static_cast<int64_t>(blockIdx.x) * ROWS_PER_CTA + sub_id;
-  if (row >= max_rows) return;
-  if (active_rows_ptr != nullptr &&
-      row >= static_cast<int64_t>(__ldg(active_rows_ptr))) {
-    return;
-  }
-
-  uint4* row_ptr = buf + row * static_cast<int64_t>(N8);
-  uint4 r[VECS_PER_LANE];
-  float amax = 0.0f;
-#pragma unroll
-  for (int c = 0; c < VECS_PER_LANE; ++c) {
-    const int idx = slane + c * SUBWARP;
-    if (idx < N8) {
-      r[c] = row_ptr[idx];
-      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].x);
-      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].y);
-      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].z);
-      amax = volta_bf16::core::fmax_finite_bf16x2(amax, r[c].w);
-    }
-  }
-
-  const uint32_t mask = (SUBWARP == 16)
-                            ? ((sub_id & 1) ? 0xFFFF0000u : 0x0000FFFFu)
-                            : 0xFFFFFFFFu;
-#pragma unroll
-  for (int off = SUBWARP >> 1; off > 0; off >>= 1) {
-    amax = fmaxf(amax, __shfl_xor_sync(mask, amax, off, SUBWARP));
-  }
-
-  const int e_inv = volta_bf16::core::compute_scale_exp(
-      amax, volta_bf16::core::kDefaultTargetExp);
-  if (slane == 0) {
-    e_inv_out[row] = static_cast<int16_t>(e_inv);
-  }
-  const int shift = -e_inv;
-  const bool fast_s = static_cast<uint32_t>(shift + 126) <= 252u;
-  const float s_fast = fast_s ? volta_bf16::core::bf16_pow2_f32(shift) : 1.0f;
-
-#pragma unroll
-  for (int c = 0; c < VECS_PER_LANE; ++c) {
-    const int idx = slane + c * SUBWARP;
-    if (idx < N8) {
-      if (fast_s) {
-        row_ptr[idx] = volta_bf16::core::bf16_u4_scale_single_mul(r[c], s_fast);
-      } else {
-        uint4 out_v;
-        out_v.x = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].x, shift);
-        out_v.y = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].y, shift);
-        out_v.z = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].z, shift);
-        out_v.w = volta_bf16::core::bf16x2_ldexp_to_half2_bits(r[c].w, shift);
-        row_ptr[idx] = out_v;
-      }
-    }
   }
 }
 
@@ -459,8 +314,8 @@ __global__ void __launch_bounds__(128, 8) moe_smallm_w1_silu_kernel(
       const int ew_g = moe_load_ew(ew1_rows, ew1_exp, e, 2LL * N, nr);
       const int ew_u =
           (ew1_rows != nullptr) ? moe_load_ew(ew1_rows, ew1_exp, e, 2LL * N, nr + N) : ew_g;
-      g = moe_fast_ldexp_bf16(g, ew_g);
-      u = moe_fast_ldexp_bf16(u, ew_u);
+      g = volta_bf16::core::fast_ldexp_bf16(g, ew_g);
+      u = volta_bf16::core::fast_ldexp_bf16(u, ew_u);
     }
     moe_store_elem<IS_BF16>(
         inter_v, static_cast<int64_t>(pair) * N + nr, moe_act_mul<ACT_TYPE>(g, u));
@@ -500,7 +355,7 @@ __global__ void __launch_bounds__(128, 8) moe_smallm_w2_sum_kernel(
     if constexpr (IS_BF16) {
       dot = halfwarp_reduce_sum_masked(dot, half_id);
       if (hlane == 0) {
-        acc = fmaf(tw, moe_fast_ldexp_bf16(dot, moe_load_ew(ew2_rows, ew2_exp, e, K, kr)), acc);
+        acc += moe_scale_mul_tw(dot, moe_load_ew(ew2_rows, ew2_exp, e, K, kr), tw);
       }
     } else {
       acc = fmaf(tw, dot, acc);
@@ -1002,8 +857,8 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, 4) moe_w1_silu_nosync_kernel(
         if (lane == 0) {
           if constexpr (IS_BF16) {
             const int ex_m = static_cast<int>(__ldg(ex + toks[m]));
-            g = moe_fast_ldexp_bf16(g, ex_m + ew_g);
-            u = moe_fast_ldexp_bf16(u, ex_m + ew_u);
+            g = volta_bf16::core::fast_ldexp_bf16(g, ex_m + ew_g);
+            u = volta_bf16::core::fast_ldexp_bf16(u, ex_m + ew_u);
           }
           moe_store_elem<IS_BF16>(
               inter_v, static_cast<int64_t>(p_start + c0 + m) * N + nr,
@@ -1122,8 +977,9 @@ __global__ void __launch_bounds__(NHW * 16, 6) moe_w2_coalesced_kernel(
         if (m < cur_tc) {
           const float val = halfwarp_reduce_sum(acc[r][m]);
           if (hlane == 0) {
-            const float v =
-                (IS_BF16 ? moe_fast_ldexp_bf16(val, ei_m[m] + ew2_r[r]) : val) * tws[m];
+            const float v = IS_BF16
+                ? moe_scale_mul_tw(val, ei_m[m] + ew2_r[r], tws[m])
+                : (val * tws[m]);
             s_out[m][local_k] = moe_float_to_u16<IS_BF16>(v);
           }
         }
@@ -1324,19 +1180,19 @@ __global__ void __launch_bounds__(256, 2) moe_v6_w13_small_bk128_kernel(
       moe_st_cs_pair<IS_BF16>(
           inter_v, off,
           moe_act_mul<ACT_TYPE>(
-              IS_BF16 ? moe_fast_ldexp_bf16(acc_g[g0], ex_r + ewg0) : acc_g[g0],
-              IS_BF16 ? moe_fast_ldexp_bf16(acc_u[g0], ex_r + ewu0) : acc_u[g0]),
+              IS_BF16 ? volta_bf16::core::fast_ldexp_bf16(acc_g[g0], ex_r + ewg0) : acc_g[g0],
+              IS_BF16 ? volta_bf16::core::fast_ldexp_bf16(acc_u[g0], ex_r + ewu0) : acc_u[g0]),
           moe_act_mul<ACT_TYPE>(
-              IS_BF16 ? moe_fast_ldexp_bf16(acc_g[g1], ex_r + ewg1) : acc_g[g1],
-              IS_BF16 ? moe_fast_ldexp_bf16(acc_u[g1], ex_r + ewu1) : acc_u[g1]));
+              IS_BF16 ? volta_bf16::core::fast_ldexp_bf16(acc_g[g1], ex_r + ewg1) : acc_g[g1],
+              IS_BF16 ? volta_bf16::core::fast_ldexp_bf16(acc_u[g1], ex_r + ewu1) : acc_u[g1]));
       moe_st_cs_pair<IS_BF16>(
           inter_v, off + 4,
           moe_act_mul<ACT_TYPE>(
-              IS_BF16 ? moe_fast_ldexp_bf16(acc_g[g4], ex_r + ewg4) : acc_g[g4],
-              IS_BF16 ? moe_fast_ldexp_bf16(acc_u[g4], ex_r + ewu4) : acc_u[g4]),
+              IS_BF16 ? volta_bf16::core::fast_ldexp_bf16(acc_g[g4], ex_r + ewg4) : acc_g[g4],
+              IS_BF16 ? volta_bf16::core::fast_ldexp_bf16(acc_u[g4], ex_r + ewu4) : acc_u[g4]),
           moe_act_mul<ACT_TYPE>(
-              IS_BF16 ? moe_fast_ldexp_bf16(acc_g[g5], ex_r + ewg5) : acc_g[g5],
-              IS_BF16 ? moe_fast_ldexp_bf16(acc_u[g5], ex_r + ewu5) : acc_u[g5]));
+              IS_BF16 ? volta_bf16::core::fast_ldexp_bf16(acc_g[g5], ex_r + ewg5) : acc_g[g5],
+              IS_BF16 ? volta_bf16::core::fast_ldexp_bf16(acc_u[g5], ex_r + ewu5) : acc_u[g5]));
     };
     const int rr0 = wm * 16 + r_d;
     store_row(rr0, 0, 1, 4, 5);
@@ -1398,11 +1254,43 @@ __global__ void __launch_bounds__(256, 2) moe_v6_w2_small_bk128_kernel(
   __shared__ __align__(16) uint4 s_B[BN_OUT][16];
   __shared__ int32_t s_pair[BM];
   __shared__ float s_tw[BM];
+  __shared__ float s_tw_eff[BM];
+  __shared__ int16_t s_ei[BM];
+  __shared__ int32_t s_fast_pe;
 
-  if (tid < tc) {
-    const int32_t p = __ldg(sorted_pairs + p_start + tid);
-    s_pair[tid] = p;
-    s_tw[tid] = __ldg(topk_weights + p);
+  if constexpr (!IS_BF16) {
+    if (tid < tc) {
+      const int32_t p = __ldg(sorted_pairs + p_start + tid);
+      s_pair[tid] = p;
+      s_tw[tid] = __ldg(topk_weights + p);
+    }
+  } else {
+    if (warp == 0) {
+      const bool is_pe = (ew2_rows == nullptr);
+      const int ew_e = is_pe ? static_cast<int>(__ldg(ew2_exp + e)) : 0;
+      bool ok = is_pe;
+      if (lane < tc) {
+        const int32_t p = __ldg(sorted_pairs + p_start + lane);
+        const float tw_v = __ldg(topk_weights + p);
+        const int ei_v = static_cast<int>(__ldg(ei + p_start + lane));
+        s_pair[lane] = p;
+        s_tw[lane] = tw_v;
+        s_ei[lane] = static_cast<int16_t>(ei_v);
+        if (is_pe) {
+          const int exp_tot = ei_v + ew_e;
+          const float tw_s = bf16_ldexp_3step(tw_v, exp_tot);
+          s_tw_eff[lane] = tw_s;
+          const uint32_t tb = __float_as_uint(tw_s) & 0x7F800000u;
+          if (tw_v != 0.0f &&
+              (static_cast<uint32_t>(exp_tot + 250) > 500u ||
+               tb == 0u || tb == 0x7F800000u)) {
+            ok = false;
+          }
+        }
+      }
+      const int fast_pe = __all_sync(0xFFFFFFFFu, ok) ? 1 : 0;
+      if (lane == 0) s_fast_pe = fast_pe;
+    }
   }
   __syncthreads();
 
@@ -1472,64 +1360,85 @@ __global__ void __launch_bounds__(256, 2) moe_v6_w2_small_bk128_kernel(
     }
   }
 
-  // Reuse dead s_A for s_ei[BM] (0 extra static SMEM!).
-  int16_t* s_ei = nullptr;
-  if constexpr (IS_BF16) {
-    __syncthreads();
-    s_ei = reinterpret_cast<int16_t*>(&s_A[0][0]);
-    if (tid < tc) {
-      s_ei[tid] = __ldg(ei + p_start + tid);
-    }
-    __syncthreads();
-  }
-
   if (!warp_active) return;
   const int rr0 = wm * 16 + r_d;
   const int rr1 = rr0 + 2;
   const bool ok0 = (rr0 < tc);
   const bool ok1 = (rr1 < tc);
-  const float tw0 = ok0 ? s_tw[rr0] : 0.0f;
-  const float tw1 = ok1 ? s_tw[rr1] : 0.0f;
-  const int ei0 = (IS_BF16 && ok0) ? static_cast<int>(s_ei[rr0]) : 0;
-  const int ei1 = (IS_BF16 && ok1) ? static_cast<int>(s_ei[rr1]) : 0;
   const int64_t off0 = ok0 ? static_cast<int64_t>(s_pair[rr0]) * K : 0;
   const int64_t off1 = ok1 ? static_cast<int64_t>(s_pair[rr1]) * K : 0;
 
+  if constexpr (!IS_BF16) {
+    const float tw0 = ok0 ? s_tw[rr0] : 0.0f;
+    const float tw1 = ok1 ? s_tw[rr1] : 0.0f;
 #pragma unroll
-  for (int j = 0; j < RN; ++j) {
-    const int cc = k0 + (wn * RN + j) * 16 + c_d;
-    if (cc + 5 < K) {
-      int ew0 = 0, ew1 = 0, ew4 = 0, ew5 = 0;
-      if constexpr (IS_BF16) {
-        if (ew2_rows != nullptr) {
-          const int16_t* ewp = ew2_rows + static_cast<int64_t>(e) * K + cc;
-          ew0 = __ldg(ewp);     ew1 = __ldg(ewp + 1);
-          ew4 = __ldg(ewp + 4); ew5 = __ldg(ewp + 5);
-        } else {
-          ew0 = ew1 = ew4 = ew5 = static_cast<int>(__ldg(ew2_exp + e));
+    for (int j = 0; j < RN; ++j) {
+      const int cc = k0 + (wn * RN + j) * 16 + c_d;
+      if (cc + 5 < K) {
+        if (ok0) {
+          moe_st_cs_pair<false>(cache3_v, off0 + cc, acc[j][0] * tw0, acc[j][1] * tw0);
+          moe_st_cs_pair<false>(cache3_v, off0 + cc + 4, acc[j][4] * tw0, acc[j][5] * tw0);
+        }
+        if (ok1) {
+          moe_st_cs_pair<false>(cache3_v, off1 + cc, acc[j][2] * tw1, acc[j][3] * tw1);
+          moe_st_cs_pair<false>(cache3_v, off1 + cc + 4, acc[j][6] * tw1, acc[j][7] * tw1);
         }
       }
-      if (ok0) {
-        moe_st_cs_pair<IS_BF16>(
-            cache3_v, off0 + cc,
-            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][0], ei0 + ew0) : acc[j][0]) * tw0,
-            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][1], ei0 + ew1) : acc[j][1]) * tw0);
-        moe_st_cs_pair<IS_BF16>(
-            cache3_v, off0 + cc + 4,
-            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][4], ei0 + ew4) : acc[j][4]) * tw0,
-            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][5], ei0 + ew5) : acc[j][5]) * tw0);
-      }
-      if (ok1) {
-        moe_st_cs_pair<IS_BF16>(
-            cache3_v, off1 + cc,
-            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][2], ei1 + ew0) : acc[j][2]) * tw1,
-            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][3], ei1 + ew1) : acc[j][3]) * tw1);
-        moe_st_cs_pair<IS_BF16>(
-            cache3_v, off1 + cc + 4,
-            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][6], ei1 + ew4) : acc[j][6]) * tw1,
-            (IS_BF16 ? moe_fast_ldexp_bf16(acc[j][7], ei1 + ew5) : acc[j][7]) * tw1);
+    }
+  } else if (s_fast_pe != 0) {
+    const float tw0 = ok0 ? s_tw_eff[rr0] : 0.0f;
+    const float tw1 = ok1 ? s_tw_eff[rr1] : 0.0f;
+#pragma unroll
+    for (int j = 0; j < RN; ++j) {
+      const int cc = k0 + (wn * RN + j) * 16 + c_d;
+      if (cc + 5 < K) {
+        if (ok0) {
+          moe_st_cs_pair<true>(cache3_v, off0 + cc, acc[j][0] * tw0, acc[j][1] * tw0);
+          moe_st_cs_pair<true>(cache3_v, off0 + cc + 4, acc[j][4] * tw0, acc[j][5] * tw0);
+        }
+        if (ok1) {
+          moe_st_cs_pair<true>(cache3_v, off1 + cc, acc[j][2] * tw1, acc[j][3] * tw1);
+          moe_st_cs_pair<true>(cache3_v, off1 + cc + 4, acc[j][6] * tw1, acc[j][7] * tw1);
+        }
       }
     }
+  } else {
+    auto store_exact_sm_row = [&](int rr, int64_t off_row, int a0, int a1, int a4, int a5) {
+      const float tw = s_tw[rr];
+      const int ei_r = static_cast<int>(s_ei[rr]);
+      const bool tw_zero = (tw == 0.0f);
+      const bool tw_fin = !tw_zero && volta_bf16::core::is_finite_f32(tw);
+      const int e_tw = tw_fin ? volta_bf16::core::frexp_exp_pos_finite(fabsf(tw)) : 0;
+      const float m_row = tw_zero ? tw : (tw_fin ? bf16_ldexp_3step(tw, -e_tw) : 1.0f);
+      const int e_base = tw_zero ? 0 : (ei_r + e_tw);
+      const int ew_mask = tw_zero ? 0 : -1;
+      const float post_mul = (tw_zero || tw_fin) ? 1.0f : tw;
+      auto scale_one = [&](float v, int ew) -> float {
+        return bf16_ldexp_3step(v * m_row, e_base + (ew & ew_mask)) * post_mul;
+      };
+#pragma unroll
+      for (int j = 0; j < RN; ++j) {
+        const int cc = k0 + (wn * RN + j) * 16 + c_d;
+        if (cc + 5 < K) {
+          int ew0, ew1, ew4, ew5;
+          if (ew2_rows != nullptr) {
+            const int16_t* ewp = ew2_rows + static_cast<int64_t>(e) * K + cc;
+            ew0 = __ldg(ewp);     ew1 = __ldg(ewp + 1);
+            ew4 = __ldg(ewp + 4); ew5 = __ldg(ewp + 5);
+          } else {
+            ew0 = ew1 = ew4 = ew5 = static_cast<int>(__ldg(ew2_exp + e));
+          }
+          moe_st_cs_pair<true>(
+              cache3_v, off_row + cc,
+              scale_one(acc[j][a0], ew0), scale_one(acc[j][a1], ew1));
+          moe_st_cs_pair<true>(
+              cache3_v, off_row + cc + 4,
+              scale_one(acc[j][a4], ew4), scale_one(acc[j][a5], ew5));
+        }
+      }
+    };
+    if (ok0) store_exact_sm_row(rr0, off0, 0, 1, 4, 5);
+    if (ok1) store_exact_sm_row(rr1, off1, 2, 3, 6, 7);
   }
 }
 
@@ -1947,9 +1856,9 @@ __global__ void __launch_bounds__(256, 1) moe_v6_w2_big_kernel(
         const float tw_s = bf16_ldexp_3step(tw_v, ei_v);
         s_tw_eff_i[tid] = tw_s;
         const uint32_t tb = __float_as_uint(tw_s) & 0x7F800000u;
-        if (static_cast<uint32_t>(ei_v + 60) > 120u) {
-          ok = false;
-        } else if (tw_v != 0.0f && (tb < (67u << 23) || tb > (187u << 23))) {
+        if (tw_v != 0.0f &&
+            (static_cast<uint32_t>(ei_v + 60) > 120u ||
+             tb < (67u << 23) || tb > (187u << 23))) {
           ok = false;
         }
       }
@@ -2129,31 +2038,41 @@ __global__ void __launch_bounds__(256, 1) moe_v6_w2_big_kernel(
       }
     } else {
 #pragma unroll
-      for (int j = 0; j < RN; ++j) {
-        const int lc = (wn * RN + j) * 16 + c_d;
-        const int cc = k0 + lc;
-        if (cc + 5 < K) {
+      for (int i = 0; i < RM; ++i) {
+        auto store_exact_row = [&](int rr, int a0, int a1, int a4, int a5) {
+          if (rr >= tc) return;
+          const float tw = s_tw[rr];
+          const int ei_r = static_cast<int>(s_ei[rr]);
+          const int64_t row_off = static_cast<int64_t>(s_pair[rr]) * K;
+          const bool tw_zero = (tw == 0.0f);
+          const bool tw_fin = !tw_zero && volta_bf16::core::is_finite_f32(tw);
+          const int e_tw = tw_fin ? volta_bf16::core::frexp_exp_pos_finite(fabsf(tw)) : 0;
+          const float m_row = tw_zero ? tw : (tw_fin ? bf16_ldexp_3step(tw, -e_tw) : 1.0f);
+          const int e_base = tw_zero ? 0 : (ei_r + e_tw);
+          const int ew_mask = tw_zero ? 0 : -1;
+          const float post_mul = (tw_zero || tw_fin) ? 1.0f : tw;
+          auto scale_one = [&](float v, int ew) -> float {
+            return bf16_ldexp_3step(v * m_row, e_base + (ew & ew_mask)) * post_mul;
+          };
 #pragma unroll
-          for (int i = 0; i < RM; ++i) {
-            auto store_row = [&](int rr, int a0, int a1, int a4, int a5) {
-              if (rr >= tc) return;
-              const float tw = s_tw[rr];
-              const int ei_r = static_cast<int>(s_ei[rr]);
-              const int64_t off = static_cast<int64_t>(s_pair[rr]) * K + cc;
+          for (int j = 0; j < RN; ++j) {
+            const int lc = (wn * RN + j) * 16 + c_d;
+            const int cc = k0 + lc;
+            if (cc + 5 < K) {
               moe_st_cs_pair<true>(
-                  cache3_v, off,
-                  bf16_ldexp_3step(acc[i][j][a0], ei_r + static_cast<int>(s_ew2[lc])) * tw,
-                  bf16_ldexp_3step(acc[i][j][a1], ei_r + static_cast<int>(s_ew2[lc + 1])) * tw);
+                  cache3_v, row_off + cc,
+                  scale_one(acc[i][j][a0], static_cast<int>(s_ew2[lc])),
+                  scale_one(acc[i][j][a1], static_cast<int>(s_ew2[lc + 1])));
               moe_st_cs_pair<true>(
-                  cache3_v, off + 4,
-                  bf16_ldexp_3step(acc[i][j][a4], ei_r + static_cast<int>(s_ew2[lc + 4])) * tw,
-                  bf16_ldexp_3step(acc[i][j][a5], ei_r + static_cast<int>(s_ew2[lc + 5])) * tw);
-            };
-            const int rr0 = (wm * RM + i) * 16 + r_d;
-            store_row(rr0, 0, 1, 4, 5);
-            store_row(rr0 + 2, 2, 3, 6, 7);
+                  cache3_v, row_off + cc + 4,
+                  scale_one(acc[i][j][a4], static_cast<int>(s_ew2[lc + 4])),
+                  scale_one(acc[i][j][a5], static_cast<int>(s_ew2[lc + 5])));
+            }
           }
-        }
+        };
+        const int rr0 = (wm * RM + i) * 16 + r_d;
+        store_exact_row(rr0, 0, 1, 4, 5);
+        store_exact_row(rr0 + 2, 2, 3, 6, 7);
       }
     }
   }
@@ -2188,12 +2107,10 @@ template <bool IS_BF16>
 __device__ __forceinline__ uint4 moe_sum_pack_u4(const float (&acc)[8]) {
   uint4 res;
   if constexpr (IS_BF16) {
-    uint32_t* dst = reinterpret_cast<uint32_t*>(&res);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[2 * i], acc[2 * i + 1]);
-      std::memcpy(dst + i, &b2, sizeof(uint32_t));
-    }
+    res.x = volta_bf16::core::f32x2_to_bf16x2_rn(acc[0], acc[1]);
+    res.y = volta_bf16::core::f32x2_to_bf16x2_rn(acc[2], acc[3]);
+    res.z = volta_bf16::core::f32x2_to_bf16x2_rn(acc[4], acc[5]);
+    res.w = volta_bf16::core::f32x2_to_bf16x2_rn(acc[6], acc[7]);
   } else {
     half2* hr = reinterpret_cast<half2*>(&res);
 #pragma unroll
@@ -2211,13 +2128,13 @@ __global__ void __launch_bounds__(256) moe_sum_vec8_dense_kernel(
     int32_t M,
     int32_t topk,
     int32_t K) {
-  const int k_vecs = K >> 3;
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  const int total = M * k_vecs;
+  const uint32_t k_vecs = static_cast<uint32_t>(K >> 3);
+  const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t total = static_cast<uint32_t>(M) * k_vecs;
   if (idx >= total) return;
 
-  const int m = idx / k_vecs;
-  const int kv = idx - m * k_vecs;
+  const uint32_t m = idx / k_vecs;
+  const uint32_t kv = idx - m * k_vecs;
 
   float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   const uint4* base =
@@ -2414,6 +2331,10 @@ MoeCommonArgs moe_validate_common(
   return a;
 }
 
+static inline unsigned int moe_ceil_div_u32(int64_t a, int64_t b) {
+  return static_cast<unsigned int>((a + b - 1) / b);
+}
+
 template <bool IS_BF16, int ACT_TYPE>
 void dispatch_moe_impl(
     const void* x_orig_ptr,
@@ -2436,12 +2357,13 @@ void dispatch_moe_impl(
     const MoeCommonArgs& a,
     int dev_idx,
     cudaStream_t stream) {
+  const int64_t total_pairs_i64 = static_cast<int64_t>(a.M) * a.topk;
   if (a.regime1) {
-    dim3 g1((a.N + 1) / 2, a.M * a.topk);
+    dim3 g1(moe_ceil_div_u32(a.N, 2), static_cast<unsigned int>(total_pairs_i64));
     moe_smallm_w1_silu_kernel<IS_BF16, ACT_TYPE><<<g1, 128, 0, stream>>>(
         x_orig_ptr, w1_ptr, ew1_exp_ptr, ew1_rows_ptr, inter_ptr,
         ids_ptr, a.emap_ptr, a.N, a.K, a.topk, a.E_global, a.E_local);
-    dim3 g2((a.K + 3) / 4, a.M);
+    dim3 g2(moe_ceil_div_u32(a.K, 4), static_cast<unsigned int>(a.M));
     if (a.has_emap) {
       moe_smallm_w2_sum_kernel<true, IS_BF16><<<g2, 128, 0, stream>>>(
           inter_ptr, w2_ptr, ew2_exp_ptr, ew2_rows_ptr, tw_ptr, ids_ptr,
@@ -2457,74 +2379,35 @@ void dispatch_moe_impl(
 
   const half* x_gemm_ptr = reinterpret_cast<const half*>(x_orig_ptr);
   if constexpr (IS_BF16) {
-    const bool x_vec_ok =
-        (reinterpret_cast<uintptr_t>(x_orig_ptr) & 15u) == 0u &&
-        (reinterpret_cast<uintptr_t>(x16_ptr) & 15u) == 0u &&
-        (a.K & 7) == 0 && a.K <= 4096;
-    if (x_vec_ok) {
-      const int32_t k8 = a.K >> 3;
-      if (k8 <= 256) {
-        moe_quantize_x_1pass_kernel<64, 4><<<a.M, 64, 0, stream>>>(
-            reinterpret_cast<const uint4*>(x_orig_ptr),
-            reinterpret_cast<uint4*>(x16_ptr), ex_ptr, a.M, k8);
-      } else {
-        moe_quantize_x_1pass_kernel<128, 4><<<a.M, 128, 0, stream>>>(
-            reinterpret_cast<const uint4*>(x_orig_ptr),
-            reinterpret_cast<uint4*>(x16_ptr), ex_ptr, a.M, k8);
-      }
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-    } else {
-      C10_CUDA_CHECK(volta_bf16::core::quantize_rows(
-          reinterpret_cast<const __nv_bfloat16*>(x_orig_ptr),
-          reinterpret_cast<__half*>(x16_ptr), ex_ptr,
-          a.M, a.K, a.K, 1, a.K, volta_bf16::core::kDefaultTargetExp, stream));
-    }
+    C10_CUDA_CHECK(volta_bf16::core::quantize_rows(
+        reinterpret_cast<const __nv_bfloat16*>(x_orig_ptr),
+        reinterpret_cast<__half*>(x16_ptr), ex_ptr,
+        a.M, a.K, a.K, 1, a.K, volta_bf16::core::kDefaultTargetExp, stream));
     x_gemm_ptr = x16_ptr;
   }
 
-  const int32_t total_pairs = a.M * a.topk;
-  const int32_t avg_tok_per_expert = total_pairs / (a.E_global > 0 ? a.E_global : 1);
+  const int32_t total_pairs = static_cast<int32_t>(total_pairs_i64);
+  const int32_t avg_tok_per_expert =
+      static_cast<int32_t>(total_pairs_i64 / (a.E_global > 0 ? a.E_global : 1));
 
   auto maybe_quantize_inter = [&](const int32_t* total_local_pairs_ptr) {
     if constexpr (IS_BF16) {
-      const bool aligned16 = (reinterpret_cast<uintptr_t>(inter_ptr) & 15u) == 0u;
-      if (aligned16 && a.N <= 1024 && (a.N & 7) == 0) {
-        const int32_t n8 = a.N >> 3;
-        uint4* inter_u4 = reinterpret_cast<uint4*>(inter_ptr);
-        if (n8 <= 16) {
-          moe_quantize_inter_subwarp_kernel<16, 1>
-              <<<(total_pairs + 15) / 16, 256, 0, stream>>>(
-                  inter_u4, ei_ptr, total_pairs, n8, total_local_pairs_ptr);
-        } else if (n8 <= 32) {
-          moe_quantize_inter_subwarp_kernel<32, 1>
-              <<<(total_pairs + 7) / 8, 256, 0, stream>>>(
-                  inter_u4, ei_ptr, total_pairs, n8, total_local_pairs_ptr);
-        } else if (n8 <= 64) {
-          moe_quantize_inter_subwarp_kernel<32, 2>
-              <<<(total_pairs + 7) / 8, 256, 0, stream>>>(
-                  inter_u4, ei_ptr, total_pairs, n8, total_local_pairs_ptr);
-        } else {
-          moe_quantize_inter_subwarp_kernel<32, 4>
-              <<<(total_pairs + 7) / 8, 256, 0, stream>>>(
-                  inter_u4, ei_ptr, total_pairs, n8, total_local_pairs_ptr);
-        }
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-      } else {
-        C10_CUDA_CHECK(volta_bf16::core::quantize_rows_inplace(
-            reinterpret_cast<__nv_bfloat16*>(inter_ptr), ei_ptr,
-            total_pairs, a.N, a.N, total_local_pairs_ptr,
-            volta_bf16::core::kDefaultTargetExp, stream));
-      }
+      C10_CUDA_CHECK(volta_bf16::core::quantize_rows_inplace(
+          reinterpret_cast<__nv_bfloat16*>(inter_ptr), ei_ptr,
+          total_pairs_i64, a.N, a.N, total_local_pairs_ptr,
+          volta_bf16::core::kDefaultTargetExp, stream));
     }
   };
 
   if (a.M <= 32 || (a.M <= 64 && avg_tok_per_expert <= 3)) {
     constexpr int FMA_MAX = 4;
-    const int32_t max_fma = (a.E_local < total_pairs) ? a.E_local : total_pairs;
-    const int32_t sm_b1 = total_pairs / 32 + a.E_local;
-    const int32_t sm_b2 = total_pairs / (FMA_MAX + 1);
-    const int32_t max_sm = ((sm_b1 < sm_b2) ? sm_b1 : sm_b2) + 1;
-    TORCH_CHECK(scratch_numel >= static_cast<int64_t>(8) + 3LL * (max_fma + max_sm) + total_pairs);
+    const int32_t max_fma = static_cast<int32_t>(
+        std::min<int64_t>(a.E_local, total_pairs_i64));
+    const int64_t sm_b1 = total_pairs_i64 / 32 + static_cast<int64_t>(a.E_local);
+    const int64_t sm_b2 = total_pairs_i64 / (FMA_MAX + 1);
+    const int32_t max_sm = static_cast<int32_t>(std::min(sm_b1, sm_b2) + 1);
+    TORCH_CHECK(scratch_numel >=
+                static_cast<int64_t>(8) + 3LL * (max_fma + max_sm) + total_pairs_i64);
 
     int32_t* num_fma_ptr = scratch_ptr;
     int32_t* num_sm_ptr = num_fma_ptr + 1;
@@ -2548,21 +2431,25 @@ void dispatch_moe_impl(
       constexpr int NHW = decltype(tag_small)::value ? 4 : 8;
       constexpr int RPT2 = 2;
       moe_w1_silu_nosync_kernel<TM, NW, IS_BF16, ACT_TYPE>
-          <<<dim3((a.N + NW - 1) / NW, max_fma), NW * WARP_SIZE, 0, stream>>>(
+          <<<dim3(moe_ceil_div_u32(a.N, NW), static_cast<unsigned int>(max_fma)),
+             NW * WARP_SIZE, 0, stream>>>(
               x_gemm_ptr, w1_ptr, ex_ptr, ew1_exp_ptr, ew1_rows_ptr, inter_ptr,
               num_fma_ptr, fma_expert, fma_start, fma_count, sorted_pairs, a.N, a.K, a.topk);
       moe_v6_w13_small_bk128_kernel<IS_BF16, ACT_TYPE>
-          <<<dim3((a.N + 63) / 64, max_sm), 256, 0, stream>>>(
+          <<<dim3(moe_ceil_div_u32(a.N, 64), static_cast<unsigned int>(max_sm)),
+             256, 0, stream>>>(
               x_gemm_ptr, w1_ptr, ex_ptr, ew1_exp_ptr, ew1_rows_ptr, inter_ptr,
               num_sm_ptr, sm_expert, sm_start, sm_count, sorted_pairs, a.N, a.K, a.topk);
       maybe_quantize_inter(total_local_pairs_ptr);
       moe_w2_coalesced_kernel<TM, NHW, RPT2, IS_BF16>
-          <<<dim3((a.K + NHW * RPT2 - 1) / (NHW * RPT2), max_fma), NHW * 16, 0, stream>>>(
+          <<<dim3(moe_ceil_div_u32(a.K, NHW * RPT2), static_cast<unsigned int>(max_fma)),
+             NHW * 16, 0, stream>>>(
               reinterpret_cast<const half*>(inter_ptr), w2_ptr, ei_ptr,
               ew2_exp_ptr, ew2_rows_ptr, tw_ptr, cache3_ptr,
               num_fma_ptr, fma_expert, fma_start, fma_count, sorted_pairs, a.N, a.K);
       moe_v6_w2_small_bk128_kernel<IS_BF16>
-          <<<dim3((a.K + 127) / 128, max_sm), 256, 0, stream>>>(
+          <<<dim3(moe_ceil_div_u32(a.K, 128), static_cast<unsigned int>(max_sm)),
+             256, 0, stream>>>(
               reinterpret_cast<const half*>(inter_ptr), w2_ptr, ei_ptr,
               ew2_exp_ptr, ew2_rows_ptr, tw_ptr, cache3_ptr,
               num_sm_ptr, sm_expert, sm_start, sm_count, sorted_pairs, a.N, a.K);
@@ -2580,13 +2467,16 @@ void dispatch_moe_impl(
                 : SMEM_BIG;
 
     const int32_t small_thresh = (avg_tok_per_expert >= 200) ? 0 : 32;
-    const int32_t bound_by_exp = total_pairs / 128 + a.E_local + 1;
-    const int32_t bound_by_cnt = total_pairs / (small_thresh + 1) + 1;
-    const int32_t max_big = (bound_by_exp < bound_by_cnt) ? bound_by_exp : bound_by_cnt;
+    const int64_t bound_by_exp = total_pairs_i64 / 128 + static_cast<int64_t>(a.E_local) + 1;
+    const int64_t bound_by_cnt = total_pairs_i64 / (small_thresh + 1) + 1;
+    const int32_t max_big = static_cast<int32_t>(std::min(bound_by_exp, bound_by_cnt));
     const int32_t max_sm =
-        (small_thresh > 0) ? ((a.E_local < total_pairs) ? a.E_local : total_pairs) : 0;
+        (small_thresh > 0)
+            ? static_cast<int32_t>(std::min<int64_t>(a.E_local, total_pairs_i64))
+            : 0;
     TORCH_CHECK(scratch_numel >=
-                static_cast<int64_t>(2 * a.E_local + 8) + 3LL * (max_big + max_sm) + total_pairs);
+                static_cast<int64_t>(2 * a.E_local + 8) + 3LL * (max_big + max_sm) +
+                    total_pairs_i64);
 
     int32_t* expert_counts = scratch_ptr;
     int32_t* expert_write_pos = expert_counts + a.E_local;
@@ -2609,7 +2499,8 @@ void dispatch_moe_impl(
     } else {
       C10_CUDA_CHECK(cudaMemsetAsync(
           expert_counts, 0, static_cast<size_t>(a.E_local) * sizeof(int32_t), stream));
-      const int hist_blocks = std::max(1, std::min(160, (total_pairs + 255) / 256));
+      const int hist_blocks = static_cast<int>(
+          std::max<int64_t>(1, std::min<int64_t>(160, (total_pairs_i64 + 255) / 256)));
       moe_prefill_hist_kernel<512><<<hist_blocks, 256, 0, stream>>>(
           ids_ptr, a.emap_ptr, expert_counts, total_pairs, a.E_global, a.E_local);
       moe_prefill_scan_2bucket_kernel<<<1, 256, 0, stream>>>(
@@ -2620,24 +2511,28 @@ void dispatch_moe_impl(
     }
 
     moe_v6_w13_big_kernel<IS_BF16, ACT_TYPE>
-        <<<dim3((a.N + 127) / 128, max_big), 256, SMEM_W13, stream>>>(
+        <<<dim3(moe_ceil_div_u32(a.N, 128), static_cast<unsigned int>(max_big)),
+           256, SMEM_W13, stream>>>(
             x_gemm_ptr, w1_ptr, ex_ptr, ew1_exp_ptr, ew1_rows_ptr, inter_ptr,
             num_big_ptr, big_expert, big_start, big_count, sorted_pairs, a.N, a.K, a.topk);
     if (max_sm > 0) {
       moe_v6_w13_small_bk128_kernel<IS_BF16, ACT_TYPE>
-          <<<dim3((a.N + 63) / 64, max_sm), 256, 0, stream>>>(
+          <<<dim3(moe_ceil_div_u32(a.N, 64), static_cast<unsigned int>(max_sm)),
+             256, 0, stream>>>(
               x_gemm_ptr, w1_ptr, ex_ptr, ew1_exp_ptr, ew1_rows_ptr, inter_ptr,
               num_sm_ptr, sm_expert, sm_start, sm_count, sorted_pairs, a.N, a.K, a.topk);
     }
     maybe_quantize_inter(total_local_pairs_ptr);
     moe_v6_w2_big_kernel<IS_BF16>
-        <<<dim3((a.K + 255) / 256, max_big), 256, SMEM_W2, stream>>>(
+        <<<dim3(moe_ceil_div_u32(a.K, 256), static_cast<unsigned int>(max_big)),
+           256, SMEM_W2, stream>>>(
             reinterpret_cast<const half*>(inter_ptr), w2_ptr, ei_ptr,
             ew2_exp_ptr, ew2_rows_ptr, tw_ptr, cache3_ptr,
             num_big_ptr, big_expert, big_start, big_count, sorted_pairs, a.N, a.K);
     if (max_sm > 0) {
       moe_v6_w2_small_bk128_kernel<IS_BF16>
-          <<<dim3((a.K + 127) / 128, max_sm), 256, 0, stream>>>(
+          <<<dim3(moe_ceil_div_u32(a.K, 128), static_cast<unsigned int>(max_sm)),
+             256, 0, stream>>>(
               reinterpret_cast<const half*>(inter_ptr), w2_ptr, ei_ptr,
               ew2_exp_ptr, ew2_rows_ptr, tw_ptr, cache3_ptr,
               num_sm_ptr, sm_expert, sm_start, sm_count, sorted_pairs, a.N, a.K);
@@ -2645,11 +2540,12 @@ void dispatch_moe_impl(
   }
 
   if (a.has_emap) {
-    moe_sum_vec8_ep_kernel<IS_BF16><<<a.M, 256, 0, stream>>>(
+    moe_sum_vec8_ep_kernel<IS_BF16><<<static_cast<unsigned int>(a.M), 256, 0, stream>>>(
         cache3_ptr, ids_ptr, a.emap_ptr, out_ptr, a.M, a.topk, a.K, a.E_global, a.E_local);
   } else {
-    const int total_vecs = a.M * (a.K >> 3);
-    moe_sum_vec8_dense_kernel<IS_BF16><<<(total_vecs + 255) / 256, 256, 0, stream>>>(
+    const int64_t total_vecs = static_cast<int64_t>(a.M) * static_cast<int64_t>(a.K >> 3);
+    TORCH_CHECK(total_vecs <= static_cast<int64_t>(UINT32_MAX), "MoE output exceeds u32 vec grid");
+    moe_sum_vec8_dense_kernel<IS_BF16><<<moe_ceil_div_u32(total_vecs, 256), 256, 0, stream>>>(
         cache3_ptr, out_ptr, a.M, a.topk, a.K);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();

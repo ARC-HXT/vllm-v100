@@ -918,3 +918,218 @@ def test_moe_decode_bf16_big_tile_fast_and_fallback_epilogues(
             assert float(out[rows[idx]].float().abs().max()) < 1e-30
         else:
             assert _cos_sim(out[rows[idx]], ref[idx]) > 0.998
+
+
+def _make_exact_tw_inputs(
+    dev: torch.device,
+    *,
+    m: int,
+    e_local: int,
+    k: int,
+    n_inter: int,
+    topk: int,
+    ew2_val: int,
+    tw_row0: float,
+    per_row_w2: bool = False,
+    force_mode0_sibling: bool = False,
+    x_row0_scale: float = 1.0,
+):
+    """Build deterministic constant-dot inputs with exact target (exp, tw) on row 0."""
+    # w1_fp16 = 1.0, ew1 = -7 -> g = u = K * 1.0 * 2^-7 = 1.0 when K=128, x=1.0
+    # -> inter = silu(1.0) * 1.0 = 0.73046875 (bf16), ei = -15 in R2/R3.
+    # w2_fp16 = 1.0, ew2 = ew2_val -> exact dot * 2^ew2 = (N * inter) * 2^ew2_val.
+    x = torch.ones((m, k), dtype=torch.bfloat16, device=dev)
+    x[0].fill_(x_row0_scale)
+    w1 = torch.ones((e_local, 2 * n_inter, k), dtype=torch.float16, device=dev)
+    w2 = torch.ones((e_local, k, n_inter), dtype=torch.float16, device=dev)
+    ew1_exp = torch.full((e_local,), -7, dtype=torch.int16, device=dev)
+    if per_row_w2:
+        ew_kw = {
+            "ew1_exp": ew1_exp,
+            "ew2_rows": torch.full(
+                (e_local, k), ew2_val, dtype=torch.int16, device=dev
+            ),
+        }
+    else:
+        ew_kw = {
+            "ew1_exp": ew1_exp,
+            "ew2_exp": torch.full((e_local,), ew2_val, dtype=torch.int16, device=dev),
+        }
+    topk_ids = torch.zeros((m, topk), dtype=torch.int32, device=dev)
+    topk_weights = torch.full((m, topk), 0.5, dtype=torch.float32, device=dev)
+    topk_weights[0, :] = 0.0
+    topk_weights[0, 0] = tw_row0
+    if force_mode0_sibling and m >= 2:
+        # Force warp_bad=1 via an unrelated sibling row (never affects row 0 math!).
+        topk_weights[m - 1, 0] = 2.0**-125
+        x[m - 1].fill_(2.0**-30)
+    return x, w1, w2, topk_weights, topk_ids, ew_kw
+
+
+@pytest.mark.parametrize(
+    "case_name,tw_val,ew2_val",
+    [
+        ("tw_zero_overflow_exp", 0.0, 130),
+        ("tw_1e35_high_exp", 1e-35, 125),
+        ("tw_1e35_subnorm_tws", 1e-35, -5),
+        ("tw_2m115_high_exp", 2.0**-115, 125),
+        ("tw_2m115_subnorm_tws", 2.0**-115, -5),
+        ("tw_2p120_exp_m180", 2.0**120, -165),
+    ],
+)
+def test_moe_decode_bf16_batch_invariance_and_exact_tw_scaling(
+    case_name: str, tw_val: float, ew2_val: int
+) -> None:
+    """P1-1: R1, R2 (FMA+small), R3 (fast_mode 2/1/0) must agree on exact tw scaling."""
+    dev = torch.device("cuda")
+    k, n_inter, topk = 128, 64, 1
+    inter_bf16 = float(
+        (F.silu(torch.tensor(1.0)) * 1.0).to(torch.bfloat16).item()
+    )
+    # Exact FP64 -> BF16 product (avoids intermediate FP32 over/underflow).
+    exact_val = (
+        0.0
+        if tw_val == 0.0
+        else math.ldexp(float(n_inter) * inter_bf16 * tw_val, ew2_val)
+    )
+    expected_bf16 = torch.tensor(exact_val, dtype=torch.bfloat16, device=dev)
+
+    # 1. Regime 1 (M=1, E=32)
+    r1_args = _make_exact_tw_inputs(
+        dev, m=1, e_local=32, k=k, n_inter=n_inter, topk=topk,
+        ew2_val=ew2_val, tw_row0=tw_val,
+    )
+    out_r1 = v100_ops.moe_decode_bf16(*r1_args[:5], **r1_args[5])
+
+    # 2. Regime 2 cold FMA (M=8, E=32; expert 0 has tc=1 <= 4)
+    r2_fma_args = _make_exact_tw_inputs(
+        dev, m=8, e_local=32, k=k, n_inter=n_inter, topk=topk,
+        ew2_val=ew2_val, tw_row0=tw_val,
+    )
+    r2_fma_args[4][1:, 0] = 1
+    out_r2_fma = v100_ops.moe_decode_bf16(*r2_fma_args[:5], **r2_fma_args[5])
+
+    # 3. Regime 2 hot HMMA small-tile (M=16, E=32; all 16 on expert 0 -> tc=16 > 4)
+    r2_sm_args = _make_exact_tw_inputs(
+        dev, m=16, e_local=32, k=k, n_inter=n_inter, topk=topk,
+        ew2_val=ew2_val, tw_row0=tw_val,
+    )
+    out_r2_sm = v100_ops.moe_decode_bf16(*r2_sm_args[:5], **r2_sm_args[5])
+
+    # 4. Regime 3 big-tile per-expert (fast_mode=2 when eligible) vs forced fast_mode=0
+    r3_m2_args = _make_exact_tw_inputs(
+        dev, m=128, e_local=4, k=k, n_inter=n_inter, topk=topk,
+        ew2_val=ew2_val, tw_row0=tw_val, per_row_w2=False, force_mode0_sibling=False,
+    )
+    out_r3_m2 = v100_ops.moe_decode_bf16(*r3_m2_args[:5], **r3_m2_args[5])
+
+    r3_m0_args = _make_exact_tw_inputs(
+        dev, m=128, e_local=4, k=k, n_inter=n_inter, topk=topk,
+        ew2_val=ew2_val, tw_row0=tw_val, per_row_w2=False, force_mode0_sibling=True,
+    )
+    out_r3_m0 = v100_ops.moe_decode_bf16(*r3_m0_args[:5], **r3_m0_args[5])
+
+    # 5. Regime 3 big-tile per-row (fast_mode=1 when eligible, else fast_mode=0)
+    r3_pr_args = _make_exact_tw_inputs(
+        dev, m=128, e_local=4, k=k, n_inter=n_inter, topk=topk,
+        ew2_val=ew2_val, tw_row0=tw_val, per_row_w2=True, force_mode0_sibling=False,
+    )
+    out_r3_pr = v100_ops.moe_decode_bf16(*r3_pr_args[:5], **r3_pr_args[5])
+
+    r3_pr0_args = _make_exact_tw_inputs(
+        dev, m=128, e_local=4, k=k, n_inter=n_inter, topk=topk,
+        ew2_val=ew2_val, tw_row0=tw_val, per_row_w2=True, force_mode0_sibling=True,
+    )
+    out_r3_pr0 = v100_ops.moe_decode_bf16(*r3_pr0_args[:5], **r3_pr0_args[5])
+
+    outputs = {
+        "r1": out_r1[0],
+        "r2_fma": out_r2_fma[0],
+        "r2_small": out_r2_sm[0],
+        "r3_m2": out_r3_m2[0],
+        "r3_m0": out_r3_m0[0],
+        "r3_pr": out_r3_pr[0],
+        "r3_pr0": out_r3_pr0[0],
+    }
+    for name, row in outputs.items():
+        assert torch.isfinite(row).all(), f"{case_name}/{name} non-finite: {row[:4]}"
+        if exact_val == 0.0:
+            assert torch.equal(row, torch.zeros_like(row)), (
+                f"{case_name}/{name} expected 0.0, got {row[:4]}"
+            )
+        else:
+            rel = float((row.double() - exact_val).abs().max() / abs(exact_val))
+            assert rel < 2e-2, (
+                f"{case_name}/{name} got {float(row[0])}, "
+                f"expected {float(expected_bf16)}"
+            )
+
+    # Strict bitwise batch invariance across R2/R3 and fast_mode 2/1/0!
+    ref_bits = out_r3_m2[0].view(torch.uint16)
+    for name in ("r2_fma", "r2_small", "r3_m0", "r3_pr", "r3_pr0"):
+        assert torch.equal(outputs[name].view(torch.uint16), ref_bits), (
+            f"{case_name} batch-invariance mismatch: {name}="
+            f"{outputs[name][0].item()} vs r3_m2={out_r3_m2[0, 0].item()}"
+        )
+
+    # Also verify per-row fast_mode=1 tw==0.0 alignment with extreme ei_v (< -60).
+    if case_name == "tw_zero_overflow_exp":
+        pr_zero_args = _make_exact_tw_inputs(
+            dev, m=128, e_local=4, k=k, n_inter=n_inter, topk=topk,
+            ew2_val=0, tw_row0=0.0, per_row_w2=True, x_row0_scale=2.0**-30,
+        )
+        out_pr_zero = v100_ops.moe_decode_bf16(*pr_zero_args[:5], **pr_zero_args[5])
+        assert torch.equal(out_pr_zero[0], torch.zeros_like(out_pr_zero[0]))
+        assert torch.isfinite(out_pr_zero).all()
+
+
+@pytest.mark.parametrize("use_ep", [False, True])
+@pytest.mark.parametrize("m,e_local", [(1, 32), (8, 32), (16, 32), (128, 4)])
+def test_moe_decode_bf16_sum_vec8_canonical_nan(
+    use_ep: bool, m: int, e_local: int
+) -> None:
+    """P2-1: All BF16 NaNs (Inf-Inf and payload NaN) canonicalize to exact 0x7FC0."""
+    dev = torch.device("cuda")
+    k, n_inter, topk = 128, 64, 2
+    emap = (
+        torch.arange(e_local, dtype=torch.int32, device=dev) if use_ep else None
+    )
+
+    # 1. (+Inf) + (-Inf) directly inside moe_sum_vec8 (and R1 w2_sum) -> 0x7FC0.
+    x = torch.ones((m, k), dtype=torch.bfloat16, device=dev)
+    w1 = torch.ones((e_local, 2 * n_inter, k), dtype=torch.float16, device=dev)
+    w2 = torch.ones((e_local, k, n_inter), dtype=torch.float16, device=dev)
+    ew1_exp = torch.full((e_local,), -7, dtype=torch.int16, device=dev)
+    ew2_exp = torch.full((e_local,), 150, dtype=torch.int16, device=dev)
+    topk_ids = torch.zeros((m, topk), dtype=torch.int32, device=dev)
+    if m == 8:
+        # Keep expert 0 in cold-FMA bucket (tc = 2 <= 4) for row 0!
+        topk_ids[1:, :] = 1
+    topk_weights = torch.tensor(
+        [[1.0, -1.0]] * m, dtype=torch.float32, device=dev
+    )
+    out_inf = v100_ops.moe_decode_bf16(
+        x, w1, w2, topk_weights, topk_ids,
+        expert_map=emap, ew1_exp=ew1_exp, ew2_exp=ew2_exp,
+    )
+    bits_inf = out_inf[0].view(torch.uint16)
+    assert torch.equal(
+        bits_inf, torch.full_like(bits_inf, 0x7FC0)
+    ), f"Expected 0x7FC0 for Inf-Inf, got 0x{int(bits_inf[0].item()):04X}"
+
+    # 2. Negative payload qNaN (0xFFC50000) in topk_weights -> 0x7FC0 everywhere.
+    ew2_norm = torch.zeros((e_local,), dtype=torch.int16, device=dev)
+    neg_qnan = (
+        torch.tensor([0xFFC50000], dtype=torch.uint32).view(torch.float32).item()
+    )
+    tw_nan = torch.full((m, topk), 0.5, dtype=torch.float32, device=dev)
+    tw_nan[0, 0] = neg_qnan
+    tw_nan[0, 1] = 0.0
+    out_nan = v100_ops.moe_decode_bf16(
+        x, w1, w2, tw_nan, topk_ids,
+        expert_map=emap, ew1_exp=ew1_exp, ew2_exp=ew2_norm,
+    )
+    bits_nan = out_nan[0].view(torch.uint16)
+    assert torch.equal(
+        bits_nan, torch.full_like(bits_nan, 0x7FC0)
+    ), f"Expected 0x7FC0 for payload NaN, got 0x{int(bits_nan[0].item()):04X}"
