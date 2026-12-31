@@ -66,6 +66,16 @@ at::Tensor skinny_gemm_bf16_packed(
     at::Tensor& ws,
     at::Tensor& y_bf16);
 
+at::Tensor skinny_gemm_bf16_prepacked(
+    const at::Tensor& x16,
+    const at::Tensor& ex,
+    const at::Tensor& w16,
+    const c10::optional<at::Tensor>& ew_rows,
+    int64_t ew_scalar,
+    const c10::optional<at::Tensor>& bias,
+    at::Tensor& ws,
+    at::Tensor& y_bf16);
+
 at::Tensor bf16_unpack_fp16_embedding(
     const at::Tensor& w16,
     const at::Tensor& ew_i16,
@@ -86,6 +96,38 @@ at::Tensor bf16_linear_rowcol_f32(
     const c10::optional<at::Tensor>& ew_rows,
     int64_t ew_scalar,
     const c10::optional<at::Tensor>& bias,
+    int64_t chunk_mb);
+
+at::Tensor bf16_linear_prepacked(
+    const at::Tensor& x16,
+    const at::Tensor& ex,
+    const at::Tensor& w16,
+    const c10::optional<at::Tensor>& ew_rows,
+    int64_t ew_scalar,
+    const c10::optional<at::Tensor>& bias,
+    int64_t chunk_mb);
+
+std::tuple<at::Tensor, at::Tensor> bf16_rmsnorm_pack(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    double eps,
+    bool unit_offset);
+
+std::tuple<at::Tensor, at::Tensor> bf16_add_rmsnorm_pack(
+    const at::Tensor& x,
+    at::Tensor& residual,
+    const at::Tensor& weight,
+    double eps,
+    bool unit_offset);
+
+std::tuple<at::Tensor, at::Tensor> bf16_gate_up_act_pack(
+    const c10::optional<at::Tensor>& x_bf16,
+    const c10::optional<at::Tensor>& x16_opt,
+    const c10::optional<at::Tensor>& ex_opt,
+    const at::Tensor& w_gu16,
+    const c10::optional<at::Tensor>& ew_gu,
+    int64_t ew_gu_scalar,
+    int64_t act_type,
     int64_t chunk_mb);
 
 at::Tensor fused_gate_up_act_mul_fp16(
@@ -548,6 +590,13 @@ inline at::Tensor skinny_gemm_bf16_packed_meta(
   return y_bf16;
 }
 
+inline at::Tensor skinny_gemm_bf16_prepacked_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const c10::optional<at::Tensor>&, int64_t,
+    const c10::optional<at::Tensor>&, at::Tensor&, at::Tensor& y_bf16) {
+  return y_bf16;
+}
+
 inline std::tuple<at::Tensor, int64_t, int64_t, double> bf16_pack_groups_inplace_auto_meta(
     at::Tensor& w_buf, at::Tensor&, int64_t num_groups_coarse, int64_t, int64_t) {
   return {at::empty({num_groups_coarse}, w_buf.options().dtype(torch::kInt16)), 0, 0, 0.0};
@@ -586,6 +635,50 @@ inline at::Tensor bf16_linear_rowcol_f32_meta(
   auto out_sizes = x_bf16.sym_sizes().vec();
   out_sizes.back() = w16.sym_size(0);
   return at::empty_symint(out_sizes, x_bf16.options().dtype(torch::kFloat32));
+}
+
+inline at::Tensor bf16_linear_prepacked_meta(
+    const at::Tensor& x16, const at::Tensor&, const at::Tensor& w16,
+    const c10::optional<at::Tensor>&, int64_t,
+    const c10::optional<at::Tensor>&, int64_t) {
+  auto out_sizes = x16.sym_sizes().vec();
+  out_sizes.back() = w16.sym_size(0);
+  return at::empty_symint(out_sizes, x16.options().dtype(torch::kBFloat16));
+}
+
+inline std::tuple<at::Tensor, at::Tensor> bf16_rmsnorm_pack_meta(
+    const at::Tensor& x, const at::Tensor&, double, bool) {
+  return {
+      at::empty_symint(x.sym_sizes(), x.options().dtype(torch::kFloat16)),
+      at::empty_symint({x.sym_size(0)}, x.options().dtype(torch::kInt16)),
+  };
+}
+
+inline std::tuple<at::Tensor, at::Tensor> bf16_add_rmsnorm_pack_meta(
+    const at::Tensor& x, at::Tensor&, const at::Tensor&, double, bool) {
+  return {
+      at::empty_symint(x.sym_sizes(), x.options().dtype(torch::kFloat16)),
+      at::empty_symint({x.sym_size(0)}, x.options().dtype(torch::kInt16)),
+  };
+}
+
+inline std::tuple<at::Tensor, at::Tensor> bf16_gate_up_act_pack_meta(
+    const c10::optional<at::Tensor>& x_bf16,
+    const c10::optional<at::Tensor>& x16_opt,
+    const c10::optional<at::Tensor>&,
+    const at::Tensor& w_gu16,
+    const c10::optional<at::Tensor>&, int64_t, int64_t, int64_t) {
+  const at::Tensor& x_ref = (x16_opt.has_value() && x16_opt->defined())
+                                ? *x16_opt
+                                : x_bf16.value();
+  auto out_sizes = x_ref.sym_sizes().vec();
+  out_sizes.back() = w_gu16.sym_size(0) / 2;
+  c10::SymInt M = 1;
+  for (size_t i = 0; i + 1 < out_sizes.size(); ++i) M = M * out_sizes[i];
+  return {
+      at::empty_symint(out_sizes, w_gu16.options().dtype(torch::kFloat16)),
+      at::empty_symint({M}, w_gu16.options().dtype(torch::kInt16)),
+  };
 }
 
 inline std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qk_rmsnorm_rope_gate_fp16_meta(
@@ -658,14 +751,30 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "skinny_gemm_bf16_packed(Tensor x_bf16, Tensor w16, Tensor? ew_rows, "
       "int ew_scalar, Tensor? bias, Tensor(a!) ws, Tensor(b!) y_bf16) -> Tensor(b!)");
   m.def(
+      "skinny_gemm_bf16_prepacked(Tensor x16, Tensor ex, Tensor w16, Tensor? ew_rows, "
+      "int ew_scalar, Tensor? bias, Tensor(a!) ws, Tensor(b!) y_bf16) -> Tensor(b!)");
+  m.def(
       "bf16_unpack_fp16_embedding(Tensor w16, Tensor ew_i16, Tensor indices, "
       "int padding_idx=-1) -> Tensor");
   m.def(
       "bf16_linear_rowcol(Tensor x_bf16, Tensor w16, Tensor? ew_rows, int ew_scalar, "
-      "Tensor? bias, int chunk_mb=128) -> Tensor");
+      "Tensor? bias, int chunk_mb=256) -> Tensor");
   m.def(
       "bf16_linear_rowcol_f32(Tensor x_bf16, Tensor w16, Tensor? ew_rows, int ew_scalar, "
-      "Tensor? bias, int chunk_mb=128) -> Tensor");
+      "Tensor? bias, int chunk_mb=256) -> Tensor");
+  m.def(
+      "bf16_linear_prepacked(Tensor x16, Tensor ex, Tensor w16, Tensor? ew_rows, "
+      "int ew_scalar, Tensor? bias, int chunk_mb=256) -> Tensor");
+  m.def(
+      "bf16_rmsnorm_pack(Tensor x, Tensor weight, float eps, bool unit_offset=False) "
+      "-> (Tensor, Tensor)");
+  m.def(
+      "bf16_add_rmsnorm_pack(Tensor x, Tensor(a!) residual, Tensor weight, float eps, "
+      "bool unit_offset=False) -> (Tensor, Tensor)");
+  m.def(
+      "bf16_gate_up_act_pack(Tensor? x_bf16, Tensor? x16_opt, Tensor? ex_opt, "
+      "Tensor w_gu16, Tensor? ew_gu, int ew_gu_scalar, int act_type, int chunk_mb=256) "
+      "-> (Tensor, Tensor)");
   m.def(
       "decode_attn_fp16(Tensor q, Tensor k_cache, Tensor v_cache, Tensor(a!) out, "
       "Tensor block_table, Tensor seq_lens, Tensor(b!) scratch_f32, "
@@ -801,9 +910,14 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
   m.impl("moe_decode_bf16_packed", &attpatt_v100::moe_decode_bf16_packed);
   m.impl("skinny_gemm_fp16", &attpatt_v100::skinny_gemm_fp16);
   m.impl("skinny_gemm_bf16_packed", &attpatt_v100::skinny_gemm_bf16_packed);
+  m.impl("skinny_gemm_bf16_prepacked", &attpatt_v100::skinny_gemm_bf16_prepacked);
   m.impl("bf16_unpack_fp16_embedding", &attpatt_v100::bf16_unpack_fp16_embedding);
   m.impl("bf16_linear_rowcol", &attpatt_v100::bf16_linear_rowcol);
   m.impl("bf16_linear_rowcol_f32", &attpatt_v100::bf16_linear_rowcol_f32);
+  m.impl("bf16_linear_prepacked", &attpatt_v100::bf16_linear_prepacked);
+  m.impl("bf16_rmsnorm_pack", &attpatt_v100::bf16_rmsnorm_pack);
+  m.impl("bf16_add_rmsnorm_pack", &attpatt_v100::bf16_add_rmsnorm_pack);
+  m.impl("bf16_gate_up_act_pack", &attpatt_v100::bf16_gate_up_act_pack);
   m.impl("decode_attn_fp16", &attpatt_v100::decode_attn_fp16);
   m.impl("decode_attn_bf16", &attpatt_v100::decode_attn_bf16);
   m.impl("fused_sample_topk_fp16", &attpatt_v100::fused_sample_topk_fp16);
@@ -854,11 +968,16 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, Meta, m) {
   m.impl("decode_attn_bf16", &attpatt_v100::decode_attn_bf16_meta);
   m.impl("fused_sample_topk_bf16", &attpatt_v100::fused_sample_topk_bf16_meta);
   m.impl("skinny_gemm_bf16_packed", &attpatt_v100::skinny_gemm_bf16_packed_meta);
+  m.impl("skinny_gemm_bf16_prepacked", &attpatt_v100::skinny_gemm_bf16_prepacked_meta);
   m.impl("bf16_pack_groups_inplace_auto", &attpatt_v100::bf16_pack_groups_inplace_auto_meta);
   m.impl("moe_decode_bf16_packed", &attpatt_v100::moe_decode_bf16_packed_meta);
   m.impl("bf16_unpack_fp16_embedding", &attpatt_v100::bf16_unpack_fp16_embedding_meta);
   m.impl("bf16_linear_rowcol", &attpatt_v100::bf16_linear_rowcol_meta);
   m.impl("bf16_linear_rowcol_f32", &attpatt_v100::bf16_linear_rowcol_f32_meta);
+  m.impl("bf16_linear_prepacked", &attpatt_v100::bf16_linear_prepacked_meta);
+  m.impl("bf16_rmsnorm_pack", &attpatt_v100::bf16_rmsnorm_pack_meta);
+  m.impl("bf16_add_rmsnorm_pack", &attpatt_v100::bf16_add_rmsnorm_pack_meta);
+  m.impl("bf16_gate_up_act_pack", &attpatt_v100::bf16_gate_up_act_pack_meta);
   m.impl("fused_qk_rmsnorm_rope_gate_fp16", &attpatt_v100::fused_qk_rmsnorm_rope_gate_fp16_meta);
   m.impl("fused_sigmoid_gate_mul_fp16", &attpatt_v100::fused_sigmoid_gate_mul_fp16_meta);
   m.impl("sw_prefill_bf16", &attpatt_v100::sw_prefill_bf16_meta);

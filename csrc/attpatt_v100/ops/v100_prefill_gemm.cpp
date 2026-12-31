@@ -322,8 +322,25 @@ static std::shared_ptr<CachedPlan> get_or_build_f32_plan(
 
   if (align_mask == 7 && (N & 7) == 0 && (K & 7) == 0 &&
       (lda & 7) == 0 && (ldb & 7) == 0 && (ldc & 3) == 0) {
+    constexpr uint32_t STG_UNDEF = CUBLASLT_MATMUL_STAGES_UNDEFINED;
     AlgoSpec specs[4];
-    const int nspec = select_v82_specs(M, N, K, specs);
+    int nspec = 0;
+    if (M >= 1024 && M < 3072 && N == 6144 && K == 2560) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (M >= 3072 && N == 6144 && K == 2560) {
+      specs[nspec++] = {21, CUBLASLT_MATMUL_TILE_128x128, 1, STG_UNDEF};
+    } else if (M >= 3072 && N <= 3072 && K >= 9000 && K <= 9728) {
+      specs[nspec++] = (M >= 6144)
+          ? AlgoSpec{21, CUBLASLT_MATMUL_TILE_256x128, 1, STG_UNDEF}
+          : AlgoSpec{21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    } else if (M >= 3072 && N == 2560 && K == 4096) {
+      specs[nspec++] = (M >= 6144)
+          ? AlgoSpec{21, CUBLASLT_MATMUL_TILE_256x128, 0, STG_UNDEF}
+          : AlgoSpec{21, CUBLASLT_MATMUL_TILE_128x128, 0, STG_UNDEF};
+    }
+    if (nspec == 0) {
+      nspec = select_v82_specs(M, N, K, specs);
+    }
     for (int i = 0; i < nspec; ++i) {
       if (try_init_algo(lt, plan->op, plan->a, plan->b, plan->c, specs[i], plan->algo, CUDA_R_32F)) {
         plan->valid = true;

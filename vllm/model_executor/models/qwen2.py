@@ -33,6 +33,7 @@ import torch
 from torch import nn
 from transformers import Qwen2Config
 
+from vllm.attpatt_v100 import bf16 as _v100_bf16
 from vllm.attpatt_v100.ops import is_16b_aligned as _v100_is_16b_aligned
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
@@ -130,6 +131,12 @@ class Qwen2MLP(nn.Module):
             )
             x, _ = self.down_proj(x)
             return x
+        if x.is_cuda and x.dtype == torch.bfloat16:
+            out = _v100_bf16.apply_bf16_fused_mlp(
+                self.gate_up_proj, self.down_proj, x, 0
+            )
+            if out is not None:
+                return out
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
@@ -259,12 +266,19 @@ class Qwen2Attention(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        prepacked_input: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        if prepacked_input is not None:
+            qkv = _v100_bf16.apply_prepacked_column_linear(
+                self.qkv_proj, prepacked_input[0], prepacked_input[1]
+            )
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
         if (
             self._use_sm70_qkv_rope
             and qkv.is_cuda
-            and qkv.dtype == torch.float16
+            and qkv.dtype in (torch.float16, torch.bfloat16)
+            and _v100_bf16.sm70_low_prec_dtype_ok(qkv.dtype)
             and qkv.ndim == 2
             and qkv.stride(1) == 1
             and qkv.stride(0) % 8 == 0
@@ -275,7 +289,7 @@ class Qwen2Attention(nn.Module):
             and positions.is_contiguous()
             and self.rotary_emb.cos_sin_cache.device == qkv.device
             and self.rotary_emb.cos_sin_cache.is_contiguous()
-            and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, torch.float16)
+            and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, qkv.dtype)
             and _v100_is_16b_aligned(qkv)
         ):
             torch.ops._attpatt_v100_ops.qkv_rope_inplace_fp16(
@@ -295,7 +309,8 @@ class Qwen2Attention(nn.Module):
         if (
             self._use_sm70_fused_qk_rope
             and qkv.is_cuda
-            and qkv.dtype == torch.float16
+            and qkv.dtype in (torch.float16, torch.bfloat16)
+            and _v100_bf16.sm70_low_prec_dtype_ok(qkv.dtype)
             and qkv.ndim == 2
             and qkv.stride(1) == 1
             and qkv.stride(0) % 8 == 0
@@ -305,14 +320,14 @@ class Qwen2Attention(nn.Module):
             and positions.dtype == torch.int64
             and positions.is_contiguous()
             and self.q_norm.weight.device == qkv.device
-            and self.q_norm.weight.dtype == torch.float16
+            and self.q_norm.weight.dtype == qkv.dtype
             and self.q_norm.weight.is_contiguous()
             and self.k_norm.weight.device == qkv.device
-            and self.k_norm.weight.dtype == torch.float16
+            and self.k_norm.weight.dtype == qkv.dtype
             and self.k_norm.weight.is_contiguous()
             and self.rotary_emb.cos_sin_cache.device == qkv.device
             and self.rotary_emb.cos_sin_cache.is_contiguous()
-            and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, torch.float16)
+            and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, qkv.dtype)
             and _v100_is_16b_aligned(qkv)
         ):
             torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
@@ -427,17 +442,41 @@ class Qwen2DecoderLayer(nn.Module):
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Self Attention
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(
-            positions=positions,
-            hidden_states=hidden_states,
+        pre_qkv = (
+            _v100_bf16.maybe_bf16_norm_pack_for_qkv(
+                self.input_layernorm, self.self_attn.qkv_proj, hidden_states, residual
+            )
+            if type(self.self_attn) is Qwen2Attention
+            else None
         )
+        if pre_qkv is not None:
+            pre_in, residual = pre_qkv
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                prepacked_input=pre_in,
+            )
+        else:
+            if residual is None:
+                residual = hidden_states
+                hidden_states = self.input_layernorm(hidden_states)
+            else:
+                hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+            )
 
         # Fully Connected
+        mlp_out = (
+            _v100_bf16.apply_bf16_norm_pack_mlp(
+                self.post_attention_layernorm, self.mlp, hidden_states, residual, 0
+            )
+            if type(self.mlp) is Qwen2MLP
+            else None
+        )
+        if mlp_out is not None:
+            return mlp_out, residual
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual

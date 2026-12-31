@@ -147,7 +147,7 @@ class SiluAndMul(CustomOp):
 
     def _forward_sm70_cuda(self, x: torch.Tensor) -> torch.Tensor:
         if (
-            x.dtype == torch.float16
+            x.dtype in (torch.float16, torch.bfloat16)
             and x.is_cuda
             and (x.shape[-1] % 16 == 0)
             and (
@@ -155,9 +155,14 @@ class SiluAndMul(CustomOp):
                 or x.is_contiguous()
             )
         ):
+            from vllm.attpatt_v100 import bf16 as _v100_bf16
             from vllm.attpatt_v100 import ops as _v100_ops
 
-            if _v100_ops.is_sm70(x.device) and _v100_ops.is_16b_aligned(x):
+            if (
+                _v100_ops.is_sm70(x.device)
+                and _v100_bf16.sm70_low_prec_dtype_ok(x.dtype)
+                and _v100_ops.is_16b_aligned(x)
+            ):
                 return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(x, 0)
         return self._sm70_fallback_forward(x)
 
@@ -170,7 +175,7 @@ class SiluAndMul(CustomOp):
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         if (
             self._use_sm70_cuda
-            and x.dtype == torch.float16
+            and x.dtype in (torch.float16, torch.bfloat16)
             and x.is_cuda
             and (x.shape[-1] % 16 == 0)
             and (
@@ -178,9 +183,14 @@ class SiluAndMul(CustomOp):
                 or x.is_contiguous()
             )
         ):
+            from vllm.attpatt_v100 import bf16 as _v100_bf16
             from vllm.attpatt_v100 import ops as _v100_ops
 
-            if _v100_ops.is_sm70(x.device) and _v100_ops.is_16b_aligned(x):
+            if (
+                _v100_ops.is_sm70(x.device)
+                and _v100_bf16.sm70_low_prec_dtype_ok(x.dtype)
+                and _v100_ops.is_16b_aligned(x)
+            ):
                 return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(x, 0)
         d = x.shape[-1] // 2
         output_shape = x.shape[:-1] + (d,)
@@ -493,7 +503,7 @@ class GeluAndMul(CustomOp):
 
     def _forward_sm70_cuda(self, x: torch.Tensor) -> torch.Tensor:
         if (
-            x.dtype == torch.float16
+            x.dtype in (torch.float16, torch.bfloat16)
             and x.is_cuda
             and (x.shape[-1] % 16 == 0)
             and (
@@ -501,9 +511,14 @@ class GeluAndMul(CustomOp):
                 or x.is_contiguous()
             )
         ):
+            from vllm.attpatt_v100 import bf16 as _v100_bf16
             from vllm.attpatt_v100 import ops as _v100_ops
 
-            if _v100_ops.is_sm70(x.device) and _v100_ops.is_16b_aligned(x):
+            if (
+                _v100_ops.is_sm70(x.device)
+                and _v100_bf16.sm70_low_prec_dtype_ok(x.dtype)
+                and _v100_ops.is_16b_aligned(x)
+            ):
                 return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(
                     x, self._sm70_act_type
                 )
@@ -521,7 +536,7 @@ class GeluAndMul(CustomOp):
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         if (
             self._use_sm70_cuda
-            and x.dtype == torch.float16
+            and x.dtype in (torch.float16, torch.bfloat16)
             and x.is_cuda
             and (x.shape[-1] % 16 == 0)
             and (
@@ -529,9 +544,14 @@ class GeluAndMul(CustomOp):
                 or x.is_contiguous()
             )
         ):
+            from vllm.attpatt_v100 import bf16 as _v100_bf16
             from vllm.attpatt_v100 import ops as _v100_ops
 
-            if _v100_ops.is_sm70(x.device) and _v100_ops.is_16b_aligned(x):
+            if (
+                _v100_ops.is_sm70(x.device)
+                and _v100_bf16.sm70_low_prec_dtype_ok(x.dtype)
+                and _v100_ops.is_16b_aligned(x)
+            ):
                 return torch.ops._attpatt_v100_ops.fused_act_and_mul_fp16(
                     x, self._sm70_act_type
                 )

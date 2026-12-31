@@ -31,6 +31,7 @@ constexpr int SG_WARP = 32;
 constexpr int64_t SG_LOCK_RESERVE = 512;
 constexpr int SG_FUSED_LOCKS = 4096;
 constexpr int SG_GU_SK_WS_FLOATS = 80 * 2 * 2 * 32 * 32;  // 1.25 MiB per-stream scratch for BM=32 Fused GateUp Stream-K
+constexpr int64_t SG_AUTO_WS_FLOATS = SG_LOCK_RESERVE + 160LL * 2 * 64 * 128;
 
 namespace {
 
@@ -51,16 +52,19 @@ struct SgStreamKeyHash {
 struct SgStreamScratch {
   int32_t* locks = nullptr;
   float* gu_sk_ws = nullptr;
+  float* skinny_ws = nullptr;
 };
 
 static std::mutex g_sg_scratch_mu;
 static std::unordered_map<SgStreamKey, SgStreamScratch, SgStreamKeyHash> g_sg_stream_scratch;
 
-static SgStreamScratch get_sg_stream_scratch(int dev_idx, cudaStream_t stream, bool need_gu_ws) {
+static SgStreamScratch get_sg_stream_scratch(
+    int dev_idx, cudaStream_t stream, bool need_gu_ws, bool need_skinny_ws = false) {
   const SgStreamKey key{dev_idx, reinterpret_cast<uintptr_t>(stream)};
   std::lock_guard<std::mutex> lk(g_sg_scratch_mu);
   auto& entry = g_sg_stream_scratch[key];
-  if (entry.locks != nullptr && (!need_gu_ws || entry.gu_sk_ws != nullptr)) {
+  if (entry.locks != nullptr && (!need_gu_ws || entry.gu_sk_ws != nullptr) &&
+      (!need_skinny_ws || entry.skinny_ws != nullptr)) {
     return entry;
   }
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -81,6 +85,17 @@ static SgStreamScratch get_sg_stream_scratch(int dev_idx, cudaStream_t stream, b
     float* wptr = nullptr;
     if (cudaMalloc(&wptr, static_cast<size_t>(SG_GU_SK_WS_FLOATS) * sizeof(float)) == cudaSuccess) {
       entry.gu_sk_ws = wptr;
+    }
+  }
+  if (need_skinny_ws && entry.skinny_ws == nullptr) {
+    float* sptr = nullptr;
+    const size_t bytes = static_cast<size_t>(SG_AUTO_WS_FLOATS) * sizeof(float);
+    if (cudaMalloc(&sptr, bytes) == cudaSuccess) {
+      if (cudaMemsetAsync(sptr, 0, bytes, stream) == cudaSuccess) {
+        entry.skinny_ws = sptr;
+      } else {
+        cudaFree(sptr);
+      }
     }
   }
   return entry;
@@ -5074,7 +5089,7 @@ static void skinny_gemm_dispatch_impl(
     } else {
       const int32_t sk = choose_split_k_fma(N, K, 4);
       TORCH_CHECK(sk == 1 || ws_numel >= SG_LOCK_RESERVE + static_cast<int64_t>(sk) * M * N);
-      launch_m1<1, BF16_OUT>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr + SG_LOCK_RESERVE, N, K, sk, has_bias, ea, ew_rows, ew_scalar, stream);
+      launch_m1<1, BF16_OUT>(x_ptr, w_ptr, b_ptr, y_ptr, sk > 1 ? (ws_ptr + SG_LOCK_RESERVE) : nullptr, N, K, sk, has_bias, ea, ew_rows, ew_scalar, stream);
     }
   } else if (M <= 4) {
     if (K <= 256 && N <= 4096) {
@@ -5084,15 +5099,15 @@ static void skinny_gemm_dispatch_impl(
     } else if (N <= 3072) {
       const int32_t sk = choose_split_k_fma(N, K, 4);
       TORCH_CHECK(sk == 1 || ws_numel >= SG_LOCK_RESERVE + static_cast<int64_t>(sk) * M * N);
-      launch_m4<1, BF16_OUT>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr + SG_LOCK_RESERVE, M, N, K, sk, has_bias, ea, ew_rows, ew_scalar, stream);
+      launch_m4<1, BF16_OUT>(x_ptr, w_ptr, b_ptr, y_ptr, sk > 1 ? (ws_ptr + SG_LOCK_RESERVE) : nullptr, M, N, K, sk, has_bias, ea, ew_rows, ew_scalar, stream);
     } else if (N <= 5120) {
       const int32_t sk = choose_split_k_fma(N, K, 8);
       TORCH_CHECK(sk == 1 || ws_numel >= SG_LOCK_RESERVE + static_cast<int64_t>(sk) * M * N);
-      launch_m4<2, BF16_OUT>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr + SG_LOCK_RESERVE, M, N, K, sk, has_bias, ea, ew_rows, ew_scalar, stream);
+      launch_m4<2, BF16_OUT>(x_ptr, w_ptr, b_ptr, y_ptr, sk > 1 ? (ws_ptr + SG_LOCK_RESERVE) : nullptr, M, N, K, sk, has_bias, ea, ew_rows, ew_scalar, stream);
     } else {
       const int32_t sk = choose_split_k_fma(N, K, 16);
       TORCH_CHECK(sk == 1 || ws_numel >= SG_LOCK_RESERVE + static_cast<int64_t>(sk) * M * N);
-      launch_m4<4, BF16_OUT>(x_ptr, w_ptr, b_ptr, y_ptr, ws_ptr + SG_LOCK_RESERVE, M, N, K, sk, has_bias, ea, ew_rows, ew_scalar, stream);
+      launch_m4<4, BF16_OUT>(x_ptr, w_ptr, b_ptr, y_ptr, sk > 1 ? (ws_ptr + SG_LOCK_RESERVE) : nullptr, M, N, K, sk, has_bias, ea, ew_rows, ew_scalar, stream);
     }
   } else if (M <= 8) {
     const int32_t n_tiles = (N + 31) / 32;
@@ -5250,29 +5265,32 @@ at::Tensor skinny_gemm_fp16(
   return y;
 }
 
-at::Tensor skinny_gemm_bf16_packed(
-    const at::Tensor& x_bf16,
+at::Tensor skinny_gemm_bf16_prepacked(
+    const at::Tensor& x16,
+    const at::Tensor& ex,
     const at::Tensor& w16,
     const c10::optional<at::Tensor>& ew_rows,
     int64_t ew_scalar,
     const c10::optional<at::Tensor>& bias,
     at::Tensor& ws,
     at::Tensor& y_bf16) {
-  TORCH_CHECK(x_bf16.is_cuda() && x_bf16.dtype() == torch::kBFloat16 && x_bf16.is_contiguous() && x_bf16.dim() == 2);
-  const auto dev = x_bf16.device();
+  TORCH_CHECK(x16.is_cuda() && x16.dtype() == torch::kFloat16 && x16.is_contiguous() && x16.dim() == 2);
+  const auto dev = x16.device();
+  TORCH_CHECK(ex.is_cuda() && ex.device() == dev && ex.dtype() == torch::kInt16 && ex.dim() == 1);
   TORCH_CHECK(w16.is_cuda() && w16.device() == dev && w16.dtype() == torch::kFloat16 && w16.is_contiguous() && w16.dim() == 2);
   TORCH_CHECK(y_bf16.is_cuda() && y_bf16.device() == dev && y_bf16.dtype() == torch::kBFloat16 && y_bf16.is_contiguous() && y_bf16.dim() == 2);
   TORCH_CHECK(ws.is_cuda() && ws.device() == dev && ws.dtype() == torch::kFloat32 && ws.is_contiguous());
-  TORCH_CHECK(x_bf16.size(0) >= 1 && x_bf16.size(0) <= 128 && x_bf16.size(1) > 0 && x_bf16.size(1) <= INT32_MAX &&
+  TORCH_CHECK(x16.size(0) >= 1 && x16.size(0) <= 128 && x16.size(1) > 0 && x16.size(1) <= INT32_MAX &&
               w16.size(0) > 0 && w16.size(0) <= INT32_MAX,
-              "skinny_gemm_bf16_packed supports 1 <= M <= 128 and 0 < N, K <= INT32_MAX");
-  const int32_t M = static_cast<int32_t>(x_bf16.size(0));
-  const int32_t K = static_cast<int32_t>(x_bf16.size(1));
+              "skinny_gemm_bf16_prepacked supports 1 <= M <= 128 and 0 < N, K <= INT32_MAX");
+  const int32_t M = static_cast<int32_t>(x16.size(0));
+  const int32_t K = static_cast<int32_t>(x16.size(1));
   const int32_t N = static_cast<int32_t>(w16.size(0));
-  TORCH_CHECK(w16.size(1) == K && y_bf16.size(0) == M && y_bf16.size(1) == N,
-              "skinny_gemm_bf16_packed shape mismatch between x_bf16, w16, and y_bf16");
-  TORCH_CHECK(K % 8 == 0, "skinny_gemm_bf16_packed supports K % 8 == 0");
+  TORCH_CHECK(ex.size(0) == M && w16.size(1) == K && y_bf16.size(0) == M && y_bf16.size(1) == N,
+              "skinny_gemm_bf16_prepacked shape mismatch between x16, ex, w16, and y_bf16");
+  TORCH_CHECK(K % 8 == 0, "skinny_gemm_bf16_prepacked supports K % 8 == 0");
 
+  at::Tensor ex_c = ex.is_contiguous() ? ex : ex.contiguous();
   const bool has_ew_rows = ew_rows.has_value() && ew_rows.value().defined();
   at::Tensor ew_rows_c;
   const int16_t* ew_rows_ptr = nullptr;
@@ -5281,7 +5299,7 @@ at::Tensor skinny_gemm_bf16_packed(
     const auto& er = ew_rows.value();
     TORCH_CHECK(er.is_cuda() && er.device() == dev && er.dtype() == torch::kInt16 &&
                 er.dim() == 1 && (er.size(0) == N || er.size(0) == 1),
-                "skinny_gemm_bf16_packed ew_rows must be 1D CUDA int16 of length N or 1");
+                "skinny_gemm_bf16_prepacked ew_rows must be 1D CUDA int16 of length N or 1");
     ew_rows_c = er.contiguous();
     ew_rows_ptr = ew_rows_c.data_ptr<int16_t>();
     eff_ew_scalar = (ew_rows_c.size(0) == 1) ? 1 : 0;
@@ -5293,13 +5311,106 @@ at::Tensor skinny_gemm_bf16_packed(
     const auto& b = bias.value();
     TORCH_CHECK(b.is_cuda() && b.device() == dev && b.dtype() == torch::kBFloat16 &&
                 b.is_contiguous() && b.numel() == N,
-                "skinny_gemm_bf16_packed bias must be contiguous CUDA BF16 of length N on same device");
+                "skinny_gemm_bf16_prepacked bias must be contiguous CUDA BF16 of length N on same device");
     b_ptr = reinterpret_cast<const __nv_bfloat16*>(b.data_ptr());
   }
 
   c10::DeviceGuard device_guard(dev);
   const int dev_idx = dev.index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
+  const half* x16_ptr = reinterpret_cast<const half*>(x16.data_ptr<at::Half>());
+  const half* w16_ptr = reinterpret_cast<const half*>(w16.data_ptr<at::Half>());
+  __nv_bfloat16* y_ptr = reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr());
+  skinny_gemm_dispatch_impl<true>(
+      x16_ptr, w16_ptr, b_ptr, y_ptr, ws.data_ptr<float>(), ws.numel(),
+      M, N, K, has_bias, dev_idx,
+      ex_c.data_ptr<int16_t>(), ew_rows_ptr, eff_ew_scalar, stream);
+  return y_bf16;
+}
+
+void skinny_gemm_bf16_prepacked_auto_ws(
+    const at::Tensor& x16,
+    const at::Tensor& ex,
+    const at::Tensor& w16,
+    const c10::optional<at::Tensor>& ew_rows,
+    int64_t ew_scalar,
+    const c10::optional<at::Tensor>& bias,
+    at::Tensor& y_bf16) {
+  const auto dev = x16.device();
+  const int dev_idx = dev.index();
+  c10::DeviceGuard device_guard(dev);
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
+  const int32_t M = static_cast<int32_t>(x16.size(0));
+  const int32_t K = static_cast<int32_t>(x16.size(1));
+  const int32_t N = static_cast<int32_t>(w16.size(0));
+
+  at::Tensor ex_c = ex.is_contiguous() ? ex : ex.contiguous();
+  const bool has_ew_rows = ew_rows.has_value() && ew_rows.value().defined();
+  at::Tensor ew_rows_c;
+  const int16_t* ew_rows_ptr = nullptr;
+  int32_t eff_ew_scalar = static_cast<int32_t>(ew_scalar);
+  if (has_ew_rows) {
+    const auto& er = ew_rows.value();
+    TORCH_CHECK(er.is_cuda() && er.device() == dev && er.dtype() == torch::kInt16 &&
+                er.dim() == 1 && (er.size(0) == N || er.size(0) == 1),
+                "skinny_gemm_bf16_prepacked ew_rows must be 1D CUDA int16 of length N or 1");
+    ew_rows_c = er.contiguous();
+    ew_rows_ptr = ew_rows_c.data_ptr<int16_t>();
+    eff_ew_scalar = (ew_rows_c.size(0) == 1) ? 1 : 0;
+  }
+  const bool has_bias = bias.has_value() && bias.value().defined();
+  at::Tensor bias_c;
+  const __nv_bfloat16* b_ptr = nullptr;
+  if (has_bias) {
+    bias_c = bias.value().is_contiguous() ? bias.value() : bias.value().contiguous();
+    b_ptr = reinterpret_cast<const __nv_bfloat16*>(bias_c.data_ptr());
+  }
+
+  float* ws_ptr = nullptr;
+  int64_t ws_numel = 0;
+  at::Tensor tmp_ws;
+  const bool m1_no_ws =
+      (M == 1) && ((K <= 256 && N <= 4096) || (N <= 512 && K >= 1024) ||
+                   (N <= 8192 && K >= 4096) || choose_split_k_fma(N, K, 4) == 1);
+  if (!m1_no_ws) {
+    const SgStreamScratch sc = get_sg_stream_scratch(dev_idx, stream, false, true);
+    if (sc.skinny_ws != nullptr) {
+      ws_ptr = sc.skinny_ws;
+      ws_numel = SG_AUTO_WS_FLOATS;
+    } else {
+      tmp_ws = at::empty({SG_AUTO_WS_FLOATS}, x16.options().dtype(torch::kFloat32));
+      cudaMemsetAsync(tmp_ws.data_ptr<float>(), 0, SG_LOCK_RESERVE * sizeof(float), stream);
+      ws_ptr = tmp_ws.data_ptr<float>();
+      ws_numel = SG_AUTO_WS_FLOATS;
+    }
+  }
+  const half* x16_ptr = reinterpret_cast<const half*>(x16.data_ptr<at::Half>());
+  const half* w16_ptr = reinterpret_cast<const half*>(w16.data_ptr<at::Half>());
+  __nv_bfloat16* y_ptr = reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr());
+  skinny_gemm_dispatch_impl<true>(
+      x16_ptr, w16_ptr, b_ptr, y_ptr, ws_ptr, ws_numel,
+      M, N, K, has_bias, dev_idx,
+      ex_c.data_ptr<int16_t>(), ew_rows_ptr, eff_ew_scalar, stream);
+}
+
+at::Tensor skinny_gemm_bf16_packed(
+    const at::Tensor& x_bf16,
+    const at::Tensor& w16,
+    const c10::optional<at::Tensor>& ew_rows,
+    int64_t ew_scalar,
+    const c10::optional<at::Tensor>& bias,
+    at::Tensor& ws,
+    at::Tensor& y_bf16) {
+  TORCH_CHECK(x_bf16.is_cuda() && x_bf16.dtype() == torch::kBFloat16 && x_bf16.is_contiguous() && x_bf16.dim() == 2);
+  const auto dev = x_bf16.device();
+  TORCH_CHECK(x_bf16.size(0) >= 1 && x_bf16.size(0) <= 128 && x_bf16.size(1) > 0 && x_bf16.size(1) <= INT32_MAX,
+              "skinny_gemm_bf16_packed supports 1 <= M <= 128 and 0 < K <= INT32_MAX");
+  const int32_t M = static_cast<int32_t>(x_bf16.size(0));
+  const int32_t K = static_cast<int32_t>(x_bf16.size(1));
+  TORCH_CHECK(K % 8 == 0, "skinny_gemm_bf16_packed supports K % 8 == 0");
+
+  c10::DeviceGuard device_guard(dev);
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
 
   at::Tensor x16 = at::empty({M, K}, x_bf16.options().dtype(torch::kFloat16));
   at::Tensor ea = at::empty({M}, x_bf16.options().dtype(torch::kInt16));
@@ -5309,15 +5420,7 @@ at::Tensor skinny_gemm_bf16_packed(
       ea.data_ptr<int16_t>(),
       M, K, K, 1, K, volta_bf16::core::kDefaultTargetExp, stream);
   TORCH_CHECK(qerr == cudaSuccess, "skinny_gemm_bf16_packed quantize_rows failed: ", cudaGetErrorString(qerr));
-
-  const half* x16_ptr = reinterpret_cast<const half*>(x16.data_ptr<at::Half>());
-  const half* w16_ptr = reinterpret_cast<const half*>(w16.data_ptr<at::Half>());
-  __nv_bfloat16* y_ptr = reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr());
-  skinny_gemm_dispatch_impl<true>(
-      x16_ptr, w16_ptr, b_ptr, y_ptr, ws.data_ptr<float>(), ws.numel(),
-      M, N, K, has_bias, dev_idx,
-      ea.data_ptr<int16_t>(), ew_rows_ptr, eff_ew_scalar, stream);
-  return y_bf16;
+  return skinny_gemm_bf16_prepacked(x16, ea, w16, ew_rows, ew_scalar, bias, ws, y_bf16);
 }
 
 // ---------------------------------------------------------------------------

@@ -97,17 +97,19 @@ class RMSNorm(CustomOp):
         """PyTorch-native implementation equivalent to forward()."""
         if (
             self._use_sm70_cuda
-            and x.dtype == torch.float16
-            and self.weight.dtype == torch.float16
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and self.weight.dtype == x.dtype
             and x.is_cuda
             and x.is_contiguous()
             and self.weight.device == x.device
             and self.weight.is_contiguous()
         ):
+            from vllm.attpatt_v100 import bf16 as _v100_bf16
             from vllm.attpatt_v100 import ops as _v100_ops
 
             if (
                 _v100_ops.is_sm70(x.device)
+                and _v100_bf16.sm70_low_prec_dtype_ok(x.dtype)
                 and _v100_ops.is_16b_aligned(x)
                 and _v100_ops.is_16b_aligned(self.weight)
             ):
@@ -124,7 +126,7 @@ class RMSNorm(CustomOp):
                         False,
                     ).view(orig_shape)
                 elif (
-                    residual.dtype == torch.float16
+                    residual.dtype == x.dtype
                     and residual.is_cuda
                     and residual.device == x.device
                     and residual.is_contiguous()
@@ -241,17 +243,19 @@ class GemmaRMSNorm(CustomOp):
         """PyTorch-native implementation equivalent to forward()."""
         if (
             self._use_sm70_cuda
-            and x.dtype == torch.float16
-            and self.weight.dtype == torch.float16
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and self.weight.dtype == x.dtype
             and x.is_cuda
             and x.is_contiguous()
             and self.weight.device == x.device
             and self.weight.is_contiguous()
         ):
+            from vllm.attpatt_v100 import bf16 as _v100_bf16
             from vllm.attpatt_v100 import ops as _v100_ops
 
             if (
                 _v100_ops.is_sm70(x.device)
+                and _v100_bf16.sm70_low_prec_dtype_ok(x.dtype)
                 and _v100_ops.is_16b_aligned(x)
                 and _v100_ops.is_16b_aligned(self.weight)
             ):
@@ -268,7 +272,7 @@ class GemmaRMSNorm(CustomOp):
                         True,
                     ).view(orig_shape)
                 elif (
-                    residual.dtype == torch.float16
+                    residual.dtype == x.dtype
                     and residual.is_cuda
                     and residual.device == x.device
                     and residual.is_contiguous()
@@ -560,13 +564,13 @@ def _fla_rms_norm_gated(
     if (
         z is not None
         and x.is_cuda
-        and x.dtype == torch.float16
-        and z.dtype == torch.float16
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and z.dtype == x.dtype
         and x.shape == z.shape
         and x.ndim in (2, 3)
         and x.shape[-1] == 128
         and weight.numel() == 128
-        and weight.dtype in (torch.float16, torch.float32)
+        and weight.dtype in (x.dtype, torch.float32)
         and group_size in (None, 128)
         and activation in ("silu", "swish", "sigmoid")
     ):
@@ -579,10 +583,12 @@ def _fla_rms_norm_gated(
             x_ok = x.stride(1) == 1 and x.stride(0) % 8 == 0
             z_ok = z.stride(1) == 1 and z.stride(0) % 8 == 0
         if x_ok and z_ok:
+            from vllm.attpatt_v100 import bf16 as _v100_bf16
             from vllm.attpatt_v100 import ops as _v100_ops
 
             if (
                 _v100_ops.gdn_gated_rmsnorm_enabled(x.device)
+                and _v100_bf16.sm70_low_prec_dtype_ok(x.dtype)
                 and _v100_ops.is_16b_aligned(x)
                 and _v100_ops.is_16b_aligned(z)
             ):

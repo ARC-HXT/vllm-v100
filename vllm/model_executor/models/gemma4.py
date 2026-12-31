@@ -25,6 +25,7 @@ from itertools import islice
 import torch
 from torch import nn
 
+from vllm.attpatt_v100 import bf16 as _v100_bf16
 from vllm.attpatt_v100.ops import is_16b_aligned as _v100_is_16b_aligned
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
@@ -325,6 +326,16 @@ class Gemma4MLP(nn.Module):
             )
             x, _ = self.down_proj(x)
             return x
+        if (
+            self._sm70_fused_act_type >= 0
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+        ):
+            out = _v100_bf16.apply_bf16_fused_mlp(
+                self.gate_up_proj, self.down_proj, x, self._sm70_fused_act_type
+            )
+            if out is not None:
+                return out
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
@@ -594,10 +605,24 @@ class Gemma4Attention(nn.Module):
             q, _ = self.q_proj(hidden_states)
             if (
                 self._use_sm70_fused_qk_rope
-                and q.dtype == torch.float16
+                and q.is_cuda
+                and q.dtype in (torch.float16, torch.bfloat16)
+                and _v100_bf16.sm70_low_prec_dtype_ok(q.dtype)
                 and q.ndim == 2
+                and q.stride(1) == 1
+                and q.stride(0) % 8 == 0
+                and positions.is_cuda
+                and positions.device == q.device
                 and positions.ndim == 1
                 and positions.dtype == torch.int64
+                and positions.is_contiguous()
+                and self.q_norm.weight.device == q.device
+                and self.q_norm.weight.dtype == q.dtype
+                and self.q_norm.weight.is_contiguous()
+                and self.rotary_emb.cos_sin_cache.device == q.device
+                and self.rotary_emb.cos_sin_cache.is_contiguous()
+                and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, q.dtype)
+                and _v100_is_16b_aligned(q)
             ):
                 torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
                     q,
@@ -627,7 +652,8 @@ class Gemma4Attention(nn.Module):
             if (
                 self._use_sm70_fused_qk_rope
                 and qkv.is_cuda
-                and qkv.dtype == torch.float16
+                and qkv.dtype in (torch.float16, torch.bfloat16)
+                and _v100_bf16.sm70_low_prec_dtype_ok(qkv.dtype)
                 and qkv.ndim == 2
                 and qkv.stride(1) == 1
                 and qkv.stride(0) % 8 == 0
@@ -637,14 +663,14 @@ class Gemma4Attention(nn.Module):
                 and positions.dtype == torch.int64
                 and positions.is_contiguous()
                 and self.q_norm.weight.device == qkv.device
-                and self.q_norm.weight.dtype == torch.float16
+                and self.q_norm.weight.dtype == qkv.dtype
                 and self.q_norm.weight.is_contiguous()
                 and self.k_norm.weight.device == qkv.device
-                and self.k_norm.weight.dtype == torch.float16
+                and self.k_norm.weight.dtype == qkv.dtype
                 and self.k_norm.weight.is_contiguous()
                 and self.rotary_emb.cos_sin_cache.device == qkv.device
                 and self.rotary_emb.cos_sin_cache.is_contiguous()
-                and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, torch.float16)
+                and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, qkv.dtype)
                 and _v100_is_16b_aligned(qkv)
             ):
                 torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
@@ -864,8 +890,14 @@ class Gemma4DecoderLayer(nn.Module):
         residual = hidden_states
         use_sm70_norm = (
             self._use_sm70_fused_norm
-            and residual.dtype == torch.float16
+            and residual.is_cuda
+            and residual.dtype in (torch.float16, torch.bfloat16)
+            and _v100_bf16.sm70_low_prec_dtype_ok(residual.dtype)
             and residual.ndim == 2
+            and residual.is_contiguous()
+            and self.input_layernorm.weight.dtype == residual.dtype
+            and self.layer_scalar.dtype in (residual.dtype, torch.float32)
+            and _v100_is_16b_aligned(residual)
         )
 
         if pre_normed_hidden is not None:

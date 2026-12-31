@@ -29,6 +29,7 @@ _pack_audit: dict[str, Any] = {
 _ops_reg_lock = threading.Lock()
 _ops_registered = False
 _bf16_linear_op = _bf16_linear_f32_op = _bf16_embedding_op = None
+_bf16_linear_prepacked_op = _bf16_gate_up_act_pack_op = None
 _cls_cache: dict[str, type] = {}
 
 
@@ -53,6 +54,12 @@ def bf16_moe_ops_available() -> bool:
     )
 
 
+def bf16_fusion_ops_available() -> bool:
+    return bf16_ops_available() and hasattr(
+        torch.ops._attpatt_v100_ops, "bf16_gate_up_act_pack"
+    )
+
+
 def v100_bf16_enabled(device_capability: Any = None) -> bool:
     raw = os.environ.get("ATTPATT_V100_BF16")
     if raw is not None and raw.strip().lower() in _OFF_VALUES:
@@ -60,6 +67,15 @@ def v100_bf16_enabled(device_capability: Any = None) -> bool:
     if device_capability is not None:
         return _is_cap_sm70(device_capability) and bf16_ops_available()
     return _v100_ops.is_sm70() and bf16_ops_available()
+
+
+def sm70_low_prec_dtype_ok(dtype: torch.dtype) -> bool:
+    """True for FP16 always, or BF16 when ATTPATT_V100_BF16 is active."""
+    if dtype == torch.float16:
+        return True
+    if dtype == torch.bfloat16:
+        return v100_bf16_enabled((7, 0))
+    return False
 
 
 def reset_packing_audit() -> None:
@@ -192,7 +208,7 @@ def _bf16_linear_impl(
                     )
                     return y
     return torch.ops._attpatt_v100_ops.bf16_linear_rowcol(
-        x, w16, ew_rows, int(ew_scalar), bias, 128
+        x, w16, ew_rows, int(ew_scalar), bias, 256
     )
 
 
@@ -207,7 +223,57 @@ def _bf16_linear_f32_impl(
     if bias is not None and bias.dtype not in (torch.bfloat16, torch.float32):
         bias = bias.to(torch.float32)
     return torch.ops._attpatt_v100_ops.bf16_linear_rowcol_f32(
-        x, w16, ew_rows, int(ew_scalar), bias, 128
+        x, w16, ew_rows, int(ew_scalar), bias, 256
+    )
+
+
+def _bf16_linear_prepacked_impl(
+    x16: torch.Tensor,
+    ex: torch.Tensor,
+    w16: torch.Tensor,
+    ew_rows: torch.Tensor | None,
+    ew_scalar: int,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    _v100_ops.ensure_prewarmed(x16.device)
+    n, k = w16.shape
+    if k > 0 and n > 0 and x16.numel() > 0:
+        m = x16.numel() // k
+        if (
+            1 <= m <= _v100_ops.GEMM_MAX_M
+            and (k & 7) == 0
+            and w16.is_contiguous()
+            and _v100_ops.is_16b_aligned(w16)
+        ):
+            x2 = x16.view(m, k) if x16.is_contiguous() else x16.contiguous().view(m, k)
+            bc = bias if (bias is None or bias.is_contiguous()) else bias.contiguous()
+            if _v100_ops.is_16b_aligned(x2) and (
+                bc is None or _v100_ops.is_16b_aligned(bc)
+            ):
+                ws = _v100_ops.get_skinny_gemm_workspace(x16.device, m, n, k)
+                if ws is not None:
+                    y = x16.new_empty((*x16.shape[:-1], n), dtype=torch.bfloat16)
+                    torch.ops._attpatt_v100_ops.skinny_gemm_bf16_prepacked(
+                        x2, ex, w16, ew_rows, int(ew_scalar), bc, ws, y.view(m, n)
+                    )
+                    return y
+    return torch.ops._attpatt_v100_ops.bf16_linear_prepacked(
+        x16, ex, w16, ew_rows, int(ew_scalar), bias, 256
+    )
+
+
+def _bf16_gate_up_act_pack_impl(
+    x_bf16: torch.Tensor | None,
+    x16_opt: torch.Tensor | None,
+    ex_opt: torch.Tensor | None,
+    w_gu16: torch.Tensor,
+    ew_gu: torch.Tensor | None,
+    ew_gu_scalar: int,
+    act_type: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _v100_ops.ensure_prewarmed(w_gu16.device)
+    return torch.ops._attpatt_v100_ops.bf16_gate_up_act_pack(
+        x_bf16, x16_opt, ex_opt, w_gu16, ew_gu, int(ew_gu_scalar), int(act_type), 256
     )
 
 
@@ -221,6 +287,7 @@ def _bf16_embed_impl(
 
 def _ensure_custom_ops_registered() -> None:
     global _ops_registered, _bf16_linear_op, _bf16_linear_f32_op, _bf16_embedding_op
+    global _bf16_linear_prepacked_op, _bf16_gate_up_act_pack_op
     if _ops_registered:
         return
     with _ops_reg_lock:
@@ -234,6 +301,19 @@ def _ensure_custom_ops_registered() -> None:
         def _fake_lin(dt: torch.dtype):
             return lambda x, w, er, es, b: x.new_empty(
                 (*x.shape[:-1], w.shape[0]), dtype=dt
+            )
+
+        def _fake_prepacked(x16, ex, w, er, es, b):
+            return x16.new_empty((*x16.shape[:-1], w.shape[0]), dtype=torch.bfloat16)
+
+        def _fake_gu_act_pack(xb, x16, ex, w, er, es, at):
+            ref = x16 if x16 is not None else xb
+            assert ref is not None
+            d = w.shape[0] // 2
+            m = ref.numel() // max(1, ref.shape[-1]) if ref.ndim > 1 else 1
+            return (
+                w.new_empty((*ref.shape[:-1], d), dtype=torch.float16),
+                w.new_empty((m,), dtype=torch.int16),
             )
 
         specs = (
@@ -250,12 +330,28 @@ def _ensure_custom_ops_registered() -> None:
                     (*idx.shape, w.shape[1]), dtype=torch.bfloat16
                 ),
             ),
+            (
+                "attpatt_v100_bf16_linear_prepacked",
+                _bf16_linear_prepacked_impl,
+                _fake_prepacked,
+            ),
+            (
+                "attpatt_v100_bf16_gate_up_act_pack",
+                _bf16_gate_up_act_pack_impl,
+                _fake_gu_act_pack,
+            ),
         )
         ops_out = []
         for name, fn, fake in specs:
             direct_register_custom_op(name, fn, fake_impl=fake)
             ops_out.append(eager_bypass_custom_op(name, fn))
-        _bf16_linear_op, _bf16_linear_f32_op, _bf16_embedding_op = ops_out
+        (
+            _bf16_linear_op,
+            _bf16_linear_f32_op,
+            _bf16_embedding_op,
+            _bf16_linear_prepacked_op,
+            _bf16_gate_up_act_pack_op,
+        ) = ops_out
         _ops_registered = True
 
 
@@ -387,6 +483,18 @@ class _Volta2DMethodMixin:
 
     def apply(self, layer, x, bias=None) -> torch.Tensor:
         return _apply_2d(layer, x, bias)
+
+    def apply_prepacked(
+        self, layer, x16: torch.Tensor, ex: torch.Tensor, bias=None
+    ) -> torch.Tensor:
+        _ensure_custom_ops_registered()
+        w16, ew = layer.weight_packed, layer.weight_exp
+        if ew.device != w16.device:
+            ew = ew.to(w16.device)
+            layer.weight_exp = ew
+        if bias is not None and bias.dtype != torch.bfloat16:
+            bias = bias.to(torch.bfloat16)
+        return _bf16_linear_prepacked_op(x16, ex, w16, ew, 0, bias)
 
     def apply_f32(self, layer, x, bias=None) -> torch.Tensor:
         return _apply_2d(layer, x, bias, force_f32=True)
@@ -805,6 +913,220 @@ def maybe_volta_bf16_moe_method(
     ):
         return None
     return _get_moe_method_cls()(moe_config)
+
+
+def _is_packed_bf16_linear(layer: Any, expected_cls: type) -> bool:
+    return (
+        type(layer) is expected_cls
+        and hasattr(layer, "weight_packed")
+        and hasattr(layer, "weight_exp")
+        and hasattr(layer.quant_method, "apply_prepacked")
+    )
+
+
+def rmsnorm_pack_bf16(
+    norm_layer: Any,
+    x: torch.Tensor,
+    *,
+    unit_offset: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fused BF16 RMSNorm + FP16 activation row pack -> (x16, ex)."""
+    from vllm import envs
+
+    if (
+        not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or x.ndim != 2
+        or x.stride(1) != 1
+        or envs.VLLM_BATCH_INVARIANT
+        or not getattr(norm_layer, "has_weight", True)
+        or getattr(norm_layer, "variance_size_override", None) is not None
+        or norm_layer.weight.dtype != torch.bfloat16
+        or norm_layer.weight.device != x.device
+        or not norm_layer.weight.is_contiguous()
+        or not v100_bf16_enabled((7, 0))
+        or not _v100_ops.fused_norm_rope_enabled(x.device)
+        or not bf16_fusion_ops_available()
+    ):
+        return None
+    return torch.ops._attpatt_v100_ops.bf16_rmsnorm_pack(
+        x, norm_layer.weight, float(norm_layer.variance_epsilon), bool(unit_offset)
+    )
+
+
+def add_rmsnorm_pack_bf16(
+    norm_layer: Any,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    unit_offset: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fused BF16 in-place residual-add + RMSNorm + FP16 row pack -> (x16, ex)."""
+    from vllm import envs
+
+    if (
+        not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or x.ndim != 2
+        or x.stride(1) != 1
+        or not residual.is_cuda
+        or residual.dtype != torch.bfloat16
+        or residual.device != x.device
+        or residual.shape != x.shape
+        or residual.stride(1) != 1
+        or (residual.shape[0] > 1 and residual.stride(0) < residual.shape[1])
+        or envs.VLLM_BATCH_INVARIANT
+        or not getattr(norm_layer, "has_weight", True)
+        or getattr(norm_layer, "variance_size_override", None) is not None
+        or norm_layer.weight.dtype != torch.bfloat16
+        or norm_layer.weight.device != x.device
+        or not norm_layer.weight.is_contiguous()
+        or not v100_bf16_enabled((7, 0))
+        or not _v100_ops.fused_norm_rope_enabled(x.device)
+        or not bf16_fusion_ops_available()
+    ):
+        return None
+    return torch.ops._attpatt_v100_ops.bf16_add_rmsnorm_pack(
+        x,
+        residual,
+        norm_layer.weight,
+        float(norm_layer.variance_epsilon),
+        bool(unit_offset),
+    )
+
+
+def apply_prepacked_column_linear(
+    layer: Any, x16: torch.Tensor, ex: torch.Tensor
+) -> torch.Tensor:
+    """Run ColumnParallelLinear/QKVParallelLinear from prepacked (x16, ex)."""
+    bias = layer.bias if not layer.skip_bias_add else None
+    output_parallel = layer.quant_method.apply_prepacked(layer, x16, ex, bias)
+    if layer.gather_output and layer.tp_size > 1:
+        from vllm.distributed import tensor_model_parallel_all_gather
+
+        return tensor_model_parallel_all_gather(output_parallel)
+    return output_parallel
+
+
+def apply_prepacked_row_linear(
+    layer: Any, x16: torch.Tensor, ex: torch.Tensor
+) -> torch.Tensor:
+    """Run RowParallelLinear from prepacked (x16, ex), preserving TP all-reduce."""
+    bias = None if (layer.tp_rank > 0 or layer.skip_bias_add) else layer.bias
+    output_parallel = layer.quant_method.apply_prepacked(layer, x16, ex, bias)
+    if layer.reduce_results and layer.tp_size > 1:
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        return tensor_model_parallel_all_reduce(output_parallel)
+    return output_parallel
+
+
+def maybe_bf16_norm_pack_for_qkv(
+    norm_layer: Any,
+    qkv_proj: Any,
+    x: torch.Tensor,
+    residual: torch.Tensor | None,
+    *,
+    unit_offset: bool = False,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor] | None:
+    """Fused (add+)RMSNorm+pack feeding a packed BF16 QKVParallelLinear."""
+    from vllm.model_executor.layers.linear import QKVParallelLinear
+
+    if not (
+        _is_packed_bf16_linear(qkv_proj, QKVParallelLinear)
+        and not qkv_proj.skip_bias_add
+    ):
+        return None
+    if residual is None:
+        pre = rmsnorm_pack_bf16(norm_layer, x, unit_offset=unit_offset)
+        return (pre, x) if pre is not None else None
+    pre = add_rmsnorm_pack_bf16(norm_layer, x, residual, unit_offset=unit_offset)
+    return (pre, residual) if pre is not None else None
+
+
+def apply_bf16_fused_mlp(
+    gate_up_proj: Any,
+    down_proj: Any,
+    x: torch.Tensor | None,
+    act_type: int,
+    *,
+    prepacked: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor | None:
+    """Fused BF16 GateUp+Act+Pack -> prepacked RowParallelLinear down_proj."""
+    from vllm.model_executor.layers.linear import (
+        MergedColumnParallelLinear,
+        RowParallelLinear,
+    )
+
+    if prepacked is not None:
+        x16_opt, ex_opt = prepacked
+        x_bf16 = None
+        dev = x16_opt.device
+    else:
+        if x is None or not x.is_cuda or x.dtype != torch.bfloat16 or x.ndim < 2:
+            return None
+        x_bf16, x16_opt, ex_opt = x, None, None
+        dev = x.device
+
+    if (
+        act_type not in (0, 1)
+        or not v100_bf16_enabled((7, 0))
+        or not _v100_ops.fused_mlp_enabled(dev)
+        or not bf16_fusion_ops_available()
+        or not _is_packed_bf16_linear(gate_up_proj, MergedColumnParallelLinear)
+        or not _is_packed_bf16_linear(down_proj, RowParallelLinear)
+        or gate_up_proj.bias is not None
+        or gate_up_proj.gather_output
+        or not down_proj.input_is_parallel
+        or down_proj.skip_bias_add
+    ):
+        return None
+    _ensure_custom_ops_registered()
+    w_gu, ew_gu = gate_up_proj.weight_packed, gate_up_proj.weight_exp
+    if ew_gu.device != w_gu.device:
+        ew_gu = ew_gu.to(w_gu.device)
+        gate_up_proj.weight_exp = ew_gu
+    mid16, e_mid = _bf16_gate_up_act_pack_op(
+        x_bf16, x16_opt, ex_opt, w_gu, ew_gu, 0, int(act_type)
+    )
+    return apply_prepacked_row_linear(down_proj, mid16, e_mid)
+
+
+def apply_bf16_norm_pack_mlp(
+    norm_layer: Any,
+    mlp: Any,
+    x: torch.Tensor,
+    residual: torch.Tensor | None,
+    act_type: int = 0,
+    *,
+    unit_offset: bool = False,
+) -> torch.Tensor | None:
+    """Fused BF16 add+RMSNorm+pack -> GateUp+Act+Pack -> prepacked down_proj."""
+    from vllm.model_executor.layers.linear import (
+        MergedColumnParallelLinear,
+        RowParallelLinear,
+    )
+
+    if (
+        residual is None
+        or act_type not in (0, 1)
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or not _v100_ops.fused_mlp_enabled(x.device)
+        or not _is_packed_bf16_linear(mlp.gate_up_proj, MergedColumnParallelLinear)
+        or not _is_packed_bf16_linear(mlp.down_proj, RowParallelLinear)
+        or mlp.gate_up_proj.bias is not None
+        or mlp.gate_up_proj.gather_output
+        or not mlp.down_proj.input_is_parallel
+        or mlp.down_proj.skip_bias_add
+    ):
+        return None
+    pre = add_rmsnorm_pack_bf16(norm_layer, x, residual, unit_offset=unit_offset)
+    if pre is None:
+        return None
+    return apply_bf16_fused_mlp(
+        mlp.gate_up_proj, mlp.down_proj, None, act_type, prepacked=pre
+    )
 
 
 def __getattr__(name: str) -> Any:

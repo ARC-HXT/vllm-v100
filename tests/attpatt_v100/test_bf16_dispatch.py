@@ -475,3 +475,87 @@ def test_triton_attn_unified_routing_and_kv_cache_gate(monkeypatch) -> None:
         )
         is True
     )
+
+
+def test_r3b_low_prec_hook_gate_and_prepacked_tp_allreduce(monkeypatch) -> None:
+    """R3B rollback switches, dtype gates, and TP=2 RowParallel all-reduce."""
+    from vllm.attpatt_v100 import bf16 as v100_bf16
+    from vllm.attpatt_v100 import ops as v100_ops
+
+    _enable_v100_bf16(monkeypatch, enabled=True)
+    assert v100_bf16.sm70_low_prec_dtype_ok(torch.float16) is True
+    assert v100_bf16.sm70_low_prec_dtype_ok(torch.bfloat16) is True
+    assert v100_bf16.sm70_low_prec_dtype_ok(torch.float32) is False
+
+    monkeypatch.setenv("ATTPATT_V100_BF16", "0")
+    assert v100_bf16.sm70_low_prec_dtype_ok(torch.float16) is True
+    assert v100_bf16.sm70_low_prec_dtype_ok(torch.bfloat16) is False
+    monkeypatch.setenv("ATTPATT_V100_BF16", "1")
+
+    # Verify apply_prepacked_row_linear preserves TP all-reduce & rank-0 bias.
+    calls: list[tuple[torch.Tensor | None, str]] = []
+
+    class _FakeQM:
+        def apply_prepacked(self, layer, x16, ex, bias=None):
+            calls.append((bias, "apply_prepacked"))
+            return torch.ones((x16.shape[0], 16), dtype=torch.bfloat16)
+
+    import vllm.distributed as dist_mod
+
+    ar_calls: list[torch.Tensor] = []
+    monkeypatch.setattr(
+        dist_mod,
+        "tensor_model_parallel_all_reduce",
+        lambda t: (ar_calls.append(t), t * 2)[1],
+    )
+
+    bias_t = torch.ones(16, dtype=torch.bfloat16)
+    x16 = torch.zeros(4, 8, dtype=torch.float16)
+    ex = torch.zeros(4, dtype=torch.int16)
+
+    # TP=2, rank=0, reduce_results=True -> bias passed & all_reduce called.
+    row_r0 = SimpleNamespace(
+        tp_rank=0,
+        tp_size=2,
+        skip_bias_add=False,
+        reduce_results=True,
+        bias=bias_t,
+        quant_method=_FakeQM(),
+    )
+    out0 = v100_bf16.apply_prepacked_row_linear(row_r0, x16, ex)
+    assert calls[-1][0] is bias_t and len(ar_calls) == 1
+    assert float(out0[0, 0]) == 2.0
+
+    # TP=2, rank=1, reduce_results=True -> bias suppressed (None) & all_reduce called.
+    row_r1 = SimpleNamespace(
+        tp_rank=1,
+        tp_size=2,
+        skip_bias_add=False,
+        reduce_results=True,
+        bias=bias_t,
+        quant_method=_FakeQM(),
+    )
+    _ = v100_bf16.apply_prepacked_row_linear(row_r1, x16, ex)
+    assert calls[-1][0] is None and len(ar_calls) == 2
+
+    # TP=2, reduce_results=False -> no all_reduce.
+    row_no_ar = SimpleNamespace(
+        tp_rank=0,
+        tp_size=2,
+        skip_bias_add=False,
+        reduce_results=False,
+        bias=None,
+        quant_method=_FakeQM(),
+    )
+    out_no_ar = v100_bf16.apply_prepacked_row_linear(row_no_ar, x16, ex)
+    assert len(ar_calls) == 2 and float(out_no_ar[0, 0]) == 1.0
+
+    # ATTPATT_V100_BF16=0 disables apply_bf16_fused_mlp immediately.
+    monkeypatch.setenv("ATTPATT_V100_BF16", "0")
+    monkeypatch.setattr(v100_ops, "fused_mlp_enabled", lambda dev=None: True)
+    assert (
+        v100_bf16.apply_bf16_fused_mlp(
+            SimpleNamespace(), SimpleNamespace(), torch.zeros(2, 8), 0
+        )
+        is None
+    )

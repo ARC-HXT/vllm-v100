@@ -189,10 +189,10 @@ def fused_qk_rmsnorm_rope_gate(
     """
     if (
         q_gate.is_cuda
-        and q_gate.dtype == torch.float16
-        and k.dtype == torch.float16
-        and q_weight.dtype == torch.float16
-        and k_weight.dtype == torch.float16
+        and q_gate.dtype in (torch.float16, torch.bfloat16)
+        and k.dtype == q_gate.dtype
+        and q_weight.dtype == q_gate.dtype
+        and k_weight.dtype == q_gate.dtype
         and head_dim in (128, 256)
         and rotary_dim in (32, 64, 128, 256)
         and rotary_dim <= head_dim
@@ -207,7 +207,7 @@ def fused_qk_rmsnorm_rope_gate(
         and q_weight.is_contiguous()
         and k_weight.is_contiguous()
         and cos_sin_cache.stride(-1) == 1
-        and cos_sin_cache.dtype in (torch.float16, torch.float32)
+        and cos_sin_cache.dtype in (q_gate.dtype, torch.float32)
         and positions.dtype in (torch.int32, torch.int64)
         and (
             (positions.ndim == 1 and positions.shape[0] == q_gate.shape[0])
@@ -219,10 +219,12 @@ def fused_qk_rmsnorm_rope_gate(
         )
         and _sm70_qkrg_available(q_gate.device)
     ):
+        from vllm.attpatt_v100 import bf16 as _v100_bf16
         from vllm.attpatt_v100.ops import is_16b_aligned as _is_16b_aligned
 
         if (
-            _is_16b_aligned(q_gate)
+            _v100_bf16.sm70_low_prec_dtype_ok(q_gate.dtype)
+            and _is_16b_aligned(q_gate)
             and _is_16b_aligned(k)
             and _is_16b_aligned(q_weight)
             and _is_16b_aligned(k_weight)

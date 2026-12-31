@@ -32,6 +32,7 @@ import torch
 from torch import nn
 from transformers import LlamaConfig
 
+from vllm.attpatt_v100 import bf16 as _v100_bf16
 from vllm.attpatt_v100.ops import is_16b_aligned as _v100_is_16b_aligned
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
@@ -137,6 +138,12 @@ class LlamaMLP(nn.Module):
             )
             x, _ = self.down_proj(x)
             return x
+        if x.is_cuda and x.dtype == torch.bfloat16:
+            out = _v100_bf16.apply_bf16_fused_mlp(
+                self.gate_up_proj, self.down_proj, x, 0
+            )
+            if out is not None:
+                return out
         x, _ = self.gate_up_proj(x)
         x = maybe_fused_act_quant(self.act_fn, x, self.down_proj)
         x, _ = self.down_proj(x)
@@ -267,7 +274,8 @@ class LlamaAttention(nn.Module):
         if (
             self._use_sm70_qkv_rope
             and qkv.is_cuda
-            and qkv.dtype == torch.float16
+            and qkv.dtype in (torch.float16, torch.bfloat16)
+            and _v100_bf16.sm70_low_prec_dtype_ok(qkv.dtype)
             and qkv.ndim == 2
             and qkv.stride(1) == 1
             and qkv.stride(0) % 8 == 0
@@ -278,7 +286,7 @@ class LlamaAttention(nn.Module):
             and positions.is_contiguous()
             and self.rotary_emb.cos_sin_cache.device == qkv.device
             and self.rotary_emb.cos_sin_cache.is_contiguous()
-            and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, torch.float16)
+            and self.rotary_emb.cos_sin_cache.dtype in (torch.float32, qkv.dtype)
             and _v100_is_16b_aligned(qkv)
         ):
             torch.ops._attpatt_v100_ops.qkv_rope_inplace_fp16(

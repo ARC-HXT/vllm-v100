@@ -73,8 +73,8 @@ def fused_sigmoid_gate_mul(
     if (
         scale is None
         and x.is_cuda
-        and x.dtype == torch.float16
-        and gate.dtype == torch.float16
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and gate.dtype == x.dtype
         and x.ndim == 2
         and x.shape == gate.shape
         and x.stride(1) == 1
@@ -84,9 +84,14 @@ def fused_sigmoid_gate_mul(
         and gate.stride(0) % 8 == 0
         and _sm70_sgm_available(x.device)
     ):
+        from vllm.attpatt_v100 import bf16 as _v100_bf16
         from vllm.attpatt_v100.ops import is_16b_aligned as _is_16b_aligned
 
-        if _is_16b_aligned(x) and _is_16b_aligned(gate):
+        if (
+            _v100_bf16.sm70_low_prec_dtype_ok(x.dtype)
+            and _is_16b_aligned(x)
+            and _is_16b_aligned(gate)
+        ):
             return torch.ops._attpatt_v100_ops.fused_sigmoid_gate_mul_fp16(x, gate)
     if (
         x.ndim != 2

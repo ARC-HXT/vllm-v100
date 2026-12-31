@@ -117,19 +117,21 @@ def fused_gdn_gated_rms_norm(
     if (
         not quant_fp8
         and head_v_dim == 128
-        and x.dtype == torch.float16
-        and z.dtype == torch.float16
-        and out.dtype == torch.float16
-        and weight.dtype in (torch.float16, torch.float32)
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and z.dtype == x.dtype
+        and out.dtype == x.dtype
+        and weight.dtype in (x.dtype, torch.float32)
         and x.stride(0) % 8 == 0
         and z.stride(0) % 8 == 0
         and out.stride(0) % 8 == 0
         and activation in ("silu", "swish", "sigmoid")
     ):
+        from vllm.attpatt_v100 import bf16 as _v100_bf16
         from vllm.attpatt_v100 import ops as _v100_ops
 
         if (
             _v100_ops.fused_norm_rope_enabled(x.device)
+            and _v100_bf16.sm70_low_prec_dtype_ok(x.dtype)
             and _v100_ops.is_16b_aligned(x)
             and _v100_ops.is_16b_aligned(z)
             and _v100_ops.is_16b_aligned(out)

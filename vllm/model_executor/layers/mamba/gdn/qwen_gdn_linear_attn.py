@@ -2690,16 +2690,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ) -> None:
         if (
             x.is_cuda
-            and x.dtype == torch.float16
-            and output_gate.dtype == torch.float16
-            and out.dtype == torch.float16
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and output_gate.dtype == x.dtype
+            and out.dtype == x.dtype
             and x.ndim == 3
             and output_gate.shape == x.shape
             and out.shape == x.shape
             and x.shape[2] == 128
             and self.norm.bias is None
             and self.norm.weight.numel() == 128
-            and self.norm.weight.dtype in (torch.float16, torch.float32)
+            and self.norm.weight.dtype in (x.dtype, torch.float32)
             and self.norm.group_size in (None, 128)
             and self.norm.activation in ("silu", "swish", "sigmoid")
             and x.is_contiguous()
@@ -2708,10 +2708,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and output_gate.stride(1) == 128
             and output_gate.stride(0) % 8 == 0
         ):
+            from vllm.attpatt_v100 import bf16 as _v100_bf16
             from vllm.attpatt_v100 import ops as _v100_ops
 
             if (
                 _v100_ops.gdn_gated_rmsnorm_enabled(x.device)
+                and _v100_bf16.sm70_low_prec_dtype_ok(x.dtype)
                 and _v100_ops.is_16b_aligned(x)
                 and _v100_ops.is_16b_aligned(output_gate)
                 and _v100_ops.is_16b_aligned(out)
