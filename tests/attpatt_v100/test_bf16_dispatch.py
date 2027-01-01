@@ -20,7 +20,7 @@ def _stub_c_stable_libtorch(monkeypatch) -> None:
     if "vllm._C_stable_libtorch" not in sys.modules:
         try:
             import vllm._C_stable_libtorch  # noqa: F401
-        except ModuleNotFoundError:
+        except (ImportError, OSError):
             monkeypatch.setitem(
                 sys.modules,
                 "vllm._C_stable_libtorch",
