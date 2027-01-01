@@ -835,6 +835,17 @@ def test_bf16_attn_int64_metadata_and_alignment_checks() -> None:
     with pytest.raises(RuntimeError):
         torch.ops._attpatt_v100_ops.reshape_and_cache_bf16(k_bad, v_ok, kv_raw, slots)
 
+    # P2-2: bidir_attn_d128_bf16 accepts 4B-aligned (non-16B) out ptr & even stride.
+    raw_o = torch.empty(m, hq, d + 2, dtype=torch.bfloat16, device=dev)
+    o_4b = raw_o[:, :, 2:]  # 4-byte aligned, NOT 16-byte aligned, stride(1)=d+2 even
+    qb = torch.randn(m, hq, d, generator=g, device=dev, dtype=torch.bfloat16)
+    kb = torch.randn(m, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+    vb = torch.randn(m, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+    v100_ops.bidir_attn_d128_bf16(qb, kb, vb, o_4b, cu32, m, scale)
+    ref_4b = _ref_bidir_varlen(qb, kb, vb, [m], scale)
+    assert torch.isfinite(o_4b).all()
+    assert _rel_l2(o_4b, ref_4b) < 1.5e-2
+
 
 def test_bf16_attn_first_call_inside_cuda_graph_without_prior_eager() -> None:
     """P1-4: First call directly inside CUDA Graph capture (zero eager warmup)."""
@@ -973,3 +984,514 @@ def test_bf16_attn_negative_dot_overflow_zero_and_two_tile_recovery():
     v100_ops.bidir_attn_d128_bf16(qb, kb, vb, ob, cu, seq_l, 128**-0.5)
     assert torch.isfinite(ob).all(), "NaN/Inf in bidir 2M two-tile recovery"
     assert _rel_l2(ob, torch.full_like(ob, 3.0, dtype=torch.float32)) < 2e-2
+
+
+def _ref_causal_f64(
+    q: torch.Tensor,
+    ks: torch.Tensor,
+    vs: torch.Tensor,
+    scale: float,
+    window: int = 0,
+) -> torch.Tensor:
+    """Exact FP64 single-request causal reference (immune to FP32 dot rounding)."""
+    m, hq, _ = q.shape
+    seq_l, hkv, _ = ks.shape
+    gq = hq // hkv
+    qb, kf, vf = q.double(), ks.double(), vs.double()
+    q_pos = torch.arange(seq_l - m, seq_l, device=q.device)[:, None]
+    k_pos = torch.arange(seq_l, device=q.device)[None, :]
+    valid = k_pos <= q_pos
+    if window > 0:
+        valid = valid & (k_pos >= (q_pos - window + 1))
+    out = torch.empty_like(q, dtype=torch.float64)
+    for h in range(hq):
+        kvh = h // gq
+        scores = (qb[:, h, :] @ kf[:, kvh, :].t()) * scale
+        scores = scores.masked_fill(~valid, float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        out[:, h, :] = probs @ vf[:, kvh, :]
+    return out
+
+
+def _ref_bidir_f64(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float
+) -> torch.Tensor:
+    """Exact FP64 single-request bidirectional reference."""
+    hq, hkv = q.shape[1], k.shape[1]
+    gq = hq // hkv
+    qf, kf, vf = q.double(), k.double(), v.double()
+    out = torch.empty_like(q, dtype=torch.float64)
+    for h in range(hq):
+        kvh = h // gq
+        scores = (qf[:, h, :] @ kf[:, kvh, :].t()) * scale
+        probs = torch.softmax(scores, dim=-1)
+        out[:, h, :] = probs @ vf[:, kvh, :]
+    return out
+
+
+@pytest.mark.parametrize("head_dim", [128, 256, 512])
+def test_r6_p0_1_cold_per_row_no_cross_row_zeroing(head_dim: int) -> None:
+    """P0-1: 1e15 + 1.0 intra-tile outliers must not zero neighbor rows on cold path."""
+    dev = torch.device("cuda")
+    hq, hkv, seq_l, page = 4, 2, 32, 16
+    scale = 1.0 / math.sqrt(head_dim)
+    cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+    sk = torch.tensor([seq_l], dtype=torch.int32, device=dev)
+
+    # 1a. Causal future V[1] = 1e15 (invisible to row 0), V[0] = 1.0
+    q = torch.ones(seq_l, hq, head_dim, dtype=torch.bfloat16, device=dev)
+    ks = torch.ones(seq_l, hkv, head_dim, dtype=torch.bfloat16, device=dev)
+    vs = torch.ones(seq_l, hkv, head_dim, dtype=torch.bfloat16, device=dev)
+    vs[1] = 1e15
+    kc, vc, bt = _make_paged_kv([ks], [vs], page, strided_vllm=True, seed=101)
+    out = torch.empty_like(q)
+    v100_ops.sw_prefill_bf16(q, kc, vc, out, bt, cu, sk, seq_l, scale, 0, 0.0)
+    assert torch.isfinite(out).all()
+    assert _rel_l2(out[0], torch.ones_like(out[0], dtype=torch.float64)) < 2e-2
+
+    # 1b. Same Q-tile Q[0] = 1e15 alongside Q[1] = 2.0 (K[0]=-2, K[1]=+2)
+    q2 = torch.full((seq_l, hq, head_dim), 2.0, dtype=torch.bfloat16, device=dev)
+    q2[0] = 1e15
+    k2 = torch.full((seq_l, hkv, head_dim), -2.0, dtype=torch.bfloat16, device=dev)
+    k2[1] = 2.0
+    v2 = torch.ones(seq_l, hkv, head_dim, dtype=torch.bfloat16, device=dev)
+    v2[1] = 10.0
+    kc2, vc2, bt2 = _make_paged_kv([k2], [v2], page, strided_vllm=True, seed=102)
+    out2 = torch.empty_like(q2)
+    v100_ops.sw_prefill_bf16(q2, kc2, vc2, out2, bt2, cu, sk, seq_l, scale, 0, 0.0)
+    ref2 = _ref_causal_f64(q2, k2, v2, scale)
+    assert torch.isfinite(out2).all()
+    assert _rel_l2(out2[1], ref2[1]) < 2e-2
+
+    # 1c. Causal future K[15] = 1e15 (invisible to row 1), K[0]=-2, K[1]=+2
+    q3 = torch.full((seq_l, hq, head_dim), 2.0, dtype=torch.bfloat16, device=dev)
+    k3 = torch.full((seq_l, hkv, head_dim), -2.0, dtype=torch.bfloat16, device=dev)
+    k3[1] = 2.0
+    k3[15] = 1e15
+    v3 = torch.ones(seq_l, hkv, head_dim, dtype=torch.bfloat16, device=dev)
+    v3[1] = 10.0
+    kc3, vc3, bt3 = _make_paged_kv([k3], [v3], page, strided_vllm=True, seed=103)
+    out3 = torch.empty_like(q3)
+    v100_ops.sw_prefill_bf16(q3, kc3, vc3, out3, bt3, cu, sk, seq_l, scale, 0, 0.0)
+    ref3 = _ref_causal_f64(q3, k3, v3, scale)
+    assert torch.isfinite(out3).all()
+    assert _rel_l2(out3[1], ref3[1]) < 2e-2
+
+
+@pytest.mark.parametrize("hq,hkv", [(4, 4), (8, 2)])
+def test_r6_p0_1_bidir_cold_per_row_1e15_and_1(hq: int, hkv: int) -> None:
+    """P0-1: bidir (8w_inline gq=1 and v3 gq=4) V[0]=1e15, V[1]=1.0 per-row exact."""
+    dev = torch.device("cuda")
+    seq_l, d = 64, 128
+    scale = 1.0 / math.sqrt(d)
+    q = torch.full((seq_l, hq, d), 2.0, dtype=torch.bfloat16, device=dev)
+    q[0] = -2.0
+    k = torch.full((seq_l, hkv, d), 2.0, dtype=torch.bfloat16, device=dev)
+    k[0] = -2.0
+    v = torch.ones(seq_l, hkv, d, dtype=torch.bfloat16, device=dev)
+    v[0] = 1e15
+    out = torch.empty_like(q)
+    cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+    v100_ops.bidir_attn_d128_bf16(q, k, v, out, cu, seq_l, scale)
+    ref = _ref_bidir_f64(q, k, v, scale)
+    assert torch.isfinite(out).all()
+    assert _rel_l2(out[0], ref[0]) < 2e-2
+    assert _rel_l2(out[1], ref[1]) < 2e-2
+
+
+@pytest.mark.parametrize("mag", [314.0, 510.0])
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+@pytest.mark.parametrize("v_pair", [(1.0, 100.0), (1.0, 3.0)])
+def test_r6_p0_2_hot_path_no_fma_rounding_mismatch(
+    mag: float, sign: float, v_pair: tuple[float, float]
+) -> None:
+    """P0-2: Hot path (mag<512) has zero cross-tile FMA rounding drift or +Inf."""
+    dev = torch.device("cuda")
+    seq_l, page = 64, 16
+    v0, v1 = v_pair
+    cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+    sk = torch.tensor([seq_l], dtype=torch.int32, device=dev)
+
+    for head_dim in (128, 256, 512):
+        hq, hkv = 4, 2
+        scale = 1.0 / math.sqrt(head_dim)
+        q = torch.full((seq_l, hq, head_dim), mag, dtype=torch.bfloat16, device=dev)
+        q[:, :, 0] = 4.0
+        k = torch.full(
+            (seq_l, hkv, head_dim), sign * mag, dtype=torch.bfloat16, device=dev
+        )
+        k[:32, :, 0] = 0.0
+        k[32:, :, 0] = 4.0
+        v = torch.full((seq_l, hkv, head_dim), v0, dtype=torch.bfloat16, device=dev)
+        v[32:] = v1
+        kc, vc, bt = _make_paged_kv([k], [v], page, strided_vllm=True, seed=head_dim)
+        out = torch.empty_like(q)
+        v100_ops.sw_prefill_bf16(q, kc, vc, out, bt, cu, sk, seq_l, scale, 0, 0.0)
+        ref = _ref_causal_f64(q, k, v, scale)
+        assert torch.isfinite(out).all(), f"Non-finite D={head_dim} mag={mag}"
+        assert _rel_l2(out[32:], ref[32:]) < 1e-2, (
+            f"FMA mismatch D={head_dim} mag={mag} sign={sign} v={v_pair}: "
+            f"rel_l2={_rel_l2(out[32:], ref[32:]):.4e}"
+        )
+
+    # Bidirectional 8w_inline (gq=1) and v3 (gq=4)
+    for hq, hkv in ((4, 4), (8, 2)):
+        scale = 1.0 / math.sqrt(128)
+        qb = torch.full((seq_l, hq, 128), mag, dtype=torch.bfloat16, device=dev)
+        qb[:, :, 0] = 4.0
+        kb = torch.full((seq_l, hkv, 128), sign * mag, dtype=torch.bfloat16, device=dev)
+        kb[:32, :, 0] = 0.0
+        kb[32:, :, 0] = 4.0
+        vb = torch.full((seq_l, hkv, 128), v0, dtype=torch.bfloat16, device=dev)
+        vb[32:] = v1
+        ob = torch.empty_like(qb)
+        v100_ops.bidir_attn_d128_bf16(qb, kb, vb, ob, cu, seq_l, scale)
+        refb = _ref_bidir_f64(qb, kb, vb, scale)
+        assert torch.isfinite(ob).all()
+        assert _rel_l2(ob, refb) < 1e-2, (
+            f"bidir FMA mismatch hq={hq} hkv={hkv} mag={mag} sign={sign}: "
+            f"rel_l2={_rel_l2(ob, refb):.4e}"
+        )
+
+
+@pytest.mark.parametrize("mag", [506.0, 508.0, 510.0])
+def test_r6_p0_2_custom_large_scale_no_inf(mag: float) -> None:
+    """P0-2: Custom scale=4.0, D=512, mag in [506..510] must produce zero +Inf/NaN."""
+    dev = torch.device("cuda")
+    seq_l, hq, hkv, d, page = 64, 4, 2, 512, 16
+    q = torch.full((seq_l, hq, d), mag, dtype=torch.bfloat16, device=dev)
+    k = torch.full((seq_l, hkv, d), mag, dtype=torch.bfloat16, device=dev)
+    v = torch.ones(seq_l, hkv, d, dtype=torch.bfloat16, device=dev)
+    kc, vc, bt = _make_paged_kv([k], [v], page, strided_vllm=True, seed=202)
+    cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+    sk = torch.tensor([seq_l], dtype=torch.int32, device=dev)
+    out = torch.empty_like(q)
+    v100_ops.sw_prefill_bf16(q, kc, vc, out, bt, cu, sk, seq_l, 4.0, 0, 0.0)
+    assert torch.isfinite(out).all(), f"Custom scale=4.0 mag={mag} produced Inf/NaN"
+    assert _rel_l2(out, torch.ones_like(out, dtype=torch.float64)) < 1e-2
+
+
+@pytest.mark.parametrize("head_dim", [128, 256, 512])
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf")])
+def test_r6_p0_3_cold_masked_nonfinite_v_isolation(
+    head_dim: int, bad_val: float
+) -> None:
+    """P0-3: Masked future / out-of-window V=NaN/+Inf must not poison visible rows."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(3030 + head_dim)
+    hq, hkv, page = 4, 2, 16
+    scale = 1.0 / math.sqrt(head_dim)
+
+    # 3a. Causal future V[15] = NaN / +Inf -> rows 0..14 stay finite & exact
+    seq_l = 32
+    q = torch.randn(seq_l, hq, head_dim, generator=g, device=dev, dtype=torch.bfloat16)
+    ks = torch.randn(
+        seq_l, hkv, head_dim, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    vs = torch.randn(
+        seq_l, hkv, head_dim, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    vs_clean = vs.clone()
+    vs[15] = bad_val
+    kc, vc, bt = _make_paged_kv([ks], [vs], page, strided_vllm=True, seed=303)
+    cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+    sk = torch.tensor([seq_l], dtype=torch.int32, device=dev)
+    out = torch.empty_like(q)
+    v100_ops.sw_prefill_bf16(q, kc, vc, out, bt, cu, sk, seq_l, scale, 0, 0.0)
+    ref_pre = _ref_causal_f64(q[:15], ks[:15], vs_clean[:15], scale)
+    assert torch.isfinite(out[:15]).all(), (
+        f"Causal future V[15]={bad_val} poisoned rows 0..14 for D={head_dim}"
+    )
+    assert _rel_l2(out[:15], ref_pre) < 2e-2
+
+    # 3b. Sliding window=16, out-of-window V[0] = NaN / +Inf -> rows 16..63 finite
+    seq_w = 64
+    qw = torch.randn(seq_w, hq, head_dim, generator=g, device=dev, dtype=torch.bfloat16)
+    kw = torch.randn(
+        seq_w, hkv, head_dim, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    vw = torch.randn(
+        seq_w, hkv, head_dim, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    vw_clean = vw.clone()
+    vw_clean[0] = 0.0
+    vw[0] = bad_val
+    kcw, vcw, btw = _make_paged_kv([kw], [vw], page, strided_vllm=True, seed=304)
+    cuw = torch.tensor([0, seq_w], dtype=torch.int32, device=dev)
+    skw = torch.tensor([seq_w], dtype=torch.int32, device=dev)
+    outw = torch.empty_like(qw)
+    v100_ops.sw_prefill_bf16(qw, kcw, vcw, outw, btw, cuw, skw, seq_w, scale, 16, 0.0)
+    refw = _ref_causal_f64(qw, kw, vw_clean, scale, window=16)
+    assert torch.isfinite(outw[16:]).all(), (
+        f"Out-of-window V[0]={bad_val} poisoned rows 16..63 for D={head_dim}"
+    )
+    assert _rel_l2(outw[16:], refw[16:]) < 2e-2
+
+
+@pytest.mark.parametrize("inf_val", [float("inf"), float("-inf")])
+def test_r6_p0_3_all_inf_v_preserves_signed_inf_not_nan(inf_val: float) -> None:
+    """P0-3: Full-tensor V=+Inf/-Inf must output +Inf/-Inf, never NaN."""
+    dev = torch.device("cuda")
+    seq_l, page = 32, 16
+    cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+    sk = torch.tensor([seq_l], dtype=torch.int32, device=dev)
+
+    for head_dim in (128, 256, 512):
+        q = torch.ones(seq_l, 4, head_dim, dtype=torch.bfloat16, device=dev)
+        k = torch.ones(seq_l, 2, head_dim, dtype=torch.bfloat16, device=dev)
+        v = torch.full((seq_l, 2, head_dim), inf_val, dtype=torch.bfloat16, device=dev)
+        kc, vc, bt = _make_paged_kv([k], [v], page, strided_vllm=True, seed=305)
+        out = torch.empty_like(q)
+        v100_ops.sw_prefill_bf16(
+            q, kc, vc, out, bt, cu, sk, seq_l, 1.0 / math.sqrt(head_dim), 0, 0.0
+        )
+        assert (out == inf_val).all(), f"sw_prefill D={head_dim} V={inf_val} gave NaN"
+
+    for hq, hkv in ((4, 4), (8, 2)):
+        qb = torch.ones(seq_l, hq, 128, dtype=torch.bfloat16, device=dev)
+        kb = torch.ones(seq_l, hkv, 128, dtype=torch.bfloat16, device=dev)
+        vb = torch.full((seq_l, hkv, 128), inf_val, dtype=torch.bfloat16, device=dev)
+        ob = torch.empty_like(qb)
+        v100_ops.bidir_attn_d128_bf16(qb, kb, vb, ob, cu, seq_l, 1.0 / math.sqrt(128))
+        assert (ob == inf_val).all(), f"bidir hq={hq} hkv={hkv} V={inf_val} gave NaN"
+
+
+def test_r6_p0_4_blindspot_a_bidir_8w_tiny_qk() -> None:
+    """P0-4 Blindspot A: bidir 8w_inline tiny Q or K (2^-25) must route cold."""
+    dev = torch.device("cuda")
+    seq_a = 64
+    cu_a = torch.tensor([0, seq_a], dtype=torch.int32, device=dev)
+    qa = torch.full((seq_a, 4, 128), 2.0**-25, dtype=torch.bfloat16, device=dev)
+    ka = torch.full((seq_a, 4, 128), -500.0, dtype=torch.bfloat16, device=dev)
+    ka[:32] = 500.0
+    va = torch.full((seq_a, 4, 128), 5.0, dtype=torch.bfloat16, device=dev)
+    va[:32] = 1.0
+    oa = torch.empty_like(qa)
+    v100_ops.bidir_attn_d128_bf16(qa, ka, va, oa, cu_a, seq_a, 1e4)
+    ref_a = _ref_bidir_f64(qa, ka, va, 1e4)
+    assert torch.isfinite(oa).all()
+    assert _rel_l2(oa, ref_a) < 2e-2, f"Blindspot A (tiny Q): {_rel_l2(oa, ref_a):.4e}"
+
+    qa2 = torch.full((seq_a, 4, 128), 500.0, dtype=torch.bfloat16, device=dev)
+    ka2 = torch.full((seq_a, 4, 128), -(2.0**-25), dtype=torch.bfloat16, device=dev)
+    ka2[:32] = 2.0**-25
+    oa2 = torch.empty_like(qa2)
+    v100_ops.bidir_attn_d128_bf16(qa2, ka2, va, oa2, cu_a, seq_a, 1e4)
+    ref_a2 = _ref_bidir_f64(qa2, ka2, va, 1e4)
+    assert torch.isfinite(oa2).all()
+    assert _rel_l2(oa2, ref_a2) < 2e-2, (
+        f"Blindspot A2 (tiny K): {_rel_l2(oa2, ref_a2):.4e}"
+    )
+
+
+@pytest.mark.parametrize("head_dim", [128, 256, 512])
+def test_r6_p0_4_blindspot_b_sw_same_cta_tiny_q(head_dim: int) -> None:
+    """P0-4 Blindspot B: sw_prefill same CTA tile Q[0]=1.0, Q[1]=2^-25."""
+    dev = torch.device("cuda")
+    seq_b, page = 16, 16
+    cu_b = torch.tensor([0, seq_b], dtype=torch.int32, device=dev)
+    sk_b = torch.tensor([seq_b], dtype=torch.int32, device=dev)
+
+    qb = torch.ones(seq_b, 4, head_dim, dtype=torch.bfloat16, device=dev)
+    qb[1] = 2.0**-25
+    kb = torch.full((seq_b, 2, head_dim), -500.0, dtype=torch.bfloat16, device=dev)
+    kb[1] = 500.0
+    vb = torch.ones(seq_b, 2, head_dim, dtype=torch.bfloat16, device=dev)
+    vb[1] = 5.0
+    kc, vc, bt = _make_paged_kv([kb], [vb], page, strided_vllm=True, seed=head_dim)
+    ob = torch.empty_like(qb)
+    v100_ops.sw_prefill_bf16(qb, kc, vc, ob, bt, cu_b, sk_b, seq_b, 1e4, 0, 0.0)
+    ref_b = _ref_causal_f64(qb, kb, vb, 1e4)
+    assert torch.isfinite(ob).all()
+    assert _rel_l2(ob[1], ref_b[1]) < 2e-2, (
+        f"Blindspot B D={head_dim}: {_rel_l2(ob[1], ref_b[1]):.4e}"
+    )
+
+
+@pytest.mark.parametrize("head_dim", [128, 256, 512])
+def test_r6_p0_4_blindspot_c_mixed_row_sw(head_dim: int) -> None:
+    """P0-4 Blindspot C: intra-row mixed Q/V magnitudes in sw_prefill."""
+    dev = torch.device("cuda")
+    seq_b, page = 16, 16
+    cu_b = torch.tensor([0, seq_b], dtype=torch.int32, device=dev)
+    sk_b = torch.tensor([seq_b], dtype=torch.int32, device=dev)
+
+    # C1: intra-row mixed Q=[500, 1e-8], K=[0, +-500], scale=1e4
+    qc = torch.full((seq_b, 4, head_dim), 1e-8, dtype=torch.bfloat16, device=dev)
+    qc[:, :, 0] = 500.0
+    kc_raw = torch.full(
+        (seq_b, 2, head_dim), -500.0, dtype=torch.bfloat16, device=dev
+    )
+    kc_raw[1] = 500.0
+    kc_raw[:, :, 0] = 0.0
+    vc_raw = torch.ones(seq_b, 2, head_dim, dtype=torch.bfloat16, device=dev)
+    vc_raw[1] = 5.0
+    kcc, vcc, btc = _make_paged_kv(
+        [kc_raw], [vc_raw], page, strided_vllm=True, seed=head_dim + 1
+    )
+    oc = torch.empty_like(qc)
+    v100_ops.sw_prefill_bf16(qc, kcc, vcc, oc, btc, cu_b, sk_b, seq_b, 1e4, 0, 0.0)
+    ref_c = _ref_causal_f64(qc, kc_raw, vc_raw, 1e4)
+    assert torch.isfinite(oc).all()
+    assert _rel_l2(oc[1], ref_c[1]) < 5e-2, (
+        f"Blindspot C1 (mixed Q) D={head_dim}: {_rel_l2(oc[1], ref_c[1]):.4e}"
+    )
+
+    # C1b: sparse 2-element intra-row mixed Q=[500, 1e-8, 0..0], K=[0, +-500, 0..0]
+    qcs = torch.zeros((seq_b, 4, head_dim), dtype=torch.bfloat16, device=dev)
+    qcs[:, :, 0] = 500.0
+    qcs[:, :, 1] = 1e-8
+    kcs = torch.zeros((seq_b, 2, head_dim), dtype=torch.bfloat16, device=dev)
+    kcs[:, :, 1] = -500.0
+    kcs[1, :, 1] = 500.0
+    kccs, vccs, btcs = _make_paged_kv(
+        [kcs], [vc_raw], page, strided_vllm=True, seed=head_dim + 9
+    )
+    ocs = torch.empty_like(qcs)
+    v100_ops.sw_prefill_bf16(qcs, kccs, vccs, ocs, btcs, cu_b, sk_b, seq_b, 1e4, 0, 0.0)
+    ref_cs = _ref_causal_f64(qcs, kcs, vc_raw, 1e4)
+    assert torch.isfinite(ocs).all()
+    assert _rel_l2(ocs[1], ref_cs[1]) < 5e-2, (
+        f"Blindspot C1b (sparse Q) D={head_dim}: {_rel_l2(ocs[1], ref_cs[1]):.4e}"
+    )
+
+    # C2 & C3: intra-row mixed V (2^-14 & 2^-25; 100 & 1e-8)
+    g = torch.Generator(device=dev).manual_seed(4040 + head_dim)
+    qm = torch.randn(
+        seq_b, 4, head_dim, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    km = torch.randn(
+        seq_b, 2, head_dim, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    for v_hi, v_lo, tol in ((2.0**-14, 2.0**-25, 2e-2), (100.0, 1e-8, 5e-2)):
+        vm = torch.full((seq_b, 2, head_dim), v_lo, dtype=torch.bfloat16, device=dev)
+        vm[:, :, 0] = v_hi
+        kcm, vcm, btm = _make_paged_kv(
+            [km], [vm], page, strided_vllm=True, seed=head_dim + 2
+        )
+        om = torch.empty_like(qm)
+        v100_ops.sw_prefill_bf16(
+            qm, kcm, vcm, om, btm, cu_b, sk_b, seq_b,
+            1.0 / math.sqrt(head_dim), 0, 0.0,
+        )
+        ref_m = _ref_causal_f64(qm, km, vm, 1.0 / math.sqrt(head_dim))
+        assert torch.isfinite(om).all()
+        assert _rel_l2(om[:, :, 1:], ref_m[:, :, 1:]) < tol, (
+            f"Blindspot C (mixed V {v_hi}/{v_lo}) D={head_dim}: "
+            f"{_rel_l2(om[:, :, 1:], ref_m[:, :, 1:]):.4e}"
+        )
+
+
+@pytest.mark.parametrize("hq,hkv", [(4, 4), (8, 2)])
+def test_r6_p0_4_blindspot_c_mixed_row_bidir(hq: int, hkv: int) -> None:
+    """P0-4 Blindspot C: intra-row mixed Q/V magnitudes in bidir (8w & v3)."""
+    dev = torch.device("cuda")
+    seq_c = 64
+    cu_c = torch.tensor([0, seq_c], dtype=torch.int32, device=dev)
+    qc = torch.full((seq_c, hq, 128), 1e-8, dtype=torch.bfloat16, device=dev)
+    qc[:, :, 0] = 500.0
+    kc = torch.full((seq_c, hkv, 128), -500.0, dtype=torch.bfloat16, device=dev)
+    kc[:32] = 500.0
+    kc[:, :, 0] = 0.0
+    vc = torch.full((seq_c, hkv, 128), 5.0, dtype=torch.bfloat16, device=dev)
+    vc[:32] = 1.0
+    oc = torch.empty_like(qc)
+    v100_ops.bidir_attn_d128_bf16(qc, kc, vc, oc, cu_c, seq_c, 1e4)
+    ref_c = _ref_bidir_f64(qc, kc, vc, 1e4)
+    assert torch.isfinite(oc).all()
+    assert _rel_l2(oc, ref_c) < 5e-2, (
+        f"Blindspot C bidir (mixed Q) hq={hq} hkv={hkv}: {_rel_l2(oc, ref_c):.4e}"
+    )
+
+    g = torch.Generator(device=dev).manual_seed(4100 + hq)
+    qm = torch.randn(seq_c, hq, 128, generator=g, device=dev, dtype=torch.bfloat16)
+    km = torch.randn(seq_c, hkv, 128, generator=g, device=dev, dtype=torch.bfloat16)
+    for v_hi, v_lo, tol in ((2.0**-14, 2.0**-25, 2e-2), (100.0, 1e-8, 5e-2)):
+        vm = torch.full((seq_c, hkv, 128), v_lo, dtype=torch.bfloat16, device=dev)
+        vm[:, :, 0] = v_hi
+        om = torch.empty_like(qm)
+        v100_ops.bidir_attn_d128_bf16(
+            qm, km, vm, om, cu_c, seq_c, 1.0 / math.sqrt(128)
+        )
+        ref_m = _ref_bidir_f64(qm, km, vm, 1.0 / math.sqrt(128))
+        assert torch.isfinite(om).all()
+        assert _rel_l2(om[:, :, 1:], ref_m[:, :, 1:]) < tol, (
+            f"Blindspot C bidir (mixed V {v_hi}/{v_lo}) hq={hq}: "
+            f"{_rel_l2(om[:, :, 1:], ref_m[:, :, 1:]):.4e}"
+        )
+
+
+def test_r6_p1_1_prefix_cache_shared_blocks_direct_false() -> None:
+    """P1-1: Shared physical blocks in DIRECT=false must not overflow to cold kernel."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(5111)
+    d, hkv, hq, b, max_blocks, page = 256, 8, 16, 32, 64, 16
+    shared_blks = 16
+    seq_k = shared_blks * page  # 256 tokens/req -> 512 logical active blks <= cap 1024
+    q_len = 256
+    scale = 1.0 / math.sqrt(d)
+
+    # Physical pool has only 64 blocks (< 512 logical blocks); direct_blks=2048 > 1024
+    raw_bf16 = torch.randn(
+        64, hkv, page, 2 * d, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    kc_bf16 = raw_bf16[..., :d].permute(0, 2, 1, 3)
+    vc_bf16 = raw_bf16[..., d:].permute(0, 2, 1, 3)
+    raw_fp16 = raw_bf16.to(torch.float16)
+    kc_fp16 = raw_fp16[..., :d].permute(0, 2, 1, 3)
+    vc_fp16 = raw_fp16[..., d:].permute(0, 2, 1, 3)
+
+    bt = torch.zeros(b, max_blocks, dtype=torch.int32, device=dev)
+    bt[:, :shared_blks] = torch.arange(shared_blks, dtype=torch.int32, device=dev)
+    cu = torch.arange(0, (b + 1) * q_len, q_len, dtype=torch.int32, device=dev)
+    sk = torch.full((b,), seq_k, dtype=torch.int32, device=dev)
+
+    q_bf16 = torch.randn(
+        b * q_len, hq, d, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    q_fp16 = q_bf16.to(torch.float16)
+    o_bf16 = torch.empty_like(q_bf16)
+    o_fp16 = torch.empty_like(q_fp16)
+
+    # Accuracy check vs FP16 reference on request 0 and last request
+    v100_ops.sw_prefill_bf16(
+        q_bf16, kc_bf16, vc_bf16, o_bf16, bt, cu, sk, q_len, scale, 0, 0.0
+    )
+    v100_ops.sw_prefill(
+        q_fp16, kc_fp16, vc_fp16, o_fp16, bt, cu, sk, q_len, scale, 0, 0.0
+    )
+    assert torch.isfinite(o_bf16).all()
+    assert _rel_l2(o_bf16, o_fp16) < 1.5e-2
+
+    # Performance regression check: must stay on hot path (< 1.5x FP16, not ~3.4x cold)
+    def _bench(fn) -> float:
+        for _ in range(5):
+            fn()
+        torch.cuda.synchronize()
+        times = []
+        for _ in range(15):
+            s = torch.cuda.Event(enable_timing=True)
+            e = torch.cuda.Event(enable_timing=True)
+            s.record()
+            fn()
+            e.record()
+            torch.cuda.synchronize()
+            times.append(s.elapsed_time(e))
+        times.sort()
+        return times[len(times) // 2]
+
+    t_bf16 = _bench(
+        lambda: v100_ops.sw_prefill_bf16(
+            q_bf16, kc_bf16, vc_bf16, o_bf16, bt, cu, sk, q_len, scale, 0, 0.0
+        )
+    )
+    t_fp16 = _bench(
+        lambda: v100_ops.sw_prefill(
+            q_fp16, kc_fp16, vc_fp16, o_fp16, bt, cu, sk, q_len, scale, 0, 0.0
+        )
+    )
+    ratio = t_bf16 / max(t_fp16, 1e-6)
+    assert ratio < 1.50, (
+        f"Shared physical blocks DIRECT=false overflowed to cold kernel: "
+        f"t_bf16={t_bf16:.3f}ms t_fp16={t_fp16:.3f}ms ratio={ratio:.2f}x"
+    )

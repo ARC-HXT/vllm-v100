@@ -34,9 +34,7 @@ namespace attpatt_v100 {
 static constexpr float SW_LOG2E = 1.4426950408889634074f;
 
 __device__ __forceinline__ float sw_exp2f(float x) {
-  float y;
-  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-  return y;
+  return bf16_exp2f_ftz(x);
 }
 
 // Zero-bank-conflict swizzle for Q/K LDS.128 & STS.128.
@@ -90,39 +88,10 @@ __device__ __forceinline__ void sw_mma_rr(
       : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
 }
 
-// In-place bit-reuse P-pack: reuses the exact same 8/16 registers as s_acc (ZERO extra P registers!).
+// In-place bit-reuse P-pack delegated to shared helper in v100_bf16_attn_common.cuh.
 __device__ __forceinline__ void sw_pack_p_inreg_inplace(
     const float (&p)[8], float (&dst_f)[8], int lane) {
-  auto f2u = [](float a, float b) -> uint32_t {
-    half2 h = __floats2half2_rn(a, b);
-    return *reinterpret_cast<uint32_t*>(&h);
-  };
-  const uint32_t h0_lo = f2u(p[0], p[1]);
-  const uint32_t h1_lo = f2u(p[2], p[3]);
-  const uint32_t h0_hi = f2u(p[4], p[5]);
-  const uint32_t h1_hi = f2u(p[6], p[7]);
-  const bool hi_row = (lane & 2) != 0;
-  const uint32_t my_lo = hi_row ? h1_lo : h0_lo;
-  const uint32_t ot_lo = __shfl_xor_sync(0xffffffffu, hi_row ? h0_lo : h1_lo, 2);
-  const uint32_t my_hi = hi_row ? h1_hi : h0_hi;
-  const uint32_t ot_hi = __shfl_xor_sync(0xffffffffu, hi_row ? h0_hi : h1_hi, 2);
-  const uint32_t c01 = hi_row ? ot_lo : my_lo;
-  const uint32_t c23 = hi_row ? my_lo : ot_lo;
-  const uint32_t c45 = hi_row ? ot_hi : my_hi;
-  const uint32_t c67 = hi_row ? my_hi : ot_hi;
-  const uint32_t x01 = __shfl_xor_sync(0xffffffffu, c01, 8);
-  const uint32_t x23 = __shfl_xor_sync(0xffffffffu, c23, 8);
-  const uint32_t x45 = __shfl_xor_sync(0xffffffffu, c45, 8);
-  const uint32_t x67 = __shfl_xor_sync(0xffffffffu, c67, 8);
-  const bool hi_k = (lane & 8) != 0;
-  dst_f[0] = __uint_as_float(hi_k ? x01 : c01);
-  dst_f[1] = __uint_as_float(hi_k ? x23 : c23);
-  dst_f[2] = __uint_as_float(hi_k ? x45 : c45);
-  dst_f[3] = __uint_as_float(hi_k ? x67 : c67);
-  dst_f[4] = __uint_as_float(hi_k ? c01 : x01);
-  dst_f[5] = __uint_as_float(hi_k ? c23 : x23);
-  dst_f[6] = __uint_as_float(hi_k ? c45 : x45);
-  dst_f[7] = __uint_as_float(hi_k ? c67 : x67);
+  bf16_pack_p_inreg_inplace(p, dst_f, lane);
 }
 
 // ---------------------------------------------------------------------------
@@ -211,7 +180,8 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
   const half* vc_h = v_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_vh + c0 * 8;
 
-  Bf16RangeFlags fq{};
+  bool q_cold = false;
+  const bool strict_tiny = IS_BF16 && (fabsf(scale) > 16.0f);
 #pragma unroll 4
   for (int t = 0; t < QI; ++t) {
     const int r = r_base + t * RSTEP;
@@ -222,7 +192,9 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
       qv = __ldg(reinterpret_cast<const uint4*>(qp));
     }
     if constexpr (IS_BF16) {
+      Bf16RangeFlags fq{};
       qv = bf16_u4_to_h8_track(qv, fq);
+      q_cold |= bf16_row_cold_16t(fq, lane, strict_tiny);
     }
     sQ[r][c0 ^ sw_swz_row(r)] = qv;
   }
@@ -232,9 +204,10 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
       sw_load_kv_flat<BN, RSTEP, KVI>(base_h, sp, k_base, k_hi, r_base, dst);
       return;
     } else {
-      if constexpr (POW2_PAGE) {
+      if constexpr (POW2_PAGE || IS_BF16) {
+        const bool is_pow2 = POW2_PAGE || (page_rcp == 0u);
         const int off0 = k_base & page_mask;
-        if (page >= 32 && off0 + 32 <= page && k_base + 32 <= k_hi) {
+        if (is_pow2 && page >= 32 && off0 + 32 <= page && k_base + 32 <= k_hi) {
           const int blk0 = __ldg(bt_row + (k_base >> page_shift));
           const half* p0 = base_h + static_cast<int64_t>(blk0) * sb + static_cast<int64_t>(off0 + r_base) * sp;
           const int64_t sp8 = static_cast<int64_t>(sp) * 8;
@@ -244,7 +217,7 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
           dst[3] = __ldg(reinterpret_cast<const uint4*>(p0 + sp8 * 3));
           return;
         }
-        if (page == 16 && (k_base & 15) == 0 && k_base + 32 <= k_hi) {
+        if (is_pow2 && page == 16 && (k_base & 15) == 0 && k_base + 32 <= k_hi) {
           const int pb0 = k_base >> 4;
           const int blk0 = __ldg(bt_row + pb0);
           const int blk1 = __ldg(bt_row + pb0 + 1);
@@ -308,7 +281,7 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
     store_k(reg_kv);
   }
   if constexpr (IS_BF16) {
-    if (bf16_sync_tile_cold<4>(fq, lane)) {
+    if (__syncthreads_or(q_cold)) {
       if (tid == 0) atomicExch(q_cold_flag, 1);
       return;
     }
@@ -479,10 +452,12 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
       const float neg_m1s = SOFTCAP ? -m1[m] : (-m1[m] * scale_log2);
       auto exp_s0 = [&](float sv) -> float {
         if constexpr (SOFTCAP) return sw_exp2f(sv + neg_m0s);
+        else if constexpr (IS_BF16) return sw_exp2f((sv - m0[m]) * scale_log2);
         else return sw_exp2f(fmaf(sv, scale_log2, neg_m0s));
       };
       auto exp_s1 = [&](float sv) -> float {
         if constexpr (SOFTCAP) return sw_exp2f(sv + neg_m1s);
+        else if constexpr (IS_BF16) return sw_exp2f((sv - m1[m]) * scale_log2);
         else return sw_exp2f(fmaf(sv, scale_log2, neg_m1s));
       };
 
@@ -703,7 +678,8 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
   const half* vc_h = v_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_vh + c0 * 8;
 
-  Bf16RangeFlags fq{};
+  bool q_cold = false;
+  const bool strict_tiny = IS_BF16 && (fabsf(scale) > 16.0f);
 #pragma unroll 4
   for (int t = 0; t < QI; ++t) {
     const int r = r_base + t * RSTEP;
@@ -714,7 +690,9 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
       qv = __ldg(reinterpret_cast<const uint4*>(qp));
     }
     if constexpr (IS_BF16) {
+      Bf16RangeFlags fq{};
       qv = bf16_u4_to_h8_track(qv, fq);
+      q_cold |= bf16_row_cold_32t(fq, strict_tiny);
     }
     sQ[r][c0 ^ sw_swz_row(r)] = qv;
   }
@@ -724,9 +702,10 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
       sw_load_kv_flat<BN, RSTEP, KVI>(base_h, sp, k_base, k_hi, r_base, reg);
       return;
     } else {
-      if constexpr (POW2_PAGE) {
+      if constexpr (POW2_PAGE || IS_BF16) {
+        const bool is_pow2 = POW2_PAGE || (page_rcp == 0u);
         const int off0 = k_base & page_mask;
-        if (page >= 32 && off0 + 32 <= page && k_base + 32 <= k_hi) {
+        if (is_pow2 && page >= 32 && off0 + 32 <= page && k_base + 32 <= k_hi) {
           const int blk0 = __ldg(bt_row + (k_base >> page_shift));
           const half* p0 = base_h + static_cast<int64_t>(blk0) * sb + static_cast<int64_t>(off0 + r_base) * sp;
           const int64_t sp4 = static_cast<int64_t>(sp) * 4;
@@ -736,7 +715,7 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
           }
           return;
         }
-        if (page == 16 && (k_base & 15) == 0 && k_base + 32 <= k_hi) {
+        if (is_pow2 && page == 16 && (k_base & 15) == 0 && k_base + 32 <= k_hi) {
           const int pb0 = k_base >> 4;
           const int blk0 = __ldg(bt_row + pb0);
           const int blk1 = __ldg(bt_row + pb0 + 1);
@@ -801,7 +780,7 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
     store_k(reg_kv);
   }
   if constexpr (IS_BF16) {
-    if (bf16_sync_tile_cold<4>(fq, lane)) {
+    if (__syncthreads_or(q_cold)) {
       if (tid == 0) atomicExch(q_cold_flag, 1);
       return;
     }
@@ -932,10 +911,12 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
     const float neg_m1s = SOFTCAP ? -m1 : (-m1 * scale_log2);
     auto exp_s0 = [&](float sv) -> float {
       if constexpr (SOFTCAP) return sw_exp2f(sv + neg_m0s);
+      else if constexpr (IS_BF16) return sw_exp2f((sv - m0) * scale_log2);
       else return sw_exp2f(fmaf(sv, scale_log2, neg_m0s));
     };
     auto exp_s1 = [&](float sv) -> float {
       if constexpr (SOFTCAP) return sw_exp2f(sv + neg_m1s);
+      else if constexpr (IS_BF16) return sw_exp2f((sv - m1) * scale_log2);
       else return sw_exp2f(fmaf(sv, scale_log2, neg_m1s));
     };
 
@@ -1117,7 +1098,7 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
   const half* vc_h = v_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_vh + c0 * 8;
 
-  Bf16RangeFlags fq{};
+  uint32_t* s_qstat = reinterpret_cast<uint32_t*>(sKV);
 #pragma unroll 4
   for (int t = 0; t < QI; ++t) {
     const int r = r_base + t * RSTEP;
@@ -1128,7 +1109,10 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
       qv = __ldg(reinterpret_cast<const uint4*>(qp));
     }
     if constexpr (IS_BF16) {
+      Bf16RangeFlags fq{};
       qv = bf16_u4_to_h8_track(qv, fq);
+      const uint32_t st = bf16_pack_warp_row_stat(fq);
+      if (lane == 0) s_qstat[t * 8 + warp] = st;
     }
     sQ[r][c0 ^ sw_swz_row(r)] = qv;
   }
@@ -1138,9 +1122,10 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
       sw_load_kv_flat<BN, RSTEP, KVI>(base_h, sp, k_base, k_hi, r_base, reg);
       return;
     } else {
-      if constexpr (POW2_PAGE) {
+      if constexpr (POW2_PAGE || IS_BF16) {
+        const bool is_pow2 = POW2_PAGE || (page_rcp == 0u);
         const int off0 = k_base & page_mask;
-        if (page >= 32 && off0 + 32 <= page && k_base + 32 <= k_hi) {
+        if (is_pow2 && page >= 32 && off0 + 32 <= page && k_base + 32 <= k_hi) {
           const int blk0 = __ldg(bt_row + (k_base >> page_shift));
           const half* p0 = base_h + static_cast<int64_t>(blk0) * sb + static_cast<int64_t>(off0 + r_base) * sp;
           const int64_t sp4 = static_cast<int64_t>(sp) * 4;
@@ -1150,7 +1135,7 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
           }
           return;
         }
-        if (page == 16 && (k_base & 15) == 0 && k_base + 32 <= k_hi) {
+        if (is_pow2 && page == 16 && (k_base & 15) == 0 && k_base + 32 <= k_hi) {
           const int pb0 = k_base >> 4;
           const int blk0 = __ldg(bt_row + pb0);
           const int blk1 = __ldg(bt_row + pb0 + 1);
@@ -1212,16 +1197,25 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
   uint4 reg_kv[KVI];
   if (k_lo < k_hi) {
     load_kv_reg(kc_h, s_kb, s_kp, k_lo, reg_kv);
-    store_k(reg_kv);
   }
   if constexpr (IS_BF16) {
-    if (bf16_sync_tile_cold<8>(fq, lane)) {
+    __syncthreads();
+    const bool strict_tiny = (fabsf(scale) > 16.0f);
+    bool q_cold = false;
+#pragma unroll
+    for (int t = 0; t < QI; ++t) {
+      q_cold |= bf16_row_cold_64t_from_stats(
+          s_qstat[t * 8 + (warp & ~1)], s_qstat[t * 8 + (warp | 1)], strict_tiny);
+    }
+    if (__syncthreads_or(q_cold)) {
       if (tid == 0) atomicExch(q_cold_flag, 1);
       return;
     }
-  } else {
-    __syncthreads();
   }
+  if (k_lo < k_hi) {
+    store_k(reg_kv);
+  }
+  __syncthreads();
 
   float o_acc[16][8];
 #pragma unroll
@@ -1372,10 +1366,12 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
     const float neg_m1s = SOFTCAP ? -m1 : (-m1 * scale_log2);
     auto exp_s0 = [&](float sv) -> float {
       if constexpr (SOFTCAP) return sw_exp2f(sv + neg_m0s);
+      else if constexpr (IS_BF16) return sw_exp2f((sv - m0) * scale_log2);
       else return sw_exp2f(fmaf(sv, scale_log2, neg_m0s));
     };
     auto exp_s1 = [&](float sv) -> float {
       if constexpr (SOFTCAP) return sw_exp2f(sv + neg_m1s);
+      else if constexpr (IS_BF16) return sw_exp2f((sv - m1) * scale_log2);
       else return sw_exp2f(fmaf(sv, scale_log2, neg_m1s));
     };
 
@@ -1542,7 +1538,8 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_1m_bn64_kernel(
   const half* vc_h = v_cache + (IS_BF16 ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_vh + c0 * 8;
 
-  Bf16RangeFlags fq{};
+  bool q_cold = false;
+  const bool strict_tiny = IS_BF16 && (fabsf(scale) > 16.0f);
 #pragma unroll 4
   for (int t = 0; t < QI; ++t) {
     const int r = r_base + t * RSTEP;
@@ -1554,7 +1551,9 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_1m_bn64_kernel(
       qv = __ldg(reinterpret_cast<const uint4*>(qp));
     }
     if constexpr (IS_BF16) {
+      Bf16RangeFlags fq{};
       qv = bf16_u4_to_h8_track(qv, fq);
+      q_cold |= bf16_row_cold_16t(fq, lane, strict_tiny);
     }
     sQ[r][c0 ^ sw_swz_row(r)] = qv;
   }
@@ -1607,7 +1606,7 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_1m_bn64_kernel(
   uint4 reg_kv[KVI];
   if (k_lo < k_hi) { load_kv(kc_h, s_kb, s_kp, k_lo, reg_kv); store_k(reg_kv); }
   if constexpr (IS_BF16) {
-    if (bf16_sync_tile_cold<4>(fq, lane)) {
+    if (__syncthreads_or(q_cold)) {
       if (tid == 0) atomicExch(q_cold_flag, 1);
       return;
     }
@@ -1697,8 +1696,13 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_1m_bn64_kernel(
     }
     const float m0_l2 = m0 * scale_log2, m1_l2 = m1 * scale_log2;
     auto exp_s = [&](float v, float m_cur, float ml2) -> float {
-      (void)m_cur;
-      return sw_exp2f(fmaf(v, scale_log2, -ml2));
+      if constexpr (IS_BF16) {
+        (void)ml2;
+        return sw_exp2f((v - m_cur) * scale_log2);
+      } else {
+        (void)m_cur;
+        return sw_exp2f(fmaf(v, scale_log2, -ml2));
+      }
     };
     float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
@@ -1855,7 +1859,8 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
   const half* vc_h = v_cache + (IS_BF16 ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_vh + c0 * 8;
 
-  Bf16RangeFlags fq{};
+  bool q_cold = false;
+  const bool strict_tiny = IS_BF16 && (fabsf(scale) > 16.0f);
 #pragma unroll 4
   for (int t = 0; t < QI; ++t) {
     const int r = r_base + t * RSTEP;
@@ -1867,7 +1872,9 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
       qv = __ldg(reinterpret_cast<const uint4*>(qp));
     }
     if constexpr (IS_BF16) {
+      Bf16RangeFlags fq{};
       qv = bf16_u4_to_h8_track(qv, fq);
+      q_cold |= bf16_row_cold_16t(fq, lane, strict_tiny);
     }
     sQ[r][c0 ^ sw_swz_row(r)] = qv;
   }
@@ -1935,7 +1942,7 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
     store_k(reg_kv);
   }
   if constexpr (IS_BF16) {
-    if (bf16_sync_tile_cold<4>(fq, lane)) {
+    if (__syncthreads_or(q_cold)) {
       if (tid == 0) atomicExch(q_cold_flag, 1);
       return;
     }
@@ -2052,8 +2059,13 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
 
       const float neg_m0s = -cur_m0 * scale_log2, neg_m1s = -cur_m1 * scale_log2;
       auto exp_s = [&](float v, float m_cur, float nm) -> float {
-        (void)m_cur;
-        return sw_exp2f(fmaf(v, scale_log2, nm));
+        if constexpr (IS_BF16) {
+          (void)nm;
+          return sw_exp2f((v - m_cur) * scale_log2);
+        } else {
+          (void)m_cur;
+          return sw_exp2f(fmaf(v, scale_log2, nm));
+        }
       };
       float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
@@ -2225,7 +2237,8 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d256_kernel(
   const half* vc_h = v_cache + (IS_BF16 ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_vh + c0 * 8;
 
-  Bf16RangeFlags fq{};
+  bool q_cold = false;
+  const bool strict_tiny = IS_BF16 && (fabsf(scale) > 16.0f);
 #pragma unroll 4
   for (int t = 0; t < QI; ++t) {
     const int r = r_base + t * RSTEP;
@@ -2237,7 +2250,9 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d256_kernel(
       qv = __ldg(reinterpret_cast<const uint4*>(qp));
     }
     if constexpr (IS_BF16) {
+      Bf16RangeFlags fq{};
       qv = bf16_u4_to_h8_track(qv, fq);
+      q_cold |= bf16_row_cold_32t(fq, strict_tiny);
     }
     sQ[r][c0 ^ sw_swz_row(r)] = qv;
   }
@@ -2300,7 +2315,7 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d256_kernel(
   uint4 reg_kv[KVI];
   if (k_lo < k_hi) { load_kv(kc_h, s_kb, s_kp, k_lo, reg_kv); store_k(reg_kv); }
   if constexpr (IS_BF16) {
-    if (bf16_sync_tile_cold<4>(fq, lane)) {
+    if (__syncthreads_or(q_cold)) {
       if (tid == 0) atomicExch(q_cold_flag, 1);
       return;
     }
@@ -2389,8 +2404,13 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d256_kernel(
     }
     const float m0_l2 = m0 * scale_log2, m1_l2 = m1 * scale_log2;
     auto exp_s = [&](float v, float m_cur, float ml2) -> float {
-      (void)m_cur;
-      return sw_exp2f(fmaf(v, scale_log2, -ml2));
+      if constexpr (IS_BF16) {
+        (void)ml2;
+        return sw_exp2f((v - m_cur) * scale_log2);
+      } else {
+        (void)m_cur;
+        return sw_exp2f(fmaf(v, scale_log2, -ml2));
+      }
     };
     float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
@@ -2549,7 +2569,7 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
   const half* vc_h = v_cache + (IS_BF16 ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_vh + c0 * 8;
 
-  Bf16RangeFlags fq{};
+  uint32_t* s_qstat = reinterpret_cast<uint32_t*>(sKV);
 #pragma unroll 4
   for (int t = 0; t < QI; ++t) {
     const int r = r_base + t * RSTEP;
@@ -2561,7 +2581,10 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
       qv = __ldg(reinterpret_cast<const uint4*>(qp));
     }
     if constexpr (IS_BF16) {
+      Bf16RangeFlags fq{};
       qv = bf16_u4_to_h8_track(qv, fq);
+      const uint32_t st = bf16_pack_warp_row_stat(fq);
+      if (lane == 0) s_qstat[t * 8 + warp] = st;
     }
     sQ[r][c0 ^ sw_swz_row(r)] = qv;
   }
@@ -2622,15 +2645,23 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
   };
 
   uint4 reg_kv[KVI];
-  if (k_lo < k_hi) { load_kv(kc_h, s_kb, s_kp, k_lo, reg_kv); store_k(reg_kv); }
+  if (k_lo < k_hi) { load_kv(kc_h, s_kb, s_kp, k_lo, reg_kv); }
   if constexpr (IS_BF16) {
-    if (bf16_sync_tile_cold<8>(fq, lane)) {
+    __syncthreads();
+    const bool strict_tiny = (fabsf(scale) > 16.0f);
+    bool q_cold = false;
+#pragma unroll
+    for (int t = 0; t < QI; ++t) {
+      q_cold |= bf16_row_cold_64t_from_stats(
+          s_qstat[t * 8 + (warp & ~1)], s_qstat[t * 8 + (warp | 1)], strict_tiny);
+    }
+    if (__syncthreads_or(q_cold)) {
       if (tid == 0) atomicExch(q_cold_flag, 1);
       return;
     }
-  } else {
-    __syncthreads();
   }
+  if (k_lo < k_hi) { store_k(reg_kv); }
+  __syncthreads();
 
   float o_acc[16][8];
 #pragma unroll
@@ -2739,8 +2770,13 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
     }
     const float m0_l2 = m0 * scale_log2, m1_l2 = m1 * scale_log2;
     auto exp_s = [&](float v, float m_cur, float ml2) -> float {
-      (void)m_cur;
-      return sw_exp2f(fmaf(v, scale_log2, -ml2));
+      if constexpr (IS_BF16) {
+        (void)ml2;
+        return sw_exp2f((v - m_cur) * scale_log2);
+      } else {
+        (void)m_cur;
+        return sw_exp2f(fmaf(v, scale_log2, -ml2));
+      }
     };
     float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
@@ -2854,7 +2890,8 @@ __global__ void __launch_bounds__(256, 4) bf16_kv_prepare_paged_fp16_kernel(
     int32_t s_vb, int32_t s_vp, int32_t s_vh,
     int32_t page,
     int32_t Hkv,
-    int32_t window) {
+    int32_t window,
+    bool strict_tiny_k) {
   const int req = static_cast<int>(DIRECT ? blockIdx.z : blockIdx.y);
   const int seq_k = __ldg(seqused_k + req);
   const int q_len = __ldg(cu_seqlens_q + req + 1) - __ldg(cu_seqlens_q + req);
@@ -2888,8 +2925,8 @@ __global__ void __launch_bounds__(256, 4) bf16_kv_prepare_paged_fp16_kernel(
           const int64_t dst_off = static_cast<int64_t>(tok) * D_U4 + c0;
           if (full_blk || (blk_start + tok >= k_lo_raw && blk_start + tok < seq_k)) {
             active = true;
-            const uint4 kv = __ldg(reinterpret_cast<const uint4*>(kh + static_cast<int64_t>(tok) * s_kp + c0 * 8));
-            const uint4 vv = __ldg(reinterpret_cast<const uint4*>(vh + static_cast<int64_t>(tok) * s_vp + c0 * 8));
+            const uint4 kv = bf16_ldg_cs_u4(reinterpret_cast<const uint4*>(kh + static_cast<int64_t>(tok) * s_kp + c0 * 8));
+            const uint4 vv = bf16_ldg_cs_u4(reinterpret_cast<const uint4*>(vh + static_cast<int64_t>(tok) * s_vp + c0 * 8));
             bf16_stg_u4(kfh + dst_off, bf16_u4_to_h8_track(kv, fk));
             bf16_stg_u4(vfh + dst_off, bf16_u4_to_h8_track<kBf16VHiAdd>(vv, fv));
           } else {
@@ -2897,7 +2934,7 @@ __global__ void __launch_bounds__(256, 4) bf16_kv_prepare_paged_fp16_kernel(
             bf16_stg_u4(vfh + dst_off, make_uint4(0, 0, 0, 0));
           }
         }
-        if (bf16_kv_row_cold_16t(fk, fv, lane) && active && c0 == 0) {
+        if (bf16_kv_row_cold_16t(fk, fv, lane, strict_tiny_k) && active && c0 == 0) {
           atomicExch(kv_cold_flag, 1);
         }
       }
@@ -2912,12 +2949,12 @@ __global__ void __launch_bounds__(256, 4) bf16_kv_prepare_paged_fp16_kernel(
 #pragma unroll
           for (int u = 0; u < U4_PER_T; ++u) {
             const int c = lane + u * 32;
-            const uint4 kv = __ldg(reinterpret_cast<const uint4*>(kr + c * 8));
-            const uint4 vv = __ldg(reinterpret_cast<const uint4*>(vr + c * 8));
+            const uint4 kv = bf16_ldg_cs_u4(reinterpret_cast<const uint4*>(kr + c * 8));
+            const uint4 vv = bf16_ldg_cs_u4(reinterpret_cast<const uint4*>(vr + c * 8));
             bf16_stg_u4(kfh + dst_base + c, bf16_u4_to_h8_track(kv, fk));
             bf16_stg_u4(vfh + dst_base + c, bf16_u4_to_h8_track<kBf16VHiAdd>(vv, fv));
           }
-          if (bf16_kv_row_cold_32t(fk, fv) && lane == 0) {
+          if (bf16_kv_row_cold_32t(fk, fv, strict_tiny_k) && lane == 0) {
             atomicExch(kv_cold_flag, 1);
           }
         } else {
@@ -2968,13 +3005,13 @@ __global__ void __launch_bounds__(256, 4) bf16_kv_prepare_paged_fp16_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Unified Guarded 0.01% Exact Cold Fallback for sw_prefill_bf16 (D in {128, 256, 512}):
+// Unified Guarded 0.01% Exact Per-Row Cold Fallback for sw_prefill_bf16 (D in {128, 256, 512}):
 //   Persistent 1-wave (<= 80 CTAs): exits immediately in ~1.5 us when hot.
-//   Handles ALL softcap, window, pow2/non-pow2 pages, GQA, 1e+-30, 1e10+1.0,
-//   2^-133, negative-dot overflow, zero-V, L==0, and NaN propagation in <= 48 KiB SMEM!
+//   Uses strict per-row int16 scaling (sE_Q[BM], sE_KV[BN]) + non-finite V tile FP32 isolation
+//   to eliminate cross-row outlier zeroing (1e15 + 1.0) and masked NaN/+-Inf poisoning!
 // ---------------------------------------------------------------------------
 template <int D>
-__global__ void __launch_bounds__(128, 2) sw_prefill_bf16_cold_kernel(
+__global__ void __launch_bounds__(128, D == 512 ? 1 : 2) sw_prefill_bf16_cold_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k_cache,
     const __nv_bfloat16* __restrict__ v_cache,
@@ -3002,7 +3039,7 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_bf16_cold_kernel(
   constexpr int D_U4 = D / 8;
   constexpr int WD_CNT = (D == 512) ? 2 : 1;
   constexpr int BM = (D == 512) ? 32 : 64;
-  constexpr int BN = (D == 512) ? 16 : 32;
+  constexpr int BN = (D == 128) ? 32 : 16;
   constexpr int N_TILES = BN / 16;
   constexpr int D_TILES = (D == 128) ? 8 : 16;
   constexpr int RSTEP = 128 / D_U4;  // 8, 4, or 2
@@ -3019,6 +3056,9 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_bf16_cold_kernel(
   uint4 (*sQ)[D_U4] = reinterpret_cast<uint4 (*)[D_U4]>(smem_u4);
   uint4 (*sKV)[D_U4] = sQ + BM;
   float (*sS)[BM][BN] = reinterpret_cast<float (*)[BM][BN]>(sKV);
+  int16_t* sE_Q = reinterpret_cast<int16_t*>(sKV + BN);
+  int16_t* sE_KV = sE_Q + BM;
+  uint32_t* s_red = reinterpret_cast<uint32_t*>(sE_KV + BN);
 
   const int a_r = (lane & 3) | ((lane & 16) >> 2) | ((lane & 4) << 1);
   const int b_r = (lane & 3) | ((lane & 16) >> 2) | (lane & 8);
@@ -3079,22 +3119,36 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_bf16_cold_kernel(
       }
       return make_uint4(0, 0, 0, 0);
     };
-    uint32_t lpq = 0u;
+    if constexpr (D == 512) {
 #pragma unroll 1
-    for (int t = 0; t < QI; ++t) {
-      lpq = bf16_combine_max_nf(lpq, bf16_u4_scan_max_and_nf(load_q_u4(r_base + t * RSTEP)));
-    }
-    int e_q = bf16_cold_tile_exp<4>(lpq, reinterpret_cast<uint32_t*>(sKV), warp, lane);
-    const int16_t eq16 = static_cast<int16_t>(e_q);
+      for (int t = 0; t < QI; ++t) {
+        const uint32_t p = bf16_cold_scan_row_32t(load_q_u4(r_base + t * RSTEP));
+        if (lane == 0) s_red[t * 4 + warp] = p;
+      }
+      __syncthreads();
 #pragma unroll 1
-    for (int t = 0; t < QI; ++t) {
-      const int r = r_base + t * RSTEP;
-      uint4 qv = load_q_u4(r);
-      const float inv_s = bf16_prepare_cold_scale(qv, eq16);
-      sQ[r][c0 ^ sw_swz_row(r)] = bf16_u4_scale_single_mul(qv, inv_s);
+      for (int t = 0; t < QI; ++t) {
+        const int r = r_base + t * RSTEP;
+        const uint32_t p = bf16_combine_max_nf(
+            s_red[t * 4 + (warp & ~1)], s_red[t * 4 + (warp | 1)]);
+        const int16_t e = bf16_packed_to_row_exp(p, kBf16AttnTargetExp);
+        if (c0 == 0) sE_Q[r] = e;
+        sQ[r][c0 ^ sw_swz_row(r)] = bf16_cold_scale_u4(load_q_u4(r), e);
+      }
+    } else {
+#pragma unroll 1
+      for (int t = 0; t < QI; ++t) {
+        const int r = r_base + t * RSTEP;
+        const uint4 qv = load_q_u4(r);
+        const uint32_t p = (D == 128) ? bf16_cold_scan_row_16t(qv) : bf16_cold_scan_row_32t(qv);
+        const int16_t e = bf16_packed_to_row_exp(p, kBf16AttnTargetExp);
+        if (c0 == 0) sE_Q[r] = e;
+        sQ[r][c0 ^ sw_swz_row(r)] = bf16_cold_scale_u4(qv, e);
+      }
     }
-    if (e_q == kBf16ZeroRowExp) e_q = 0;
     __syncthreads();
+    const int16_t eq0 = sE_Q[r0];
+    const int16_t eq1 = sE_Q[r0 + 2];
 
     auto load_kv_elem = [&](const __nv_bfloat16* base_h, int32_t sb, int32_t sp, int k_base, int t) -> uint4 {
       const int j = k_base + r_base + t * RSTEP;
@@ -3107,23 +3161,80 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_bf16_cold_kernel(
       }
       return make_uint4(0, 0, 0, 0);
     };
-    auto cold_load_kv = [&](const __nv_bfloat16* base_h, int32_t sb, int32_t sp, int k_base, bool is_v) -> int {
-      uint32_t lp = 0u;
+    auto cold_load_k = [&](int k_base) {
+      if constexpr (D == 512) {
 #pragma unroll 1
-      for (int t = 0; t < KVI; ++t) {
-        lp = bf16_combine_max_nf(lp, bf16_u4_scan_max_and_nf(load_kv_elem(base_h, sb, sp, k_base, t)));
-      }
-      const int e = bf16_cold_tile_exp<4>(lp, reinterpret_cast<uint32_t*>(sKV), warp, lane);
-      const int16_t e16 = static_cast<int16_t>(e);
+        for (int t = 0; t < KVI; ++t) {
+          const uint32_t p = bf16_cold_scan_row_32t(load_kv_elem(kc_h, s_kb, s_kp, k_base, t));
+          if (lane == 0) s_red[t * 4 + warp] = p;
+        }
+        __syncthreads();
 #pragma unroll 1
-      for (int t = 0; t < KVI; ++t) {
-        const int r = r_base + t * RSTEP;
-        uint4 v = load_kv_elem(base_h, sb, sp, k_base, t);
-        const float inv_s = bf16_prepare_cold_scale(v, e16);
-        sKV[r][c0 ^ (is_v ? sw_swz_v(r) : sw_swz_row(r))] = bf16_u4_scale_single_mul(v, inv_s);
+        for (int t = 0; t < KVI; ++t) {
+          const int r = r_base + t * RSTEP;
+          const uint32_t p = bf16_combine_max_nf(
+              s_red[t * 4 + (warp & ~1)], s_red[t * 4 + (warp | 1)]);
+          const int16_t e = bf16_packed_to_row_exp(p, kBf16AttnTargetExp);
+          if (c0 == 0) sE_KV[r] = e;
+          sKV[r][c0 ^ sw_swz_row(r)] = bf16_cold_scale_u4(load_kv_elem(kc_h, s_kb, s_kp, k_base, t), e);
+        }
+      } else {
+#pragma unroll 1
+        for (int t = 0; t < KVI; ++t) {
+          const int r = r_base + t * RSTEP;
+          const uint4 kv = load_kv_elem(kc_h, s_kb, s_kp, k_base, t);
+          const uint32_t p = (D == 128) ? bf16_cold_scan_row_16t(kv) : bf16_cold_scan_row_32t(kv);
+          const int16_t e = bf16_packed_to_row_exp(p, kBf16AttnTargetExp);
+          if (c0 == 0) sE_KV[r] = e;
+          sKV[r][c0 ^ sw_swz_row(r)] = bf16_cold_scale_u4(kv, e);
+        }
       }
       __syncthreads();
-      return (!is_v && e == kBf16ZeroRowExp) ? 0 : e;
+    };
+    auto cold_load_v = [&](int k_base) -> int {
+      uint32_t local_nf = 0u;
+      if constexpr (D == 512) {
+#pragma unroll 1
+        for (int t = 0; t < KVI; ++t) {
+          const uint32_t p = bf16_cold_scan_row_32t(load_kv_elem(vc_h, s_vb, s_vp, k_base, t));
+          if (lane == 0) s_red[t * 4 + warp] = p;
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int t = 0; t < KVI; ++t) {
+          const int r = r_base + t * RSTEP;
+          const uint32_t p = bf16_combine_max_nf(
+              s_red[t * 4 + (warp & ~1)], s_red[t * 4 + (warp | 1)]);
+          local_nf |= (p >> 16);
+          if (c0 == 0) sE_KV[r] = bf16_packed_to_row_exp(p, kBf16AttnTargetExp);
+        }
+      } else {
+#pragma unroll 1
+        for (int t = 0; t < KVI; ++t) {
+          const int r = r_base + t * RSTEP;
+          const uint4 vv = load_kv_elem(vc_h, s_vb, s_vp, k_base, t);
+          const uint32_t p = (D == 128) ? bf16_cold_scan_row_16t(vv) : bf16_cold_scan_row_32t(vv);
+          local_nf |= (p >> 16);
+          if (c0 == 0) sE_KV[r] = bf16_packed_to_row_exp(p, kBf16AttnTargetExp);
+        }
+      }
+      const int v_has_nf = __syncthreads_or(local_nf != 0u);
+      if (v_has_nf == 0) {
+#pragma unroll 1
+        for (int t = 0; t < KVI; ++t) {
+          const int r = r_base + t * RSTEP;
+          const uint4 vv = load_kv_elem(vc_h, s_vb, s_vp, k_base, t);
+          sKV[r][c0 ^ sw_swz_v(r)] = bf16_cold_scale_u4(vv, sE_KV[r]);
+        }
+      } else {
+#pragma unroll 1
+        for (int t = 0; t < KVI; ++t) {
+          const int r = r_base + t * RSTEP;
+          sKV[r][c0] = load_kv_elem(vc_h, s_vb, s_vp, k_base, t);
+        }
+      }
+      __syncthreads();
+      return v_has_nf;
     };
 
     float o_acc[D_TILES][8];
@@ -3135,7 +3246,7 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_bf16_cold_kernel(
     int eo0 = volta_bf16::core::kNegInfExp, eo1 = volta_bf16::core::kNegInfExp;
 
     for (int k0 = k_lo; k0 < k_hi; k0 += BN) {
-      const int e_k = cold_load_kv(kc_h, s_kb, s_kp, k0, false);
+      cold_load_k(k0);
       float s_acc[N_TILES][8];
 #pragma unroll
       for (int j = 0; j < N_TILES; ++j)
@@ -3178,9 +3289,9 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_bf16_cold_kernel(
           s_acc[j][7] = sS[0][r0 + 2][cc + 5] + sS[1][r0 + 2][cc + 5];
         }
       }
-      bf16_rescale_s_tile_exp<N_TILES>(s_acc, e_q + e_k);
+      bf16_rescale_s_tile_cold<N_TILES>(s_acc, eq0, eq1, sE_KV, c_base);
       __syncthreads();
-      const int e_v = cold_load_kv(vc_h, s_vb, s_vp, k0, true);
+      const int v_has_nf = cold_load_v(k0);
 
       float lmax0 = -INFINITY, lmax1 = -INFINITY;
       const bool v_r0 = (r0 < valid_m), v_r1 = (r0 + 2 < valid_m);
@@ -3259,23 +3370,28 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_bf16_cold_kernel(
       lsum1 += __shfl_xor_sync(0xffffffffu, lsum1, 2); lsum1 += __shfl_xor_sync(0xffffffffu, lsum1, 8);
       l0 += lsum0; l1 += lsum1;
 
-      bf16_cold_pv_rescale_and_pack_p<N_TILES, D_TILES>(
-          s_acc, o_acc, lane, e_v, lmax0, lmax1, m0, m1, scale_log2, has_sc, md0, md1, eo0, eo1, k0 == k_lo);
-
+      if (v_has_nf == 0) {
+        bf16_cold_pv_rescale_and_pack_p<N_TILES, D_TILES>(
+            s_acc, o_acc, sE_KV, c_base, lane, md0, md1, eo0, eo1, k0 == k_lo);
 #pragma unroll
-      for (int j = 0; j < N_TILES; ++j)
+        for (int j = 0; j < N_TILES; ++j)
 #pragma unroll
-        for (int k4 = 0; k4 < 4; ++k4) {
-          const uint32_t a_x = __float_as_uint(s_acc[j][k4 * 2]);
-          const uint32_t a_y = __float_as_uint(s_acc[j][k4 * 2 + 1]);
-          const int row_u2 = (j * 16 + k4 * 4) * (D_U4 * 2);
+          for (int k4 = 0; k4 < 4; ++k4) {
+            const uint32_t a_x = __float_as_uint(s_acc[j][k4 * 2]);
+            const uint32_t a_y = __float_as_uint(s_acc[j][k4 * 2 + 1]);
+            const int row_u2 = (j * 16 + k4 * 4) * (D_U4 * 2);
 #pragma unroll
-          for (int d = 0; d < D_TILES; ++d) {
-            const int u4_col = ((d << 1) ^ (vk_off << 1)) | vc_u4_bit;
-            const uint2 vv = v_base_zbc[row_u2 + u4_col * 2];
-            sw_mma_rr(o_acc[d], a_x, a_y, vv.x, vv.y);
+            for (int d = 0; d < D_TILES; ++d) {
+              const int u4_col = ((d << 1) ^ (vk_off << 1)) | vc_u4_bit;
+              const uint2 vv = v_base_zbc[row_u2 + u4_col * 2];
+              sw_mma_rr(o_acc[d], a_x, a_y, vv.x, vv.y);
+            }
           }
-        }
+      } else {
+        bf16_cold_pv_nonfinite<N_TILES, D_TILES, D>(
+            s_acc, o_acc, reinterpret_cast<const __nv_bfloat16*>(sKV),
+            sE_KV, wd * 256, c_base, lane, md0, md1, eo0, eo1, k0 == k_lo);
+      }
       __syncthreads();
     }
 
@@ -3295,10 +3411,13 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_bf16_cold_kernel(
 namespace {
 
 // Exact Volta SMEM occupancy budgets (identical for FP16 & BF16 — ZERO extra SMEM for BF16!):
-constexpr int kSwD128_1M_SMEM = 32768;  // 32 KiB -> 3 CTAs/SM
-constexpr int kSwD128_2M_SMEM = 49152;  // 48 KiB -> 2 CTAs/SM
-constexpr int kSwD256_SMEM    = 49152;  // 48 KiB -> 2 CTAs/SM
-constexpr int kSwD512_SMEM    = 98304;  // 96 KiB -> 1 CTA/SM
+constexpr int kSwD128_1M_SMEM  = 32768;  // 32 KiB -> 3 CTAs/SM
+constexpr int kSwD128_2M_SMEM  = 49152;  // 48 KiB -> 2 CTAs/SM
+constexpr int kSwD256_SMEM     = 49152;  // 48 KiB -> 2 CTAs/SM
+constexpr int kSwD512_SMEM     = 98304;  // 96 KiB -> 1 CTA/SM
+constexpr int kSwColdD128_SMEM = 25088;  // sQ+sKV+sE_Q+sE_KV -> 3 CTAs/SM
+constexpr int kSwColdD256_SMEM = 41472;  // BM=64 BN=16 + sE -> 2 CTAs/SM
+constexpr int kSwColdD512_SMEM = 49664;  // BM=32 BN=16 + sE + s_red -> 1 CTA/SM
 
 std::mutex g_sw_carveout_mu;
 std::unordered_set<int> g_sw_carveout_devs;
@@ -3327,50 +3446,34 @@ void prewarm_sw_prefill_carveouts_for_device(int dev_idx) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(
         fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
   };
-  cfg_dyn(sw_prefill_d128_kernel<1, false, true,  false>, kSwD128_1M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<1, false, false, false>, kSwD128_1M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<1, true,  true,  false>, kSwD128_1M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<1, true,  false, false>, kSwD128_1M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<2, false, true,  false>, kSwD128_2M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<2, false, false, false>, kSwD128_2M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<2, true,  true,  false>, kSwD128_2M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<2, true,  false, false>, kSwD128_2M_SMEM);
-  cfg_dyn(sw_prefill_d256_zeross_kernel<false, true,  false>, kSwD256_SMEM);
-  cfg_dyn(sw_prefill_d256_zeross_kernel<false, false, false>, kSwD256_SMEM);
-  cfg_dyn(sw_prefill_d256_zeross_kernel<true,  true,  false>, kSwD256_SMEM);
-  cfg_dyn(sw_prefill_d256_zeross_kernel<true,  false, false>, kSwD256_SMEM);
-  cfg_dyn(sw_prefill_d512_wd2_kernel<false, true,  false>, kSwD512_SMEM);
-  cfg_dyn(sw_prefill_d512_wd2_kernel<false, false, false>, kSwD512_SMEM);
-  cfg_dyn(sw_prefill_d512_wd2_kernel<true,  true,  false>, kSwD512_SMEM);
-  cfg_dyn(sw_prefill_d512_wd2_kernel<true,  false, false>, kSwD512_SMEM);
-  cfg_dyn(sw_gqa4_d128_1m_bn64_kernel<false>, kSwD128_2M_SMEM);
-  cfg_dyn(sw_gqa4_d128_2m_bn32_kernel<false>, kSwD128_2M_SMEM);
-  cfg_dyn(sw_gqa4_d256_kernel<false>, kSwD256_SMEM);
-  cfg_dyn(sw_gqa4_d512_kernel<false>, kSwD512_SMEM);
-
-  cfg_dyn(sw_prefill_d128_kernel<1, false, true,  true>, kSwD128_1M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<1, false, false, true>, kSwD128_1M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<1, true,  true,  true>, kSwD128_1M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<1, true,  false, true>, kSwD128_1M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<2, false, true,  true>, kSwD128_2M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<2, false, false, true>, kSwD128_2M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<2, true,  true,  true>, kSwD128_2M_SMEM);
-  cfg_dyn(sw_prefill_d128_kernel<2, true,  false, true>, kSwD128_2M_SMEM);
-  cfg_dyn(sw_prefill_d256_zeross_kernel<false, true,  true>, kSwD256_SMEM);
-  cfg_dyn(sw_prefill_d256_zeross_kernel<false, false, true>, kSwD256_SMEM);
-  cfg_dyn(sw_prefill_d256_zeross_kernel<true,  true,  true>, kSwD256_SMEM);
-  cfg_dyn(sw_prefill_d256_zeross_kernel<true,  false, true>, kSwD256_SMEM);
-  cfg_dyn(sw_prefill_d512_wd2_kernel<false, true,  true>, kSwD512_SMEM);
-  cfg_dyn(sw_prefill_d512_wd2_kernel<false, false, true>, kSwD512_SMEM);
-  cfg_dyn(sw_prefill_d512_wd2_kernel<true,  true,  true>, kSwD512_SMEM);
-  cfg_dyn(sw_prefill_d512_wd2_kernel<true,  false, true>, kSwD512_SMEM);
-  cfg_dyn(sw_gqa4_d128_1m_bn64_kernel<true>, kSwD128_2M_SMEM);
-  cfg_dyn(sw_gqa4_d128_2m_bn32_kernel<true>, kSwD128_2M_SMEM);
-  cfg_dyn(sw_gqa4_d256_kernel<true>, kSwD256_SMEM);
-  cfg_dyn(sw_gqa4_d512_kernel<true>, kSwD512_SMEM);
-  cfg_dyn(sw_prefill_bf16_cold_kernel<128>, 24576);
-  cfg_dyn(sw_prefill_bf16_cold_kernel<256>, 49152);
-  cfg_dyn(sw_prefill_bf16_cold_kernel<512>, 49152);
+  auto cfg_dtype = [&](auto bf16_tag) {
+    constexpr bool B = decltype(bf16_tag)::value;
+    cfg_dyn(sw_prefill_d128_kernel<1, false, true,  B>, kSwD128_1M_SMEM);
+    cfg_dyn(sw_prefill_d128_kernel<1, false, false, B>, kSwD128_1M_SMEM);
+    cfg_dyn(sw_prefill_d128_kernel<1, true,  true,  B>, kSwD128_1M_SMEM);
+    cfg_dyn(sw_prefill_d128_kernel<1, true,  false, B>, kSwD128_1M_SMEM);
+    cfg_dyn(sw_prefill_d128_kernel<2, false, true,  B>, kSwD128_2M_SMEM);
+    cfg_dyn(sw_prefill_d128_kernel<2, false, false, B>, kSwD128_2M_SMEM);
+    cfg_dyn(sw_prefill_d128_kernel<2, true,  true,  B>, kSwD128_2M_SMEM);
+    cfg_dyn(sw_prefill_d128_kernel<2, true,  false, B>, kSwD128_2M_SMEM);
+    cfg_dyn(sw_prefill_d256_zeross_kernel<false, true,  B>, kSwD256_SMEM);
+    cfg_dyn(sw_prefill_d256_zeross_kernel<false, false, B>, kSwD256_SMEM);
+    cfg_dyn(sw_prefill_d256_zeross_kernel<true,  true,  B>, kSwD256_SMEM);
+    cfg_dyn(sw_prefill_d256_zeross_kernel<true,  false, B>, kSwD256_SMEM);
+    cfg_dyn(sw_prefill_d512_wd2_kernel<false, true,  B>, kSwD512_SMEM);
+    cfg_dyn(sw_prefill_d512_wd2_kernel<false, false, B>, kSwD512_SMEM);
+    cfg_dyn(sw_prefill_d512_wd2_kernel<true,  true,  B>, kSwD512_SMEM);
+    cfg_dyn(sw_prefill_d512_wd2_kernel<true,  false, B>, kSwD512_SMEM);
+    cfg_dyn(sw_gqa4_d128_1m_bn64_kernel<B>, kSwD128_2M_SMEM);
+    cfg_dyn(sw_gqa4_d128_2m_bn32_kernel<B>, kSwD128_2M_SMEM);
+    cfg_dyn(sw_gqa4_d256_kernel<B>, kSwD256_SMEM);
+    cfg_dyn(sw_gqa4_d512_kernel<B>, kSwD512_SMEM);
+  };
+  cfg_dtype(std::false_type{});
+  cfg_dtype(std::true_type{});
+  cfg_dyn(sw_prefill_bf16_cold_kernel<128>, kSwColdD128_SMEM);
+  cfg_dyn(sw_prefill_bf16_cold_kernel<256>, kSwColdD256_SMEM);
+  cfg_dyn(sw_prefill_bf16_cold_kernel<512>, kSwColdD512_SMEM);
 
   g_sw_carveout_devs.insert(dev_idx);
   if (dev_idx >= 0 && dev_idx < 64) {
@@ -3532,12 +3635,15 @@ static void sw_prefill_impl(
     if (use_direct) {
       num_ws_blocks = direct_blks;
     } else {
-      int64_t upper_blks = std::min<int64_t>(k_cache.size(0), direct_blks);
+      // Do NOT cap by k_cache.size(0): prefix-cached requests can share fewer physical
+      // blocks than logical active blocks while still fitting comfortably within cap_blks.
+      int64_t upper_blks = std::min<int64_t>(direct_blks, cap_blks);
       if (window > 0) {
-        const int64_t win_blks = ((max_seqlen_q + window + 63 + page) / page) + 1;
-        upper_blks = std::min(upper_blks, num_reqs_64 * win_blks);
+        const int64_t win_blks = std::min<int64_t>(
+            max_blocks_per_req, ((window + max_seqlen_q + page - 1) / page) + 2);
+        upper_blks = std::min<int64_t>(upper_blks, num_reqs_64 * win_blks);
       }
-      num_ws_blocks = std::max<int64_t>(1, std::min(upper_blks, cap_blks));
+      num_ws_blocks = std::max<int64_t>(1, upper_blks);
     }
     const int64_t kv_half_bytes = num_ws_blocks * page * Hkv * D * 2LL;
     const int64_t kv_bytes_aligned = (kv_half_bytes + 127) & ~127LL;
@@ -3564,46 +3670,29 @@ static void sw_prefill_impl(
       const int32_t raw_svb = static_cast<int32_t>(v_cache.stride(0));
       const int32_t raw_svp = static_cast<int32_t>(v_cache.stride(1));
       const int32_t raw_svh = static_cast<int32_t>(v_cache.stride(2));
-      if (use_direct) {
-        const int64_t target_blks = std::max<int64_t>(1, 320 / (static_cast<int64_t>(Hkv) * num_reqs));
-        const int64_t grid_blks = std::min<int64_t>(max_blocks_per_req, target_blks);
-        const dim3 prep_grid(static_cast<uint32_t>(grid_blks), static_cast<uint32_t>(Hkv), static_cast<uint32_t>(num_reqs));
-        if (D == 128) {
-          bf16_kv_prepare_paged_fp16_kernel<128, true><<<prep_grid, 256, 0, stream>>>(
-              k_ptr, v_ptr, k_fp16, v_fp16, bt_ptr, nullptr, cu_ptr, sk_ptr,
+      const bool strict_tiny_k = (std::fabs(scale) > 16.0);
+      auto launch_prep = [&](auto dir_tag) {
+        constexpr bool DIR = decltype(dir_tag)::value;
+        const dim3 prep_grid = DIR
+            ? dim3(static_cast<uint32_t>(std::min<int64_t>(
+                       max_blocks_per_req, std::max<int64_t>(1, 320 / (static_cast<int64_t>(Hkv) * num_reqs)))),
+                   static_cast<uint32_t>(Hkv), static_cast<uint32_t>(num_reqs))
+            : dim3(static_cast<uint32_t>(std::min<int64_t>(
+                       max_blocks_per_req, std::max<int64_t>(1, 320 / num_reqs))),
+                   static_cast<uint32_t>(num_reqs));
+        int32_t* bt_out = DIR ? nullptr : ws_bt;
+        auto run_d = [&](auto d_tag) {
+          bf16_kv_prepare_paged_fp16_kernel<decltype(d_tag)::value, DIR><<<prep_grid, 256, 0, stream>>>(
+              k_ptr, v_ptr, k_fp16, v_fp16, bt_ptr, bt_out, cu_ptr, sk_ptr,
               kv_cold_flag, ws_counter, num_ws_i32, raw_sbt, max_blk_i32,
-              raw_skb, raw_skp, raw_skh, raw_svb, raw_svp, raw_svh, page, Hkv, win_i);
-        } else if (D == 256) {
-          bf16_kv_prepare_paged_fp16_kernel<256, true><<<prep_grid, 256, 0, stream>>>(
-              k_ptr, v_ptr, k_fp16, v_fp16, bt_ptr, nullptr, cu_ptr, sk_ptr,
-              kv_cold_flag, ws_counter, num_ws_i32, raw_sbt, max_blk_i32,
-              raw_skb, raw_skp, raw_skh, raw_svb, raw_svp, raw_svh, page, Hkv, win_i);
-        } else {
-          bf16_kv_prepare_paged_fp16_kernel<512, true><<<prep_grid, 256, 0, stream>>>(
-              k_ptr, v_ptr, k_fp16, v_fp16, bt_ptr, nullptr, cu_ptr, sk_ptr,
-              kv_cold_flag, ws_counter, num_ws_i32, raw_sbt, max_blk_i32,
-              raw_skb, raw_skp, raw_skh, raw_svb, raw_svp, raw_svh, page, Hkv, win_i);
-        }
-      } else {
-        const int64_t grid_blks = std::min<int64_t>(max_blocks_per_req, std::max<int64_t>(1, 320 / num_reqs));
-        const dim3 prep_grid(static_cast<uint32_t>(grid_blks), static_cast<uint32_t>(num_reqs));
-        if (D == 128) {
-          bf16_kv_prepare_paged_fp16_kernel<128, false><<<prep_grid, 256, 0, stream>>>(
-              k_ptr, v_ptr, k_fp16, v_fp16, bt_ptr, ws_bt, cu_ptr, sk_ptr,
-              kv_cold_flag, ws_counter, num_ws_i32, raw_sbt, max_blk_i32,
-              raw_skb, raw_skp, raw_skh, raw_svb, raw_svp, raw_svh, page, Hkv, win_i);
-        } else if (D == 256) {
-          bf16_kv_prepare_paged_fp16_kernel<256, false><<<prep_grid, 256, 0, stream>>>(
-              k_ptr, v_ptr, k_fp16, v_fp16, bt_ptr, ws_bt, cu_ptr, sk_ptr,
-              kv_cold_flag, ws_counter, num_ws_i32, raw_sbt, max_blk_i32,
-              raw_skb, raw_skp, raw_skh, raw_svb, raw_svp, raw_svh, page, Hkv, win_i);
-        } else {
-          bf16_kv_prepare_paged_fp16_kernel<512, false><<<prep_grid, 256, 0, stream>>>(
-              k_ptr, v_ptr, k_fp16, v_fp16, bt_ptr, ws_bt, cu_ptr, sk_ptr,
-              kv_cold_flag, ws_counter, num_ws_i32, raw_sbt, max_blk_i32,
-              raw_skb, raw_skp, raw_skh, raw_svb, raw_svp, raw_svh, page, Hkv, win_i);
-        }
-      }
+              raw_skb, raw_skp, raw_skh, raw_svb, raw_svp, raw_svh, page, Hkv, win_i, strict_tiny_k);
+        };
+        if (D == 128) run_d(std::integral_constant<int, 128>{});
+        else if (D == 256) run_d(std::integral_constant<int, 256>{});
+        else run_d(std::integral_constant<int, 512>{});
+      };
+      if (use_direct) launch_prep(std::true_type{});
+      else launch_prep(std::false_type{});
     }
     k_fast_ptr = k_fp16;
     v_fast_ptr = v_fp16;
@@ -3645,28 +3734,17 @@ static void sw_prefill_impl(
       const int32_t raw_svb = static_cast<int32_t>(v_cache.stride(0));
       const int32_t raw_svp = static_cast<int32_t>(v_cache.stride(1));
       const int32_t raw_svh = static_cast<int32_t>(v_cache.stride(2));
-      if (D == 128) {
-        sw_prefill_bf16_cold_kernel<128><<<cold_ctas, 128, 24576, stream>>>(
+      auto launch_cold_d = [&](auto d_tag, int smem) {
+        sw_prefill_bf16_cold_kernel<decltype(d_tag)::value><<<cold_ctas, 128, smem, stream>>>(
             q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f, sc_f,
             static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
             static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
             raw_sbt, raw_skb, raw_skp, raw_skh, raw_svb, raw_svp, raw_svh,
             page, win_i, gq, Hq, tiles_cold, num_reqs, kv_cold_flag, q_cold_flag);
-      } else if (D == 256) {
-        sw_prefill_bf16_cold_kernel<256><<<cold_ctas, 128, 49152, stream>>>(
-            q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f, sc_f,
-            static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
-            static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
-            raw_sbt, raw_skb, raw_skp, raw_skh, raw_svb, raw_svp, raw_svh,
-            page, win_i, gq, Hq, tiles_cold, num_reqs, kv_cold_flag, q_cold_flag);
-      } else {
-        sw_prefill_bf16_cold_kernel<512><<<cold_ctas, 128, 49152, stream>>>(
-            q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f, sc_f,
-            static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
-            static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
-            raw_sbt, raw_skb, raw_skp, raw_skh, raw_svb, raw_svp, raw_svh,
-            page, win_i, gq, Hq, tiles_cold, num_reqs, kv_cold_flag, q_cold_flag);
-      }
+      };
+      if (D == 128) launch_cold_d(std::integral_constant<int, 128>{}, kSwColdD128_SMEM);
+      else if (D == 256) launch_cold_d(std::integral_constant<int, 256>{}, kSwColdD256_SMEM);
+      else launch_cold_d(std::integral_constant<int, 512>{}, kSwColdD512_SMEM);
     }
   };
 
