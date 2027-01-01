@@ -639,6 +639,28 @@ def test_ops_available_reload_clears_cached_moe_bf16_op(monkeypatch) -> None:
     assert v100_ops._c_moe_decode_bf16_packed is None
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="ops.available() swallows the ImportError of vllm._attpatt_v100_ops_C "
+    "without any log; v100_bf16_enabled() then turns False, so CudaPlatform drops "
+    "bfloat16 and --dtype auto silently resolves to float16 (numeric contract "
+    "fails open on a packaging error).",
+)
+def test_ops_extension_import_failure_is_reported(monkeypatch, capsys) -> None:
+    import sys
+
+    from vllm.attpatt_v100 import ops as v100_ops
+
+    monkeypatch.delenv("ATTPATT_V100_OPS_SO", raising=False)
+    for name in ("_loaded", "_c_moe_decode_bf16_packed", "_has_moe_decode_bf16"):
+        monkeypatch.setattr(v100_ops, name, getattr(v100_ops, name))
+    monkeypatch.setattr(v100_ops, "_loaded", None)
+    monkeypatch.setitem(sys.modules, "vllm._attpatt_v100_ops_C", None)
+
+    assert v100_ops.available() is False
+    assert "_attpatt_v100_ops_C" in capsys.readouterr().err
+
+
 def test_r5_bf16_gdn_and_qwen2_moe_mlp_dispatch_cpu(monkeypatch) -> None:
     """CPU check: BF16 GDN dtype gating, rollback, and Qwen2MoeMLP fused wiring."""
     from vllm.attpatt_v100 import bf16 as v100_bf16
