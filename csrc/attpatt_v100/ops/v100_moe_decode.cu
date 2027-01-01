@@ -2149,10 +2149,14 @@ __device__ __forceinline__ uint4 moe_sum_pack_u4(const float (&acc)[8]) {
 template <bool IS_BF16 = false>
 __global__ void __launch_bounds__(256) moe_sum_vec8_dense_kernel(
     const void* __restrict__ cache3_v,
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ total_local_pairs_ptr,
     void* __restrict__ out_v,
     int32_t M,
     int32_t topk,
-    int32_t K) {
+    int32_t K,
+    int32_t total_pairs,
+    int32_t E_local) {
   const uint32_t k_vecs = static_cast<uint32_t>(K >> 3);
   const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t total = static_cast<uint32_t>(M) * k_vecs;
@@ -2164,16 +2168,27 @@ __global__ void __launch_bounds__(256) moe_sum_vec8_dense_kernel(
   float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   const uint4* base =
       reinterpret_cast<const uint4*>(cache3_v) + static_cast<int64_t>(m) * topk * k_vecs + kv;
-  int s = 0;
-  for (; s + 1 < topk; s += 2) {
-    const uint4 v0 = moe_ld_cs_u4(base + static_cast<int64_t>(s) * k_vecs);
-    const uint4 v1 = moe_ld_cs_u4(base + static_cast<int64_t>(s + 1) * k_vecs);
-    moe_sum_accum_u4<IS_BF16>(acc, v0);
-    moe_sum_accum_u4<IS_BF16>(acc, v1);
-  }
-  if (s < topk) {
-    const uint4 v0 = moe_ld_cs_u4(base + static_cast<int64_t>(s) * k_vecs);
-    moe_sum_accum_u4<IS_BF16>(acc, v0);
+  if (__ldg(total_local_pairs_ptr) == total_pairs) {
+    int s = 0;
+    for (; s + 1 < topk; s += 2) {
+      const uint4 v0 = moe_ld_cs_u4(base + static_cast<int64_t>(s) * k_vecs);
+      const uint4 v1 = moe_ld_cs_u4(base + static_cast<int64_t>(s + 1) * k_vecs);
+      moe_sum_accum_u4<IS_BF16>(acc, v0);
+      moe_sum_accum_u4<IS_BF16>(acc, v1);
+    }
+    if (s < topk) {
+      const uint4 v0 = moe_ld_cs_u4(base + static_cast<int64_t>(s) * k_vecs);
+      moe_sum_accum_u4<IS_BF16>(acc, v0);
+    }
+  } else {
+    const int32_t* ids_m = topk_ids + static_cast<int64_t>(m) * topk;
+    const uint32_t e_lim = static_cast<uint32_t>(E_local);
+    for (int s = 0; s < topk; ++s) {
+      if (static_cast<uint32_t>(__ldg(ids_m + s)) < e_lim) {
+        const uint4 v0 = moe_ld_cs_u4(base + static_cast<int64_t>(s) * k_vecs);
+        moe_sum_accum_u4<IS_BF16>(acc, v0);
+      }
+    }
   }
   moe_st_cs_u4(reinterpret_cast<uint4*>(out_v) + idx, moe_sum_pack_u4<IS_BF16>(acc));
 }
@@ -2424,6 +2439,7 @@ void dispatch_moe_impl(
     }
   };
 
+  const int32_t* total_local_pairs_ptr = nullptr;
   if (a.M <= 32 || (a.M <= 64 && avg_tok_per_expert <= 3)) {
     constexpr int FMA_MAX = 4;
     const int32_t max_fma = static_cast<int32_t>(
@@ -2436,7 +2452,7 @@ void dispatch_moe_impl(
 
     int32_t* num_fma_ptr = scratch_ptr;
     int32_t* num_sm_ptr = num_fma_ptr + 1;
-    int32_t* total_local_pairs_ptr = num_fma_ptr + 2;
+    total_local_pairs_ptr = num_fma_ptr + 2;
     int32_t* fma_expert = num_fma_ptr + 8;
     int32_t* fma_start = fma_expert + max_fma;
     int32_t* fma_count = fma_start + max_fma;
@@ -2507,7 +2523,7 @@ void dispatch_moe_impl(
     int32_t* expert_write_pos = expert_counts + a.E_local;
     int32_t* num_big_ptr = expert_write_pos + a.E_local;
     int32_t* num_sm_ptr = num_big_ptr + 1;
-    int32_t* total_local_pairs_ptr = num_big_ptr + 2;
+    total_local_pairs_ptr = num_big_ptr + 2;
     int32_t* big_expert = num_big_ptr + 8;
     int32_t* big_start = big_expert + max_big;
     int32_t* big_count = big_start + max_big;
@@ -2571,7 +2587,8 @@ void dispatch_moe_impl(
     const int64_t total_vecs = static_cast<int64_t>(a.M) * static_cast<int64_t>(a.K >> 3);
     TORCH_CHECK(total_vecs <= static_cast<int64_t>(UINT32_MAX), "MoE output exceeds u32 vec grid");
     moe_sum_vec8_dense_kernel<IS_BF16><<<moe_ceil_div_u32(total_vecs, 256), 256, 0, stream>>>(
-        cache3_ptr, out_ptr, a.M, a.topk, a.K);
+        cache3_ptr, ids_ptr, total_local_pairs_ptr, out_ptr,
+        a.M, a.topk, a.K, total_pairs, a.E_local);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

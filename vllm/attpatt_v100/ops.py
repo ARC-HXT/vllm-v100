@@ -1624,6 +1624,24 @@ def gdn_chunk_prefill(
         out = torch.empty_like(v)
 
     H = v.size(2)
+    if (
+        q.size(1) == 0
+        or N == 0
+        or (chunk_indices is not None and chunk_indices.size(0) == 0)
+    ):
+        if output_final_state:
+            if initial_state is not None:
+                final_state = initial_state.to(torch.float32).clone()
+            else:
+                final_state = torch.zeros(
+                    (N, H, 128, 128), dtype=torch.float32, device=q.device
+                )
+        else:
+            final_state = None
+        if core_attn_out is not None and out.data_ptr() != core_attn_out.data_ptr():
+            out = core_attn_out.reshape(-1)[: v.numel()].view(*v.shape)
+        return out, final_state
+
     final_state = (
         torch.empty((N, H, 128, 128), dtype=torch.float32, device=q.device)
         if output_final_state

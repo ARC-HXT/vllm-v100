@@ -60,6 +60,7 @@ def chunk_gated_delta_rule_fwd(
             and _v100_ops.is_16b_aligned(q)
             and _v100_ops.is_16b_aligned(k)
             and _v100_ops.is_16b_aligned(v)
+            and (initial_state is None or _v100_ops.is_16b_aligned(initial_state))
             and (core_attn_out is None or _v100_ops.is_16b_aligned(core_attn_out))
         ):
             o, final_state = _v100_ops.gdn_chunk_prefill(

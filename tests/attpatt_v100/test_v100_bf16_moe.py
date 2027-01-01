@@ -1179,3 +1179,86 @@ def test_moe_decode_bf16_regime1_invalid_topk_ids_no_emap(m: int, mode: str) -> 
             x, w1, w2, tw, tids, expert_map=emap, **ew_kw
         )
         assert torch.equal(out.view(torch.uint16), out_ep.view(torch.uint16))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("m,e_local", [(1, 32), (16, 32), (128, 16)])
+@pytest.mark.parametrize("mode", ["all_invalid", "mixed_neg1_and_oob"])
+def test_moe_decode_invalid_topk_ids_no_emap_all_regimes_poisoned_cache3(
+    dtype: torch.dtype, m: int, e_local: int, mode: str
+) -> None:
+    """P0-1: R1/R2/R3 without expert_map must never read poisoned cache3 slots."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(
+        9700 + m + e_local + (1 if dtype == torch.bfloat16 else 0)
+    )
+    k, n_inter, topk = 256, 128, 4
+    x = torch.randn(m, k, generator=g, device=dev, dtype=dtype) * 0.25
+    w1_ref = (
+        torch.randn(e_local, 2 * n_inter, k, generator=g, device=dev, dtype=dtype)
+        / math.sqrt(k)
+    )
+    w2_ref = (
+        torch.randn(e_local, k, n_inter, generator=g, device=dev, dtype=dtype)
+        / math.sqrt(n_inter)
+    )
+    tw = torch.full((m, topk), 1.0 / topk, dtype=torch.float32, device=dev)
+
+    if mode == "all_invalid":
+        tids = torch.full((m, topk), -1, dtype=torch.int32, device=dev)
+        tids[:, 1::2] = e_local + 3
+    else:
+        tids = torch.full((m, topk), -1, dtype=torch.int32, device=dev)
+        tids[:, 0] = torch.arange(m, dtype=torch.int32, device=dev) % e_local
+        tids[::2, 2] = (
+            torch.arange((m + 1) // 2, dtype=torch.int32, device=dev) + 3
+        ) % e_local
+        tids[:, 3] = e_local  # out-of-bounds >= E_local
+
+    # Poison both inter and cache3 with NaNs to catch any unguarded slot read!
+    inter_p = torch.full((m * topk, n_inter), float("nan"), dtype=dtype, device=dev)
+    cache3_p = torch.full((m * topk, k), float("nan"), dtype=dtype, device=dev)
+    emap = torch.arange(e_local, dtype=torch.int32, device=dev)
+
+    if dtype == torch.bfloat16:
+        w1, w2, ew_kw = _pack_moe_pair(w1_ref, w2_ref)
+        out = v100_ops.moe_decode_bf16(
+            x,
+            w1,
+            w2,
+            tw,
+            tids,
+            inter=inter_p,
+            cache3=cache3_p,
+            expert_map=None,
+            **ew_kw,
+        )
+        out_ep = v100_ops.moe_decode_bf16(
+            x, w1, w2, tw, tids, expert_map=emap, **ew_kw
+        )
+    else:
+        out = v100_ops.moe_decode(
+            x,
+            w1_ref,
+            w2_ref,
+            tw,
+            tids,
+            inter=inter_p,
+            cache3=cache3_p,
+            expert_map=None,
+        )
+        out_ep = v100_ops.moe_decode(
+            x, w1_ref, w2_ref, tw, tids, expert_map=emap
+        )
+
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all(), (
+        f"Poisoned cache3 leaked into output ({dtype}, M={m}, mode={mode})"
+    )
+    if mode == "all_invalid":
+        assert torch.equal(out, torch.zeros_like(out))
+    else:
+        assert torch.equal(out.view(torch.uint16), out_ep.view(torch.uint16))
+        ref = _ref_moe_fp32(x, w1_ref, w2_ref, tw, tids, expert_map=emap)
+        assert _cos_sim(out, ref) > 0.999
+        assert _rel_l2(out, ref) < 3e-2

@@ -656,3 +656,92 @@ def test_r5_bf16_gdn_and_qwen2_moe_mlp_dispatch_cpu(monkeypatch) -> None:
 
     # Qwen2MoeMLP imports _v100_bf16 and delegates BF16 path via apply_bf16_fused_mlp.
     assert hasattr(q2m_mod, "_v100_bf16")
+
+
+@pytest.mark.parametrize("use_fused_mlp", [False, True])
+def test_qwen3_next_layer0_residual_none_no_inplace_mutation(
+    use_fused_mlp: bool, monkeypatch
+) -> None:
+    """P0-2: Layer-0 residual=None must never mutate inputs_embeds or Eagle3 aux0."""
+    from vllm.attpatt_v100 import bf16 as v100_bf16
+    from vllm.model_executor.models import qwen3_next as q3n_mod
+
+    layer = q3n_mod.Qwen3NextDecoderLayer.__new__(q3n_mod.Qwen3NextDecoderLayer)
+    nn.Module.__init__(layer)
+    layer.layer_type = "full_attention"
+    layer.use_attn_reduce_scatter_for_moe = False
+    layer.layer_scale = False
+    layer.input_layernorm = lambda x: x * 0.5
+    layer.self_attn = lambda hidden_states, positions: hidden_states + 1.0
+
+    def _inplace_post_ln(x: torch.Tensor, residual: torch.Tensor):
+        residual.add_(x)
+        return residual * 0.5, residual
+
+    layer.post_attention_layernorm = _inplace_post_ln
+    if use_fused_mlp:
+        mlp = q3n_mod.Qwen3NextMLP.__new__(q3n_mod.Qwen3NextMLP)
+        nn.Module.__init__(mlp)
+        mlp.expert_gate = None
+        layer.mlp = mlp
+
+        def _fake_fused_mlp(ln, m, x, residual, act_type, *, unit_offset=False):
+            residual.add_(x)
+            return residual * 0.25
+
+        monkeypatch.setattr(v100_bf16, "apply_bf16_norm_pack_mlp", _fake_fused_mlp)
+    else:
+        layer.mlp = lambda x: x * 0.25
+        monkeypatch.setattr(
+            v100_bf16, "apply_bf16_norm_pack_mlp", lambda *a, **kw: None
+        )
+
+    inputs_embeds = torch.randn(4, 16, dtype=torch.bfloat16)
+    aux0 = inputs_embeds
+    orig_bits = inputs_embeds.view(torch.uint16).clone()
+    positions = torch.arange(4, dtype=torch.int64)
+
+    _, out_res = layer(
+        hidden_states=inputs_embeds, residual=None, positions=positions
+    )
+    assert out_res.data_ptr() != inputs_embeds.data_ptr()
+    assert torch.equal(inputs_embeds.view(torch.uint16), orig_bits)
+    assert torch.equal(aux0.view(torch.uint16), orig_bits)
+
+
+def test_gdn_chunk_prefill_misaligned_initial_state_guard_cpu(monkeypatch) -> None:
+    """P0-3: chunk_gated_delta_rule_fwd must guard misaligned initial_state."""
+    from vllm.attpatt_v100 import ops as v100_ops
+    from vllm.third_party.flash_linear_attention.ops import chunk as chunk_mod
+
+    _enable_v100_bf16(monkeypatch, enabled=True)
+    monkeypatch.setattr(v100_ops, "gdn_prefill_enabled", lambda dev=None: True)
+
+    v100_calls: list[bool] = []
+    monkeypatch.setattr(
+        v100_ops,
+        "gdn_chunk_prefill",
+        lambda **kw: (v100_calls.append(True), (kw["v"], None))[1],
+    )
+    monkeypatch.setattr(chunk_mod, "chunk_local_cumsum", lambda g, **kw: g)
+    monkeypatch.setattr(chunk_mod, "chunk_scaled_dot_kkt_fwd", lambda **kw: "A")
+    monkeypatch.setattr(chunk_mod, "solve_tril", lambda **kw: "A")
+    monkeypatch.setattr(chunk_mod, "recompute_w_u_fwd", lambda **kw: ("w", "u"))
+    monkeypatch.setattr(
+        chunk_mod, "chunk_gated_delta_rule_fwd_h", lambda **kw: ("h", "vn", "ht")
+    )
+    monkeypatch.setattr(chunk_mod, "chunk_fwd_o", lambda **kw: kw["v"])
+
+    q = torch.zeros(1, 8, 2, 128, dtype=torch.bfloat16)
+    k = torch.zeros(1, 8, 2, 128, dtype=torch.bfloat16)
+    v = torch.zeros(1, 8, 4, 128, dtype=torch.bfloat16)
+    g = torch.zeros(1, 8, 4, dtype=torch.float32)
+    beta = torch.zeros(1, 8, 4, dtype=torch.float32)
+    raw = torch.zeros(1 * 4 * 128 * 128 + 1, dtype=torch.float32)
+    h0_mis = raw[1:].view(1, 4, 128, 128)
+    assert not v100_ops.is_16b_aligned(h0_mis)
+
+    chunk_mod.chunk_gated_delta_rule_fwd(
+        q, k, v, g, beta, 128.0**-0.5, h0_mis, True
+    )
+    assert v100_calls == []

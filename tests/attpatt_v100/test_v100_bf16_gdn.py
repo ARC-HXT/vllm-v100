@@ -1193,3 +1193,496 @@ def test_qwen2_moe_mlp_bf16_fused(with_gate: bool, monkeypatch) -> None:
     assert out.dtype == torch.bfloat16 and torch.isfinite(out).all()
     assert _cos_sim(out, ref) > 0.999
     assert _rel_l2(out, ref) < 2e-2
+
+
+# ---------------------------------------------------------------------------
+# 8. R5 Review Regression Tests (P0-2, P0-3, P1-1, P1-2, P1-3, P2-1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("use_fused_mlp", [False, True])
+def test_qwen3_next_layer0_residual_none_no_mutation_cuda(
+    use_fused_mlp: bool, monkeypatch
+) -> None:
+    """P0-2: Real V100 layer-0 Qwen3NextDecoderLayer never mutates inputs_embeds."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor import parameter as param_mod
+    from vllm.model_executor.layers import linear as lin_mod
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+    from vllm.model_executor.models import qwen3_next as q3n_mod
+
+    dev = torch.device("cuda")
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    gen = torch.Generator(device=dev).manual_seed(9100 + int(use_fused_mlp))
+    hidden, inter = 256, 128
+    prev_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        with set_current_vllm_config(VllmConfig()):
+            layer = q3n_mod.Qwen3NextDecoderLayer.__new__(
+                q3n_mod.Qwen3NextDecoderLayer
+            )
+            torch.nn.Module.__init__(layer)
+            layer.layer_type = "full_attention"
+            layer.use_attn_reduce_scatter_for_moe = False
+            layer.layer_scale = False
+            layer.input_layernorm = GemmaRMSNorm(hidden, eps=1e-6).to(dev)
+            layer.post_attention_layernorm = GemmaRMSNorm(hidden, eps=1e-6).to(dev)
+            layer.input_layernorm.weight.data.uniform_(-0.2, 0.2, generator=gen)
+            layer.post_attention_layernorm.weight.data.uniform_(
+                -0.2, 0.2, generator=gen
+            )
+            layer.self_attn = lambda hidden_states, positions: hidden_states * 0.5
+            if use_fused_mlp:
+                mlp = q3n_mod.Qwen3NextMLP(
+                    hidden_size=hidden,
+                    intermediate_size=inter,
+                    hidden_act="silu",
+                    disable_tp=True,
+                ).to(dev)
+                mlp.gate_up_proj.weight.data.normal_(0.0, 0.05, generator=gen)
+                mlp.down_proj.weight.data.normal_(0.0, 0.05, generator=gen)
+                mlp.gate_up_proj.quant_method.process_weights_after_loading(
+                    mlp.gate_up_proj
+                )
+                mlp.down_proj.quant_method.process_weights_after_loading(
+                    mlp.down_proj
+                )
+                layer.mlp = mlp
+            else:
+                layer.mlp = lambda x: x * 0.5
+    finally:
+        torch.set_default_dtype(prev_dtype)
+
+    inputs_embeds = torch.randn(
+        8, hidden, generator=gen, device=dev, dtype=torch.bfloat16
+    )
+    aux0 = inputs_embeds
+    orig_bits = inputs_embeds.view(torch.uint16).clone()
+    positions = torch.arange(8, device=dev, dtype=torch.int64)
+
+    out_h, out_r = layer(
+        hidden_states=inputs_embeds, residual=None, positions=positions
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_h).all() and torch.isfinite(out_r).all()
+    assert out_r.data_ptr() != inputs_embeds.data_ptr()
+    assert torch.equal(inputs_embeds.view(torch.uint16), orig_bits)
+    assert torch.equal(aux0.view(torch.uint16), orig_bits)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_gdn_bf16_misaligned_state_guards_and_fallback(
+    state_dtype: torch.dtype,
+) -> None:
+    """P0-3: C++ rejects misaligned/wrong-numel state cleanly; chunk.py falls back."""
+    from vllm.third_party.flash_linear_attention.ops.chunk import (
+        chunk_gated_delta_rule,
+    )
+    from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
+
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(
+        9200 + (1 if state_dtype == torch.bfloat16 else 0)
+    )
+    H, HV, L = 2, 4, 64
+    q = F.normalize(
+        torch.randn(1, L, H, 128, generator=gen, device=dev), p=2, dim=-1
+    ).to(torch.bfloat16)
+    k = F.normalize(
+        torch.randn(1, L, H, 128, generator=gen, device=dev), p=2, dim=-1
+    ).to(torch.bfloat16)
+    v = torch.randn(1, L, HV, 128, generator=gen, device=dev, dtype=torch.bfloat16)
+    g_step = -F.softplus(torch.randn(1, L, HV, generator=gen, device=dev) - 1.5)
+    g_cs = _chunk_cumsum_f32(g_step)
+    beta = torch.sigmoid(torch.randn(1, L, HV, generator=gen, device=dev))
+    out = torch.empty_like(v)
+    scale = 128.0**-0.5
+
+    # Offset by 1 element: 4B (not 8B aligned) for FP32, 2B (not 4B aligned) for BF16.
+    raw_st = (
+        torch.randn(1 * HV * 128 * 128 + 1, generator=gen, device=dev).to(state_dtype)
+        * 0.1
+    )
+    h0_mis = raw_st[1:].view(1, HV, 128, 128)
+    ht_mis = torch.empty(
+        1 * HV * 128 * 128 + 1, dtype=state_dtype, device=dev
+    )[1:].view(1, HV, 128, 128)
+    assert not v100_ops.is_16b_aligned(h0_mis)
+
+    # 1. Direct C++ gdn_chunk_prefill_fp16 rejects misaligned h0, ht, and bad numel.
+    with pytest.raises(RuntimeError, match="initial_state"):
+        torch.ops._attpatt_v100_ops.gdn_chunk_prefill_fp16(
+            q, k, v, g_cs, beta, h0_mis, None, None, None, out, None, None, scale
+        )
+    with pytest.raises(RuntimeError, match="final_state"):
+        torch.ops._attpatt_v100_ops.gdn_chunk_prefill_fp16(
+            q, k, v, g_cs, beta, None, None, None, None, out, ht_mis, None, scale
+        )
+    h0_bad_sz = torch.zeros(1, HV, 64, 128, dtype=state_dtype, device=dev)
+    with pytest.raises(RuntimeError, match="initial_state"):
+        torch.ops._attpatt_v100_ops.gdn_chunk_prefill_fp16(
+            q, k, v, g_cs, beta, h0_bad_sz, None, None, None, out, None, None, scale
+        )
+    with pytest.raises(RuntimeError, match="final_state"):
+        torch.ops._attpatt_v100_ops.gdn_chunk_prefill_fp16(
+            q, k, v, g_cs, beta, None, None, None, None, out, h0_bad_sz, None, scale
+        )
+
+    # 2. Direct C++ gdn_prefill_full_fp16 rejects misaligned ssm_state via TORCH_CHECK.
+    cdim = (2 * H + HV) * 128
+    qsl = torch.tensor([0, L], dtype=torch.int32, device=dev)
+    ci = prepare_chunk_indices(qsl, 64).to(torch.int32).contiguous()
+    mixed_qkv = torch.randn(L, cdim, generator=gen, device=dev, dtype=torch.bfloat16)
+    conv_w = torch.randn(cdim, 4, generator=gen, device=dev, dtype=torch.bfloat16)
+    cs = torch.zeros(3, cdim, 3, dtype=torch.bfloat16, device=dev)
+    ss_raw = torch.zeros(3 * HV * 128 * 128 + 1, dtype=state_dtype, device=dev)
+    ss_mis = ss_raw[1:].view(3, HV, 128, 128)
+    slots = torch.tensor([1], dtype=torch.int32, device=dev)
+    has_init = torch.tensor([True], dtype=torch.bool, device=dev)
+    a_t = torch.zeros(L, HV, dtype=torch.bfloat16, device=dev)
+    b_t = torch.zeros(L, HV, dtype=torch.bfloat16, device=dev)
+    A_log = torch.zeros(HV, dtype=torch.float32, device=dev)
+    dt_b = torch.zeros(HV, dtype=torch.bfloat16, device=dev)
+    out_full = torch.empty(L, HV, 128, dtype=torch.bfloat16, device=dev)
+    ws16 = torch.empty(L * (2 * H + 2 * HV) * 128, dtype=torch.float16, device=dev)
+    ws32 = torch.empty(2 * ((L * HV + 63) & ~63), dtype=torch.float32, device=dev)
+    with pytest.raises(RuntimeError, match="ssm_state"):
+        torch.ops._attpatt_v100_ops.gdn_prefill_full_fp16(
+            mixed_qkv, conv_w, None, cs, ss_mis, has_init, slots, slots, has_init,
+            qsl, ci, a_t, b_t, A_log, dt_b, out_full, ws16, ws32, H, scale,
+        )
+
+    # 3. Python chunk_gated_delta_rule cleanly falls back to Triton on misaligned h0!
+    o_fb, ht_fb = chunk_gated_delta_rule(
+        q, k, v, g_step, beta, initial_state=h0_mis, output_final_state=True
+    )
+    o_ref, ht_ref = _ref_gdn_recurrence(
+        q, k, v, g_step, beta, scale, initial_state=h0_mis
+    )
+    torch.cuda.synchronize()
+    assert o_fb.dtype == torch.bfloat16 and torch.isfinite(o_fb).all()
+    assert ht_fb is not None and torch.isfinite(ht_fb).all()
+    assert _cos_sim(o_fb, o_ref) > 0.999
+    assert _rel_l2(ht_fb, ht_ref) < 2e-2
+
+
+@pytest.mark.parametrize("seq_len", [128, 576])  # hits BOTH v8 and v9_bv32
+@pytest.mark.parametrize("case", ["tiny_beta", "tiny_edec", "tiny_v_normal_h"])
+def test_gdn_prefill_full_bf16_fast_chunk_underflow_guards(
+    seq_len: int, case: str
+) -> None:
+    """P1-1: fast_chunk must fall back on tiny beta, tiny edec, or tiny v + normal H."""
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(9300 + seq_len)
+    H, HV = 2, 4
+    L = seq_len
+    t_start = L - 64
+    cdim = (2 * H + HV) * 128
+    qsl = torch.tensor([0, L], dtype=torch.int32, device=dev)
+
+    # Identity depthwise conv on last tap (w[..., 3] = 1) so conv(x) = silu(x).
+    conv_w = torch.zeros(cdim, 4, dtype=torch.bfloat16, device=dev)
+    conv_w[:, 3] = 1.0
+    mixed_qkv = torch.zeros(L, cdim, dtype=torch.bfloat16, device=dev)
+    # Positive Q/K so silu(x) > 0 and L2-norm produces well-conditioned unit vectors.
+    mixed_qkv[:, : 2 * H * 128] = (
+        torch.rand(L, 2 * H * 128, generator=gen, device=dev, dtype=torch.bfloat16)
+        + 0.5
+    )
+    a = torch.full((L, HV), -4.0, dtype=torch.bfloat16, device=dev)
+    b = torch.zeros((L, HV), dtype=torch.bfloat16, device=dev)
+    A_log = torch.full((HV,), -4.0, dtype=torch.float32, device=dev)
+    dt_bias = torch.zeros((HV,), dtype=torch.bfloat16, device=dev)
+    cs = torch.zeros(3, cdim, 3, dtype=torch.bfloat16, device=dev)
+    ss = torch.zeros(3, HV, 128, 128, dtype=torch.float32, device=dev)
+    has_init = torch.tensor([False], dtype=torch.bool, device=dev)
+
+    if case == "tiny_beta":
+        # Isolates min_beta < 1e-2: v ~ 1.0, edec ~ 1.0, beta = sigmoid(-18) ~ 1.5e-8.
+        mixed_qkv[:, 2 * H * 128 :] = (
+            torch.rand(L, HV * 128, generator=gen, device=dev, dtype=torch.bfloat16)
+            + 0.5
+        )
+        b.fill_(-18.0)
+    elif case == "tiny_edec":
+        # Isolates min_edec < 1e-2: v ~ 1.0 at chunk start, beta = 0.5, k = 0 on rest
+        # (so Ai == I with no FP16 Ai underflow), edec = exp(g_last - g[t0]) ~ 2.8e-10.
+        mixed_qkv[t_start, 2 * H * 128 :] = (
+            torch.rand(HV * 128, generator=gen, device=dev, dtype=torch.bfloat16) + 0.5
+        )
+        mixed_qkv[t_start + 1 : L, H * 128 : 2 * H * 128] = 0.0
+        A_log.fill_(0.0)
+        a.fill_(-10.0)
+        a[t_start + 1 : L, :] = -0.85
+    else:
+        # Isolates 0 < bmax_v < 1e-2 with normal H: H=1.0 on k-dims [0..63], Q/K
+        # nonzero ONLY on k-dims [64..127], beta=0.5, edec~0.98, v~2e-8 on last chunk!
+        q_view = mixed_qkv[:, : H * 128].view(L, H, 128)
+        k_view = mixed_qkv[:, H * 128 : 2 * H * 128].view(L, H, 128)
+        q_view[:, :, :64] = 0.0
+        k_view[:, :, :64] = 0.0
+        mixed_qkv[t_start:L, 2 * H * 128 :] = (
+            torch.rand(64, HV * 128, generator=gen, device=dev, dtype=torch.bfloat16)
+            + 0.5
+        ) * 2e-8
+        ss[1, :, :, :64] = 1.0
+        has_init = torch.tensor([True], dtype=torch.bool, device=dev)
+
+    slots = torch.tensor([1], dtype=torch.int32, device=dev)
+    scale = 128.0**-0.5
+    out = torch.empty(L, HV, 128, dtype=torch.bfloat16, device=dev)
+    cs_ref = cs.clone()
+    h0_ref = ss[1:2].float().clone() if bool(has_init[0]) else None
+
+    v100_ops.gdn_prefill_full(
+        mixed_qkv, conv_w, None, cs, ss, has_init, slots, slots, has_init,
+        qsl, None, a, b, A_log, dt_bias, out, H, scale,
+    )
+    qr, kr, vr, gr, br, _ = _ref_conv1d_post_conv_prefill(
+        mixed_qkv, conv_w, None, cs_ref, has_init, slots, qsl, a, b, A_log, dt_bias, H
+    )
+    o_ref, ht_ref = _ref_gdn_recurrence(
+        qr.unsqueeze(0), kr.unsqueeze(0), vr.unsqueeze(0),
+        gr.unsqueeze(0), br.unsqueeze(0), scale, initial_state=h0_ref, cu_seqlens=qsl,
+    )
+    o_ref = o_ref.squeeze(0)
+    assert torch.isfinite(out).all() and torch.isfinite(ss[1]).all()
+    if case == "tiny_edec":
+        assert float(ht_ref[0].abs().max()) > 1e-12
+        assert _cos_sim(ss[1], ht_ref[0]) > 0.998
+        assert _rel_l2(ss[1], ht_ref[0]) < 3e-2
+    elif case == "tiny_v_normal_h":
+        assert float(o_ref[t_start:L].abs().max()) > 1e-12
+        assert _cos_sim(out[t_start:L], o_ref[t_start:L]) > 0.998
+        assert _rel_l2(out[t_start:L], o_ref[t_start:L]) < 3e-2
+        assert float(ht_ref[0, :, :, 64:].abs().max()) > 1e-12
+        assert _cos_sim(ss[1, :, :, 64:], ht_ref[0, :, :, 64:]) > 0.998
+        assert _rel_l2(ss[1, :, :, 64:], ht_ref[0, :, :, 64:]) < 3e-2
+    else:
+        assert float(o_ref.abs().max()) > 1e-12
+        assert _cos_sim(out, o_ref) > 0.998
+        assert _rel_l2(out, o_ref) < 3e-2
+
+
+@pytest.mark.parametrize("seq_len", [129, 600])  # hits BOTH v8 and v9_bv32
+@pytest.mark.parametrize("api", ["chunk_prefill", "prefill_full"])
+def test_gdn_bf16_inf_row_does_not_poison_finite_1e20_rows(
+    seq_len: int, api: str
+) -> None:
+    """P1-2: +-Inf in H rows [0, 1] must never poison independent finite 1e20 rows."""
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(9400 + seq_len)
+    H, HV = 2, 4
+    L = seq_len
+    scale = 128.0**-0.5
+
+    if api == "chunk_prefill":
+        q = F.normalize(
+            torch.randn(1, L, H, 128, generator=gen, device=dev), p=2, dim=-1
+        ).to(torch.bfloat16)
+        k = F.normalize(
+            torch.randn(1, L, H, 128, generator=gen, device=dev), p=2, dim=-1
+        ).to(torch.bfloat16)
+        v = (
+            torch.randn(1, L, HV, 128, generator=gen, device=dev) * 1e20
+        ).to(torch.bfloat16)
+        v[..., :2] = 0.0
+        g_step = -F.softplus(
+            torch.randn(1, L, HV, generator=gen, device=dev) - 1.5
+        )
+        beta = torch.sigmoid(torch.randn(1, L, HV, generator=gen, device=dev))
+        g_cs = _chunk_cumsum_f32(g_step)
+
+        h0_clean = (
+            torch.randn(1, HV, 128, 128, generator=gen, device=dev) * 1e20
+        ).to(torch.float32)
+        h0_clean[:, :, :2, :] = 0.0
+        h0_inf = h0_clean.clone()
+        h0_inf[:, :, 0, :] = float("inf")
+        h0_inf[:, :, 1, :] = float("-inf")
+
+        o, ht = v100_ops.gdn_chunk_prefill(
+            q, k, v, g_cs, beta, scale=scale, initial_state=h0_inf,
+            output_final_state=True,
+        )
+        o_ref, ht_ref = _ref_gdn_recurrence(
+            q, k, v, g_step, beta, scale, initial_state=h0_clean
+        )
+        o_fin, ht_fin = o[..., 2:], ht[:, :, 2:, :]
+        or_fin, htr_fin = o_ref[..., 2:], ht_ref[:, :, 2:, :]
+    else:
+        cdim = (2 * H + HV) * 128
+        qsl = torch.tensor([0, L], dtype=torch.int32, device=dev)
+        conv_w = torch.zeros(cdim, 4, dtype=torch.bfloat16, device=dev)
+        conv_w[:, 3] = 1.0
+        mixed_qkv = torch.randn(
+            L, cdim, generator=gen, device=dev, dtype=torch.bfloat16
+        )
+        mixed_qkv[:, : 2 * H * 128] *= 0.25
+        v_part = mixed_qkv[:, 2 * H * 128 :].view(L, HV, 128)
+        v_part.mul_(1e20)
+        v_part[:, :, :2] = 0.0
+        a = torch.randn(L, HV, generator=gen, device=dev, dtype=torch.bfloat16) * 0.2
+        b = torch.randn(L, HV, generator=gen, device=dev, dtype=torch.bfloat16) * 0.2
+        A_log = torch.randn(HV, generator=gen, device=dev, dtype=torch.float32) * 0.1
+        dt_b = torch.randn(HV, generator=gen, device=dev, dtype=torch.bfloat16) * 0.1
+        cs = torch.zeros(3, cdim, 3, dtype=torch.bfloat16, device=dev)
+        ss_clean = torch.zeros(3, HV, 128, 128, dtype=torch.float32, device=dev)
+        ss_clean[1] = (
+            torch.randn(HV, 128, 128, generator=gen, device=dev) * 1e20
+        )
+        ss_clean[1, :, :2, :] = 0.0
+        ss_inf = ss_clean.clone()
+        ss_inf[1, :, 0, :] = float("inf")
+        ss_inf[1, :, 1, :] = float("-inf")
+        slots = torch.tensor([1], dtype=torch.int32, device=dev)
+        has_init = torch.tensor([True], dtype=torch.bool, device=dev)
+        out = torch.empty(L, HV, 128, dtype=torch.bfloat16, device=dev)
+        cs_ref = cs.clone()
+
+        v100_ops.gdn_prefill_full(
+            mixed_qkv, conv_w, None, cs, ss_inf, has_init, slots, slots, has_init,
+            qsl, None, a, b, A_log, dt_b, out, H, scale,
+        )
+        qr, kr, vr, gr, br, _ = _ref_conv1d_post_conv_prefill(
+            mixed_qkv, conv_w, None, cs_ref, has_init, slots, qsl, a, b, A_log, dt_b, H
+        )
+        o_ref, ht_ref = _ref_gdn_recurrence(
+            qr.unsqueeze(0), kr.unsqueeze(0), vr.unsqueeze(0),
+            gr.unsqueeze(0), br.unsqueeze(0), scale,
+            initial_state=ss_clean[1:2], cu_seqlens=qsl,
+        )
+        o_fin, ht_fin = out[..., 2:], ss_inf[1, :, 2:, :]
+        or_fin, htr_fin = o_ref.squeeze(0)[..., 2:], ht_ref[0, :, 2:, :]
+
+    assert torch.isfinite(o_fin).all(), (
+        f"Inf row poisoned finite 1e20 output rows ({api}, L={seq_len})"
+    )
+    assert torch.isfinite(ht_fin).all(), (
+        f"Inf row poisoned finite 1e20 state rows ({api}, L={seq_len})"
+    )
+    assert _cos_sim(o_fin, or_fin) > 0.998
+    assert _rel_l2(o_fin, or_fin) < 3e-2
+    assert _rel_l2(ht_fin, htr_fin) < 3e-2
+
+
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("init_mode", ["none", "bf16", "fp32"])
+def test_gdn_chunk_prefill_zero_len_final_state(
+    varlen: bool, init_mode: str
+) -> None:
+    """P1-3: T=0 with output_final_state=True must return h0.float().clone() or 0s."""
+    dev = torch.device("cuda")
+    N, H, HV = 2, 2, 4
+    B = 1 if varlen else N
+    cu = torch.zeros(N + 1, dtype=torch.int32, device=dev) if varlen else None
+
+    # Seed CUDA caching allocator with NaNs of exact final_state size so uninit
+    # torch.empty() reuses poisoned memory!
+    poison = torch.full(
+        (N, HV, 128, 128), float("nan"), dtype=torch.float32, device=dev
+    )
+    del poison
+
+    q = torch.empty(B, 0, H, 128, dtype=torch.bfloat16, device=dev)
+    k = torch.empty(B, 0, H, 128, dtype=torch.bfloat16, device=dev)
+    v = torch.empty(B, 0, HV, 128, dtype=torch.bfloat16, device=dev)
+    g = torch.empty(B, 0, HV, dtype=torch.float32, device=dev)
+    beta = torch.empty(B, 0, HV, dtype=torch.float32, device=dev)
+    h0 = None
+    if init_mode == "bf16":
+        h0 = torch.full((N, HV, 128, 128), 1.25, dtype=torch.bfloat16, device=dev)
+    elif init_mode == "fp32":
+        h0 = torch.full((N, HV, 128, 128), 1.25, dtype=torch.float32, device=dev)
+
+    o, ht = v100_ops.gdn_chunk_prefill(
+        q, k, v, g, beta, scale=128.0**-0.5, initial_state=h0,
+        output_final_state=True, cu_seqlens=cu,
+    )
+    assert o.shape == (B, 0, HV, 128)
+    assert (
+        ht is not None
+        and ht.dtype == torch.float32
+        and ht.shape == (N, HV, 128, 128)
+    )
+    assert torch.isfinite(ht).all()
+    if h0 is None:
+        assert torch.equal(ht, torch.zeros_like(ht))
+    else:
+        assert ht.data_ptr() != h0.data_ptr()
+        assert torch.equal(ht, h0.to(torch.float32))
+
+
+def test_gdn_prefill_full_norm_oversized_out_preserves_state() -> None:
+    """P1-3: Oversized out in gdn_prefill_full_norm must fail BEFORE mutating state."""
+    from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
+
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(9500)
+    H, HV, L = 2, 4, 64
+    cdim = (2 * H + HV) * 128
+    qsl = torch.tensor([0, L], dtype=torch.int32, device=dev)
+    ci = prepare_chunk_indices(qsl, 64).to(torch.int32).contiguous()
+    mixed_qkv = torch.randn(L, cdim, generator=gen, device=dev, dtype=torch.bfloat16)
+    z_flat = torch.randn(L, HV * 128, generator=gen, device=dev, dtype=torch.bfloat16)
+    conv_w = torch.randn(cdim, 4, generator=gen, device=dev, dtype=torch.bfloat16)
+    cs = torch.randn(3, cdim, 3, generator=gen, device=dev, dtype=torch.bfloat16)
+    ss = torch.randn(3, HV, 128, 128, generator=gen, device=dev, dtype=torch.float32)
+    cs_orig = cs.view(torch.uint16).clone()
+    ss_orig = ss.clone()
+    slots = torch.tensor([1], dtype=torch.int32, device=dev)
+    has_init = torch.tensor([True], dtype=torch.bool, device=dev)
+    a = torch.randn(L, HV, generator=gen, device=dev, dtype=torch.bfloat16)
+    b = torch.randn(L, HV, generator=gen, device=dev, dtype=torch.bfloat16)
+    A_log = torch.zeros(HV, dtype=torch.float32, device=dev)
+    dt_b = torch.zeros(HV, dtype=torch.bfloat16, device=dev)
+    nw = torch.ones(128, dtype=torch.bfloat16, device=dev)
+    ws16 = torch.empty(L * (2 * H + 2 * HV) * 128, dtype=torch.float16, device=dev)
+    ws32 = torch.empty(2 * ((L * HV + 63) & ~63), dtype=torch.float32, device=dev)
+    out_oversized = torch.empty(L * HV * 128 + 128, dtype=torch.bfloat16, device=dev)
+
+    with pytest.raises(RuntimeError):
+        torch.ops._attpatt_v100_ops.gdn_prefill_full_norm_fp16(
+            mixed_qkv, conv_w, None, cs, ss, has_init, slots, slots, has_init,
+            qsl, ci, a, b, A_log, dt_b, z_flat, nw, out_oversized, ws16, ws32,
+            H, 128.0**-0.5, 1e-6, True, True,
+        )
+    torch.cuda.synchronize()
+    assert torch.equal(cs.view(torch.uint16), cs_orig)
+    assert torch.equal(ss, ss_orig)
+
+
+@pytest.mark.parametrize("H,HV", [(4, 4), (4, 8)])  # v8 and v10_gva2
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_gdn_chunk_prefill_large_g_span_no_uninit_smem(
+    H: int, HV: int, dtype: torch.dtype
+) -> None:
+    """P2-1: span > 140 takes slow exp path without reading uninitialized s_eg."""
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(9600 + H + HV)
+    L = 64
+    q = F.normalize(
+        torch.randn(1, L, H, 128, generator=gen, device=dev), p=2, dim=-1
+    ).to(dtype)
+    k = F.normalize(
+        torch.randn(1, L, H, 128, generator=gen, device=dev), p=2, dim=-1
+    ).to(dtype)
+    v = (torch.randn(1, L, HV, 128, generator=gen, device=dev) * 0.5).to(dtype)
+    g_step = torch.full((1, L, HV), -3.0, dtype=torch.float32, device=dev)
+    g_cs = _chunk_cumsum_f32(g_step)  # span = 63 * 3.0 = 189 > 140!
+    beta = torch.full((1, L, HV), 0.5, dtype=torch.float32, device=dev)
+    scale = 128.0**-0.5
+
+    o, ht = v100_ops.gdn_chunk_prefill(
+        q, k, v, g_cs, beta, scale=scale, output_final_state=True
+    )
+    o_ref, ht_ref = _ref_gdn_recurrence(q, k, v, g_step, beta, scale)
+    assert torch.isfinite(o).all() and ht is not None and torch.isfinite(ht).all()
+    assert _cos_sim(o, o_ref) > 0.999
+    assert _rel_l2(o, o_ref) < 2e-2
+    assert _rel_l2(ht, ht_ref) < 2e-2

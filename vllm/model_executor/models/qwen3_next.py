@@ -591,7 +591,9 @@ class Qwen3NextDecoderLayer(nn.Module):
         full_num_tokens = positions.shape[-1]
 
         if residual is None:
-            residual = hidden_states
+            # Clone hidden_states so later in-place GemmaRMSNorm /
+            # apply_bf16_norm_pack_mlp never mutates inputs_embeds or Eagle3 aux0.
+            residual = hidden_states.clone()
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)

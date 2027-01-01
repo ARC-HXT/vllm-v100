@@ -165,12 +165,6 @@ __device__ __forceinline__ void gdn_store_acc_exp_swz_h2(
   }
 }
 
-__device__ __forceinline__ float gdn_acc_fast_max(float cur, const float (&a)[8]) {
-#pragma unroll
-  for (int e = 0; e < 8; ++e) cur = fmaxf(cur, fabsf(a[e]));
-  return cur;
-}
-
 __device__ __forceinline__ float gdn_f32_finite_max(float cur, float x) {
   return is_finite_f32(x) ? fmaxf(cur, fabsf(x)) : cur;
 }
@@ -179,6 +173,21 @@ __device__ __forceinline__ float gdn_acc_finite_max(float cur, const float (&a)[
 #pragma unroll
   for (int e = 0; e < 8; ++e) cur = gdn_f32_finite_max(cur, a[e]);
   return cur;
+}
+
+template <int J_TILES>
+__device__ __forceinline__ float gdn_h_tiles_finite_max(const float (&h)[J_TILES][8]) {
+  float m = 0.0f;
+#pragma unroll
+  for (int j = 0; j < J_TILES; ++j) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) m = fmaxf(m, fabsf(h[j][e]));
+  }
+  if (is_finite_f32(m)) return m;
+  m = 0.0f;
+#pragma unroll
+  for (int j = 0; j < J_TILES; ++j) m = gdn_acc_finite_max(m, h[j]);
+  return m;
 }
 
 __device__ __forceinline__ uint32_t gdn_warp_max_u32(uint32_t m) {
@@ -607,7 +616,8 @@ __global__ void __launch_bounds__(256, 2) gdn_kkt_qkt_inv_v8_kernel(
       load_head_g_beta(i_h);
       const bool fast_exp = (s_fast_exp != 0);
       const float g_r0 = s_g[rr0], g_r1 = s_g[rr1];
-      const float eg0 = s_eg[rr0], eg1 = s_eg[rr1];
+      const float eg0 = fast_exp ? s_eg[rr0] : 0.0f;
+      const float eg1 = fast_exp ? s_eg[rr1] : 0.0f;
       auto mask_e = [&](int r, int c, float val, float gr, float egr) -> float {
         return (c <= r && r < valid_t && c < valid_t)
                    ? (val * (fast_exp ? (egr * s_emg[c]) : expf(gr - s_g[c])))
@@ -682,7 +692,8 @@ __global__ void __launch_bounds__(256, 2) gdn_kkt_qkt_inv_v8_kernel(
     const bool fast_exp = (s_fast_exp != 0);
     const float br0 = s_beta[rr0], br1 = s_beta[rr1];
     const float gr0 = s_g[rr0], gr1 = s_g[rr1];
-    const float b_eg0 = br0 * s_eg[rr0], b_eg1 = br1 * s_eg[rr1];
+    const float b_eg0 = fast_exp ? (br0 * s_eg[rr0]) : 0.0f;
+    const float b_eg1 = fast_exp ? (br1 * s_eg[rr1]) : 0.0f;
     auto sc = [&](int r, int c, float val, float br, float gr, float b_eg) -> float {
       if (r > c && r < valid_t && c < valid_t) {
         return val * (fast_exp ? (b_eg * s_emg[c]) : (br * expf(gr - s_g[c])));
@@ -1054,7 +1065,8 @@ __global__ void __launch_bounds__(256, 2) gdn_kkt_qkt_inv_v10_gva2_kernel(
     auto emit_aqk_smem = [&](int gv, uint4 (*dst)[8]) {
       const bool fast_exp = (s_fast_exp[gv] != 0);
       const float g_r0 = s_g[gv][rr0], g_r1 = s_g[gv][rr1];
-      const float eg0 = s_eg[gv][rr0], eg1 = s_eg[gv][rr1];
+      const float eg0 = fast_exp ? s_eg[gv][rr0] : 0.0f;
+      const float eg1 = fast_exp ? s_eg[gv][rr1] : 0.0f;
       auto mask_e = [&](int r, int c, float val, float gr, float egr) -> float {
         return (c <= r && r < valid_t && c < valid_t)
                    ? (val * (fast_exp ? (egr * s_emg[gv][c]) : expf(gr - s_g[gv][c])))
@@ -1137,7 +1149,8 @@ __global__ void __launch_bounds__(256, 2) gdn_kkt_qkt_inv_v10_gva2_kernel(
     const bool fast_exp = (s_fast_exp[gv] != 0);
     const float br0 = s_beta[gv][rr0], br1 = s_beta[gv][rr1];
     const float gr0 = s_g[gv][rr0], gr1 = s_g[gv][rr1];
-    const float b_eg0 = br0 * s_eg[gv][rr0], b_eg1 = br1 * s_eg[gv][rr1];
+    const float b_eg0 = fast_exp ? (br0 * s_eg[gv][rr0]) : 0.0f;
+    const float b_eg1 = fast_exp ? (br1 * s_eg[gv][rr1]) : 0.0f;
     auto sc = [&](int r, int c, float val, float br, float gr, float b_eg) -> float {
       if (r > c && r < valid_t && c < valid_t) {
         return val * (fast_exp ? (b_eg * s_emg[gv][c]) : (br * expf(gr - s_g[gv][c])));
@@ -1324,13 +1337,14 @@ struct alignas(16) GdnRecV8Smem {
   float s_eg[64];               //    256 B
   float s_edec[64];             //    256 B
   float s_beta[64];             //    256 B
+  uint32_t s_gb_bad[2];         //      8 B
   float s_red_h[8];             //     32 B
   uint32_t s_red_v[8];          //     32 B
   union {
     float f[16];
     uint32_t u[16];
   } s_red;                      //     64 B
-};                              // Total = 91,008 B (88.88 KiB) <= 96 KiB
+};                              // Total = 91,016 B (88.88 KiB) <= 96 KiB
 
 template <bool IS_BF16, bool QK_IS_FP16>
 __global__ void __launch_bounds__(256, 1) gdn_recurrence_v8_kernel(
@@ -1426,7 +1440,7 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_v8_kernel(
     if (do_load_h0) {
       float lmax_h = 0.0f;
 #pragma unroll
-      for (int j = 0; j < 4; ++j) lmax_h = gdn_acc_fast_max(lmax_h, h_acc[j]);
+      for (int j = 0; j < 4; ++j) lmax_h = gdn_acc_finite_max(lmax_h, h_acc[j]);
       gdn_stage_warp_max_f32(lmax_h, sm.s_red_h, warp, lane);
       __syncthreads();
       bmax_h = gdn_read_block_max_f32(sm.s_red_h);
@@ -1528,10 +1542,19 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_v8_kernel(
     const float g_last = __ldg(g + static_cast<int64_t>(bos + last_idx) * H + i_h);
     if (tid < BT) {
       const int64_t goff = (tok_base + tid) * H + i_h;
-      const float gv = (tid < valid_t) ? __ldg(g + goff) : 0.0f;
-      sm.s_eg[tid] = (tid < valid_t) ? expf(gv) : 0.0f;
-      sm.s_edec[tid] = (tid < valid_t) ? expf(g_last - gv) : 0.0f;
-      sm.s_beta[tid] = (tid < valid_t) ? __ldg(beta + goff) : 0.0f;
+      const bool tok_ok = (tid < valid_t);
+      const float gv = tok_ok ? __ldg(g + goff) : 0.0f;
+      const float edecv = tok_ok ? expf(g_last - gv) : 0.0f;
+      const float betav = tok_ok ? __ldg(beta + goff) : 0.0f;
+      sm.s_eg[tid] = tok_ok ? expf(gv) : 0.0f;
+      sm.s_edec[tid] = edecv;
+      sm.s_beta[tid] = betav;
+      if constexpr (IS_BF16 && QK_IS_FP16) {
+        const bool bad_gb = tok_ok && (!(betav >= 1e-2f && is_finite_f32(betav)) ||
+                                       !(edecv >= 1e-2f && is_finite_f32(edecv)));
+        const uint32_t w_bad = __any_sync(0xffffffffu, bad_gb);
+        if (lane == 0) sm.s_gb_bad[warp] = w_bad;
+      }
     }
     __syncthreads();  // sync #1
 
@@ -1542,8 +1565,8 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_v8_kernel(
       const float bmax_v = v_fin ? bf16_to_f32_fast(static_cast<uint16_t>(mv_blk)) : INFINITY;
       fast_chunk = (e_H == 0) && v_fin && is_finite_f32(bmax_h) &&
                    (bmax_v + 11.314f * bmax_h <= 512.0f) &&
-                   ((bmax_h == 0.0f && bmax_v == 0.0f) ||
-                    (bmax_h >= 1e-2f || bmax_v >= 1e-2f));
+                   ((sm.s_gb_bad[0] | sm.s_gb_bad[1]) == 0u) &&
+                   !(bmax_v > 0.0f && bmax_v < 1e-2f);
     }
 
     // Prefetch Ai & Aqk (2 uint4 each/thread) from HBM into registers BEFORE [K; Q] @ H^T!
@@ -1884,10 +1907,7 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_v8_kernel(
           gdn_mma_cr(h_acc[3], a0.x, a0.y, b3.x, b3.y);
         }
         if (i_t + 1 < NT_seq) {
-          float lmax_h = 0.0f;
-#pragma unroll
-          for (int j = 0; j < 4; ++j) lmax_h = gdn_acc_fast_max(lmax_h, h_acc[j]);
-          gdn_stage_warp_max_f32(lmax_h, sm.s_red_h, warp, lane);
+          gdn_stage_warp_max_f32(gdn_h_tiles_finite_max<4>(h_acc), sm.s_red_h, warp, lane);
         }
       } else {
         float dh[4][8];
@@ -1921,7 +1941,7 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_v8_kernel(
           for (int e = 0; e < 8; ++e) {
             h_acc[j][e] = fmaf(h_acc[j][e], decay_last, dh[j][e]);
           }
-          if (i_t + 1 < NT_seq) lmax_h = gdn_acc_fast_max(lmax_h, h_acc[j]);
+          if (i_t + 1 < NT_seq) lmax_h = gdn_acc_finite_max(lmax_h, h_acc[j]);
         }
         if (i_t + 1 < NT_seq) gdn_stage_warp_max_f32(lmax_h, sm.s_red_h, warp, lane);
       }
@@ -1979,13 +1999,14 @@ struct alignas(16) GdnRecV9Bv32Smem {
   float s_eg[64];               //    256 B
   float s_edec[64];             //    256 B
   float s_beta[64];             //    256 B
+  uint32_t s_gb_bad[2];         //      8 B
   float s_red_h[8];             //     32 B
   uint32_t s_red_v[8];          //     32 B
   union {
     float f[16];
     uint32_t u[16];
   } s_red;                      //     64 B
-};                              // Total = 45,952 B (44.88 KiB) <= 48 KiB -> 2 CTAs/SM!
+};                              // Total = 45,960 B (44.88 KiB) <= 48 KiB -> 2 CTAs/SM!
 
 template <bool IS_BF16, bool QK_IS_FP16>
 __global__ void __launch_bounds__(256, 2) gdn_recurrence_v9_bv32_kernel(
@@ -2086,7 +2107,7 @@ __global__ void __launch_bounds__(256, 2) gdn_recurrence_v9_bv32_kernel(
   int e_H = 0;
   if constexpr (IS_BF16) {
     if (do_load_h0) {
-      float lmax_h = gdn_acc_fast_max(gdn_acc_fast_max(0.0f, h_acc[0]), h_acc[1]);
+      float lmax_h = gdn_acc_finite_max(gdn_acc_finite_max(0.0f, h_acc[0]), h_acc[1]);
       gdn_stage_warp_max_f32(lmax_h, sm.s_red_h, warp, lane);
       __syncthreads();
       bmax_h = gdn_read_block_max_f32(sm.s_red_h);
@@ -2191,10 +2212,19 @@ __global__ void __launch_bounds__(256, 2) gdn_recurrence_v9_bv32_kernel(
     const float g_last = __ldg(g + static_cast<int64_t>(bos + last_idx) * H + i_h);
     if (tid < BT) {
       const int64_t goff = (tok_base + tid) * H + i_h;
-      const float gv = (tid < valid_t) ? __ldg(g + goff) : 0.0f;
-      sm.s_eg[tid] = (tid < valid_t) ? expf(gv) : 0.0f;
-      sm.s_edec[tid] = (tid < valid_t) ? expf(g_last - gv) : 0.0f;
-      sm.s_beta[tid] = (tid < valid_t) ? __ldg(beta + goff) : 0.0f;
+      const bool tok_ok = (tid < valid_t);
+      const float gv = tok_ok ? __ldg(g + goff) : 0.0f;
+      const float edecv = tok_ok ? expf(g_last - gv) : 0.0f;
+      const float betav = tok_ok ? __ldg(beta + goff) : 0.0f;
+      sm.s_eg[tid] = tok_ok ? expf(gv) : 0.0f;
+      sm.s_edec[tid] = edecv;
+      sm.s_beta[tid] = betav;
+      if constexpr (IS_BF16 && QK_IS_FP16) {
+        const bool bad_gb = tok_ok && (!(betav >= 1e-2f && is_finite_f32(betav)) ||
+                                       !(edecv >= 1e-2f && is_finite_f32(edecv)));
+        const uint32_t w_bad = __any_sync(0xffffffffu, bad_gb);
+        if (lane == 0) sm.s_gb_bad[warp] = w_bad;
+      }
     }
     __syncthreads();  // sync #1
 
@@ -2205,8 +2235,8 @@ __global__ void __launch_bounds__(256, 2) gdn_recurrence_v9_bv32_kernel(
       const float bmax_v = v_fin ? bf16_to_f32_fast(static_cast<uint16_t>(mv_blk)) : INFINITY;
       fast_chunk = (e_H == 0) && v_fin && is_finite_f32(bmax_h) &&
                    (bmax_v + 11.314f * bmax_h <= 512.0f) &&
-                   ((bmax_h == 0.0f && bmax_v == 0.0f) ||
-                    (bmax_h >= 1e-2f || bmax_v >= 1e-2f));
+                   ((sm.s_gb_bad[0] | sm.s_gb_bad[1]) == 0u) &&
+                   !(bmax_v > 0.0f && bmax_v < 1e-2f);
     }
 
     // Prefetch Ai & Aqk from HBM into registers BEFORE [K; Q] @ H^T!
@@ -2479,8 +2509,7 @@ __global__ void __launch_bounds__(256, 2) gdn_recurrence_v9_bv32_kernel(
           gdn_mma_cr(h_acc[1], a0.x, a0.y, b1.x, b1.y);
         }
         if (i_t + 1 < NT_seq) {
-          float lmax_h = gdn_acc_fast_max(gdn_acc_fast_max(0.0f, h_acc[0]), h_acc[1]);
-          gdn_stage_warp_max_f32(lmax_h, sm.s_red_h, warp, lane);
+          gdn_stage_warp_max_f32(gdn_h_tiles_finite_max<2>(h_acc), sm.s_red_h, warp, lane);
         }
       } else {
         float dh[2][8];
@@ -2511,7 +2540,7 @@ __global__ void __launch_bounds__(256, 2) gdn_recurrence_v9_bv32_kernel(
           for (int e = 0; e < 8; ++e) {
             h_acc[j][e] = fmaf(h_acc[j][e], decay_last, dh[j][e]);
           }
-          if (i_t + 1 < NT_seq) lmax_h = gdn_acc_fast_max(lmax_h, h_acc[j]);
+          if (i_t + 1 < NT_seq) lmax_h = gdn_acc_finite_max(lmax_h, h_acc[j]);
         }
         if (i_t + 1 < NT_seq) gdn_stage_warp_max_f32(lmax_h, sm.s_red_h, warp, lane);
       }
@@ -2848,6 +2877,11 @@ static inline int gdn_pref_dtype_mode(c10::ScalarType dt) {
   return -1;
 }
 
+static inline bool gdn_state_aligned(const void* ptr, int mode) {
+  const uintptr_t mask = (mode == 0) ? 7u : 3u;
+  return (reinterpret_cast<uintptr_t>(ptr) & mask) == 0u;
+}
+
 void gdn_chunk_prefill_fp16(
     const at::Tensor& q,
     const at::Tensor& k,
@@ -2893,6 +2927,27 @@ void gdn_chunk_prefill_fp16(
                               : nullptr;
   const int32_t N = is_varlen ? static_cast<int32_t>(cu_seqlens.value().size(0) - 1) : B;
   const int32_t NT = is_varlen ? static_cast<int32_t>(chunk_indices.value().size(0)) : ((T + 63) / 64);
+
+  const bool has_h0 = initial_state.has_value() && initial_state.value().defined();
+  const bool has_ht = final_state.has_value() && final_state.value().defined();
+  const int64_t expected_state_elems = static_cast<int64_t>(N) * H * 128 * 128;
+  int h0_mode = 0, ht_mode = 0;
+  if (has_h0) {
+    const auto& h0_t = initial_state.value();
+    h0_mode = gdn_pref_dtype_mode(h0_t.scalar_type());
+    TORCH_CHECK(h0_t.is_cuda() && h0_t.device() == dev && h0_t.is_contiguous() &&
+                h0_mode >= 0 && h0_t.numel() == expected_state_elems &&
+                (expected_state_elems == 0 || gdn_state_aligned(h0_t.data_ptr(), h0_mode)),
+                "gdn_chunk_prefill_fp16 invalid or misaligned initial_state");
+  }
+  if (has_ht) {
+    const auto& ht_t = final_state.value();
+    ht_mode = gdn_pref_dtype_mode(ht_t.scalar_type());
+    TORCH_CHECK(ht_t.is_cuda() && ht_t.device() == dev && ht_t.is_contiguous() &&
+                ht_mode >= 0 && ht_t.numel() == expected_state_elems &&
+                (expected_state_elems == 0 || gdn_state_aligned(ht_t.data_ptr(), ht_mode)),
+                "gdn_chunk_prefill_fp16 invalid or misaligned final_state");
+  }
   if (N == 0 || T == 0 || NT == 0) return;
 
   const int64_t bth = static_cast<int64_t>(B) * T * H;
@@ -2913,20 +2968,6 @@ void gdn_chunk_prefill_fp16(
   half* ai_ptr = ws_base;
   half* aqk_ptr = ws_base + bth * 64;
   int16_t* e_aqk_ptr = is_bf16 ? reinterpret_cast<int16_t*>(ws_base + bth * 128) : nullptr;
-
-  const bool has_h0 = initial_state.has_value() && initial_state.value().defined();
-  const bool has_ht = final_state.has_value() && final_state.value().defined();
-  int h0_mode = 0, ht_mode = 0;
-  if (has_h0) {
-    const auto& h0_t = initial_state.value();
-    h0_mode = gdn_pref_dtype_mode(h0_t.scalar_type());
-    TORCH_CHECK(h0_t.is_cuda() && h0_t.device() == dev && h0_t.is_contiguous() && h0_mode >= 0);
-  }
-  if (has_ht) {
-    const auto& ht_t = final_state.value();
-    ht_mode = gdn_pref_dtype_mode(ht_t.scalar_type());
-    TORCH_CHECK(ht_t.is_cuda() && ht_t.device() == dev && ht_t.is_contiguous() && ht_mode >= 0);
-  }
   const void* h0_ptr = has_h0 ? initial_state.value().data_ptr() : nullptr;
   void* ht_ptr = has_ht ? final_state.value().data_ptr() : nullptr;
 
@@ -3133,7 +3174,9 @@ void gdn_prefill_full_fp16(
   TORCH_CHECK(ssm_state.is_cuda() && ssm_state.device() == dev && ssm_mode >= 0 &&
               ssm_state.dim() == 4 && ssm_state.size(2) == 128 && ssm_state.size(3) == 128 &&
               ssm_state.stride(3) == 1 && ssm_state.stride(2) == 128 && ssm_state.stride(1) == 16384 &&
-              (ssm_state.stride(0) & 1) == 0);
+              (ssm_state.stride(0) & 1) == 0 &&
+              gdn_state_aligned(ssm_state.data_ptr(), ssm_mode),
+              "gdn_prefill_full_fp16 invalid or misaligned ssm_state");
   TORCH_CHECK(ssm_state_indices.is_cuda() && ssm_state_indices.device() == dev &&
               ssm_state_indices.dtype() == torch::kInt32 && ssm_state_indices.is_contiguous());
   TORCH_CHECK(ssm_has_initial_state.is_cuda() && ssm_has_initial_state.device() == dev &&
@@ -3323,11 +3366,17 @@ void gdn_prefill_full_norm_fp16(
     double norm_eps,
     bool norm_before_gate,
     bool is_silu) {
-  // Validate norm inputs BEFORE mutating conv_state / ssm_state in gdn_prefill_full_fp16.
+  // Validate norm inputs & exact out numel BEFORE mutating conv_state / ssm_state.
+  TORCH_CHECK(mixed_qkv.dim() == 2 && ssm_state.dim() == 4,
+              "gdn_prefill_full_norm_fp16 invalid mixed_qkv or ssm_state rank");
   const auto io_dtype = mixed_qkv.dtype();
   const auto dev = mixed_qkv.device();
   const int64_t L = mixed_qkv.size(0);
   const int64_t HV = ssm_state.size(1);
+  TORCH_CHECK(out.is_cuda() && out.device() == dev && out.dtype() == io_dtype &&
+              out.is_contiguous() && out.numel() == L * HV * 128 &&
+              is_aligned16(out.data_ptr()),
+              "gdn_prefill_full_norm_fp16 invalid out");
   TORCH_CHECK(z_flat.is_cuda() && z_flat.device() == dev && z_flat.dtype() == io_dtype &&
               z_flat.dim() == 2 && z_flat.stride(1) == 1 && (z_flat.stride(0) & 7) == 0 &&
               z_flat.size(0) == L && z_flat.size(1) == HV * 128 && is_aligned16(z_flat.data_ptr()),

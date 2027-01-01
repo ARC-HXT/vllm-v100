@@ -2055,6 +2055,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and ssm_state.stride(0) % 2 == 0
                 and prefill_out_slice.dtype == mixed_qkv_non_spec.dtype
                 and prefill_out_slice.is_contiguous()
+                and _v100_ops.is_16b_aligned(ssm_state)
                 and _v100_ops.is_16b_aligned(prefill_out_slice)
                 and prefill_state_indices is not None
                 and prefill_has_initial_state is not None
@@ -2962,6 +2963,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     or self._sm70_ops.is_16b_aligned(self.conv1d.bias)
                 )
                 and self._sm70_ops.is_16b_aligned(og)
+                and self._sm70_ops.is_16b_aligned(ssm_state)
                 and self._sm70_ops.is_16b_aligned(out_slice)
                 and self._sm70_ops.is_16b_aligned(self.norm.weight)
                 and prefill_state_indices is not None
