@@ -24,7 +24,7 @@ jobs:
     env:
       VLLM_TARGET_DEVICE: cuda
       TORCH_CUDA_ARCH_LIST: '7.0'
-      VLLM_VERSION_OVERRIDE: 0.34.0+v100.11
+      VLLM_VERSION_OVERRIDE: 0.34.0+v100.12
       VLLM_USE_PRECOMPILED: '0'
       NVCC_THREADS: '1'
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -180,6 +180,9 @@ jobs:
             grep -q 'sm_70' "dist/elf-$(basename "$lib").txt"
           done
           python third_party/volta-bf16/tools/sass_audit.py --binary "$unpack/vllm/_attpatt_v100_ops_C.abi3.so" --require-arch sm_70 | tee dist/sass-audit.txt
+          core_syms=$(nm -D --defined-only "$unpack/vllm/_attpatt_v100_ops_C.abi3.so" | c++filt | grep -c 'volta_bf16::core::' || true)
+          echo "exported_volta_bf16_core_symbols=$core_syms" | tee -a dist/sass-audit.txt
+          test "$core_syms" -eq 0
           python -c 'import json,os,sys,torch; print(json.dumps(dict(commit=os.environ["GITHUB_SHA"], run_id=os.environ["GITHUB_RUN_ID"], version=os.environ["VLLM_VERSION_OVERRIDE"], python=sys.version, torch=torch.__version__, torch_cuda=torch.version.cuda, architecture=os.environ["TORCH_CUDA_ARCH_LIST"], max_jobs=os.environ["MAX_JOBS"], ccache_matched_key="${{ steps.ccache-restore.outputs.cache-matched-key }}", source_build=True),indent=2))' > dist/build-info.json
           nvcc --version > dist/nvcc.txt
           sha256sum dist/*.whl > dist/SHA256SUMS
