@@ -1029,14 +1029,6 @@ def _ref_bidir_f64(
     return out
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Cold path keeps one running e_o per query row, so W_hat = p*2^(e_v-e_o) "
-    "of a visible key whose p*|V| is more than ~2^38 below another key's flushes "
-    "to FP16 0 (v100_bf16_attn_common.cuh e_o state machine, "
-    "bf16_compute_eo_update); decode (pure FP32) keeps it, so prefill and decode "
-    "disagree on the 1e15 + 1.0 case.",
-)
 def test_cold_path_keeps_small_key_next_to_1e15_key_like_decode() -> None:
     """Row 1 attends equally to V0=[1e15,0..] and V1=[0,1,0..]; ref O[1][1]=0.5."""
     dev = torch.device("cuda")
@@ -1524,3 +1516,405 @@ def test_r6_p1_1_prefix_cache_shared_blocks_direct_false() -> None:
         f"Shared physical blocks DIRECT=false overflowed to cold kernel: "
         f"t_bf16={t_bf16:.3f}ms t_fp16={t_fp16:.3f}ms ratio={ratio:.2f}x"
     )
+
+
+@pytest.mark.parametrize("head_dim", [128, 256, 512])
+def test_a04_p1_11_pure_fp32_cold_small_key_and_1e37_no_overflow(
+    head_dim: int,
+) -> None:
+    """A-04 / Opus P1-11: Pure-FP32 cold preserves small key next to 1e15 & V=1e37."""
+    dev = torch.device("cuda")
+    page = 16
+    scale = 1.0 / math.sqrt(head_dim)
+
+    # 1. V0=[1e15, 0..], V1=[0, 1.0, 0..] -> O[1][0]=5e14, O[1][1]=0.5 (all D + bidir)
+    q = torch.full((2, 2, head_dim), 0.1, dtype=torch.bfloat16, device=dev)
+    ks = torch.full((2, 1, head_dim), 0.1, dtype=torch.bfloat16, device=dev)
+    vs = torch.zeros(2, 1, head_dim, dtype=torch.bfloat16, device=dev)
+    vs[0, 0, 0] = 1e15
+    vs[1, 0, 1] = 1.0
+    kc, vc, bt = _make_paged_kv([ks], [vs], page, strided_vllm=True, seed=71)
+    cu = torch.tensor([0, 2], dtype=torch.int32, device=dev)
+    sk = torch.tensor([2], dtype=torch.int32, device=dev)
+    out = torch.empty_like(q)
+    v100_ops.sw_prefill_bf16(q, kc, vc, out, bt, cu, sk, 2, scale, 0, 0.0)
+    assert float(out[1, 0, 1]) == 0.5
+    ref_big = torch.tensor([5e14], dtype=torch.float64, device=dev)
+    assert _rel_l2(out[1, 0, :1], ref_big) < 2e-2
+
+    if head_dim == 128:
+        ob = torch.empty_like(q)
+        v100_ops.bidir_attn_d128_bf16(q, ks, vs, ob, cu, 2, scale)
+        assert float(ob[1, 0, 1]) == 0.5
+        assert _rel_l2(ob[1, 0, :1], ref_big) < 2e-2
+
+    # 2. V = 1e37 with L = 1000 must stay finite (normalized online update, no overflow)
+    seq_l = 1000
+    ql = torch.ones(16, 2, head_dim, dtype=torch.bfloat16, device=dev)
+    kl = torch.ones(seq_l, 1, head_dim, dtype=torch.bfloat16, device=dev)
+    vl = torch.full((seq_l, 1, head_dim), 1e37, dtype=torch.bfloat16, device=dev)
+    kcl, vcl, btl = _make_paged_kv([kl], [vl], page, strided_vllm=True, seed=72)
+    cul = torch.tensor([0, 16], dtype=torch.int32, device=dev)
+    skl = torch.tensor([seq_l], dtype=torch.int32, device=dev)
+    ol = torch.empty_like(ql)
+    v100_ops.sw_prefill_bf16(ql, kcl, vcl, ol, btl, cul, skl, 16, scale, 0, 0.0)
+    assert torch.isfinite(ol).all(), f"V=1e37 L=1000 overflowed for D={head_dim}"
+    assert _rel_l2(ol, torch.full_like(ol, 1e37, dtype=torch.float64)) < 2e-2
+
+
+def test_a04_neon_p0_1_bidir_8w_interleaved_tiny_v_and_scale_1e10_k() -> None:
+    """A-04 / Neon P0-1 (cases 1 & 2): bidir_8w 1.0+1e-10 V and scale=1e10 mixed K."""
+    dev = torch.device("cuda")
+    seq_l, hq, hkv, d = 64, 4, 4, 128  # gq=1 -> routes to bidir_attn_d128_bf16_8w
+    cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+    g = torch.Generator(device=dev).manual_seed(6101)
+
+    # Case 1: 1.0 at every 0 mod 8 channel + 1e-10 at other 7/8 channels (112/128 ch).
+    q = torch.randn(seq_l, hq, d, generator=g, device=dev, dtype=torch.bfloat16)
+    k = torch.randn(seq_l, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+    v = torch.full((seq_l, hkv, d), 1e-10, dtype=torch.bfloat16, device=dev)
+    v[:, :, 0::8] = 1.0
+    out = torch.empty_like(q)
+    scale = 1.0 / math.sqrt(d)
+    v100_ops.bidir_attn_d128_bf16(q, k, v, out, cu, seq_l, scale)
+    ref = _ref_bidir_f64(q, k, v, scale)
+    tiny_mask = torch.ones(d, dtype=torch.bool, device=dev)
+    tiny_mask[0::8] = False
+    assert torch.isfinite(out).all()
+    assert (out[:, :, tiny_mask].abs() > 0).all(), (
+        "bidir_8w flushed interleaved tiny V!"
+    )
+    assert _rel_l2(out[:, :, tiny_mask], ref[:, :, tiny_mask]) < 2e-2
+
+    # Case 2: bidir_8w scale=1e10 with mixed K (1.0 in col 0, +-1e-10 in col 1).
+    q2 = torch.zeros(seq_l, hq, d, dtype=torch.bfloat16, device=dev)
+    q2[:, :, 1] = 1.0
+    k2 = torch.zeros(seq_l, hkv, d, dtype=torch.bfloat16, device=dev)
+    k2[:, :, 0] = 1.0
+    k2[:32, :, 1] = 1e-10
+    k2[32:, :, 1] = -1e-10
+    v2 = torch.full((seq_l, hkv, d), 5.0, dtype=torch.bfloat16, device=dev)
+    v2[:32] = 1.0
+    out2 = torch.empty_like(q2)
+    v100_ops.bidir_attn_d128_bf16(q2, k2, v2, out2, cu, seq_l, 1e10)
+    ref2 = _ref_bidir_f64(q2, k2, v2, 1e10)
+    assert torch.isfinite(out2).all()
+    assert _rel_l2(out2, ref2) < 2e-2
+
+
+@pytest.mark.parametrize("n_tiny_ch", [1, 8, 16, 24])
+def test_a04_neon_p0_1_v_n_tiny_1_to_3_sw_and_bidir_v3(n_tiny_ch: int) -> None:
+    """A-04 / Neon P0-1 (case 3): 1/8/16/24 tiny V channels must never flush to 0."""
+    dev = torch.device("cuda")
+    page = 16
+    g = torch.Generator(device=dev).manual_seed(6200 + n_tiny_ch)
+
+    # sw_prefill_bf16 across D={128, 256, 512}
+    for d in (128, 256, 512):
+        seq_l, hq, hkv = 32, 4, 2
+        scale = 1.0 / math.sqrt(d)
+        q = torch.randn(seq_l, hq, d, generator=g, device=dev, dtype=torch.bfloat16)
+        ks = torch.randn(seq_l, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+        vs = torch.full((seq_l, hkv, d), 1.0, dtype=torch.bfloat16, device=dev)
+        vs[:, :, :n_tiny_ch] = 1e-10
+        kc, vc, bt = _make_paged_kv([ks], [vs], page, strided_vllm=True, seed=d)
+        cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+        sk = torch.tensor([seq_l], dtype=torch.int32, device=dev)
+        out = torch.empty_like(q)
+        v100_ops.sw_prefill_bf16(q, kc, vc, out, bt, cu, sk, seq_l, scale, 0, 0.0)
+        ref = _ref_causal_f64(q, ks, vs, scale)
+        assert torch.isfinite(out).all()
+        assert (out[:, :, :n_tiny_ch].abs() > 0).all(), (
+            f"sw_prefill D={d} flushed n_tiny_ch={n_tiny_ch} V channels!"
+        )
+        assert _rel_l2(out[:, :, :n_tiny_ch], ref[:, :, :n_tiny_ch]) < 2e-2
+
+    # bidir_attn_d128_bf16 v3 (hq=28, hkv=4 -> gq=7, L=64 -> ctas_128=16 < 96 -> v3)
+    seq_b, hq_b, hkv_b, d_b = 64, 28, 4, 128
+    scale_b = 1.0 / math.sqrt(d_b)
+    qb = torch.randn(seq_b, hq_b, d_b, generator=g, device=dev, dtype=torch.bfloat16)
+    kb = torch.randn(seq_b, hkv_b, d_b, generator=g, device=dev, dtype=torch.bfloat16)
+    vb = torch.full((seq_b, hkv_b, d_b), 1.0, dtype=torch.bfloat16, device=dev)
+    vb[:, :, :n_tiny_ch] = 1e-10
+    ob = torch.empty_like(qb)
+    cub = torch.tensor([0, seq_b], dtype=torch.int32, device=dev)
+    v100_ops.bidir_attn_d128_bf16(qb, kb, vb, ob, cub, seq_b, scale_b)
+    refb = _ref_bidir_f64(qb, kb, vb, scale_b)
+    assert torch.isfinite(ob).all()
+    assert (ob[:, :, :n_tiny_ch].abs() > 0).all(), (
+        f"bidir_v3 flushed n_tiny_ch={n_tiny_ch} V channels!"
+    )
+    assert _rel_l2(ob[:, :, :n_tiny_ch], refb[:, :, :n_tiny_ch]) < 2e-2
+
+
+def test_a04_opus_p1_6_long_context_no_128mib_cliff_and_bitwise_match() -> None:
+    """A-04 / Opus P1-6: 2x20k has <=1.15x per-req time vs 1x20k and max|diff|==0."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(6301)
+    d, hq, hkv, page = 128, 32, 8, 16
+    q_len, kv_len = 512, 20000
+    scale = 1.0 / math.sqrt(d)
+
+    q0 = torch.randn(q_len, hq, d, generator=g, device=dev, dtype=torch.bfloat16)
+    q1 = torch.randn(q_len, hq, d, generator=g, device=dev, dtype=torch.bfloat16)
+    k0 = torch.randn(kv_len, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+    v0 = torch.randn(kv_len, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+    k1 = torch.randn(kv_len, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+    v1 = torch.randn(kv_len, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+
+    kc2, vc2, bt2 = _make_paged_kv(
+        [k0, k1], [v0, v1], page, strided_vllm=True, seed=6301
+    )
+    bt1 = bt2[:1].contiguous()
+    cu1 = torch.tensor([0, q_len], dtype=torch.int32, device=dev)
+    sk1 = torch.tensor([kv_len], dtype=torch.int32, device=dev)
+    o1 = torch.empty_like(q0)
+
+    q_bat = torch.cat([q0, q1], dim=0).contiguous()
+    cu2 = torch.tensor([0, q_len, 2 * q_len], dtype=torch.int32, device=dev)
+    sk2 = torch.tensor([kv_len, kv_len], dtype=torch.int32, device=dev)
+    o2 = torch.empty_like(q_bat)
+
+    v100_ops.sw_prefill_bf16(q0, kc2, vc2, o1, bt1, cu1, sk1, q_len, scale, 0, 0.0)
+    v100_ops.sw_prefill_bf16(q_bat, kc2, vc2, o2, bt2, cu2, sk2, q_len, scale, 0, 0.0)
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(o1).all() and torch.isfinite(o2).all()
+    assert torch.equal(o2[:q_len].view(torch.uint16), o1.view(torch.uint16)), (
+        f"2x20k req0 diverged from 1x20k solo: "
+        f"max|diff|={(o2[:q_len].float() - o1.float()).abs().max().item():.6e}"
+    )
+
+    # Verify numerical accuracy against FP32 reference on sampled rows & heads.
+    q_pos = torch.arange(kv_len - q_len, kv_len, device=dev)[:, None]
+    k_pos = torch.arange(kv_len, device=dev)[None, :]
+    for req_i, (qr, kr, vr, out_r) in enumerate(
+        ((q0, k0, v0, o2[:q_len]), (q1, k1, v1, o2[q_len:]))
+    ):
+        for h in (0, 15, 31):
+            kvh = h // 4
+            sample_rows = [0, 255, q_len - 1]
+            qf = qr[sample_rows, h, :].float()
+            kf = kr[:, kvh, :].float()
+            vf = vr[:, kvh, :].float()
+            scores = (qf @ kf.t()) * scale
+            mask = k_pos > q_pos[sample_rows]
+            scores = scores.masked_fill(mask, float("-inf"))
+            ref = torch.softmax(scores, dim=-1) @ vf
+            assert _rel_l2(out_r[sample_rows, h, :], ref) < 1.5e-2, (
+                f"2x20k req{req_i} head {h} rel_l2 failed"
+            )
+
+    def _bench(fn) -> float:
+        for _ in range(3):
+            fn()
+        torch.cuda.synchronize()
+        times = []
+        for _ in range(9):
+            s = torch.cuda.Event(enable_timing=True)
+            e = torch.cuda.Event(enable_timing=True)
+            s.record()
+            fn()
+            e.record()
+            torch.cuda.synchronize()
+            times.append(s.elapsed_time(e))
+        times.sort()
+        return times[len(times) // 2]
+
+    t1 = _bench(
+        lambda: v100_ops.sw_prefill_bf16(
+            q0, kc2, vc2, o1, bt1, cu1, sk1, q_len, scale, 0, 0.0
+        )
+    )
+    t2 = _bench(
+        lambda: v100_ops.sw_prefill_bf16(
+            q_bat, kc2, vc2, o2, bt2, cu2, sk2, q_len, scale, 0, 0.0
+        )
+    )
+    per_req_ratio = (t2 / 2.0) / max(t1, 1e-6)
+    assert per_req_ratio <= 1.15, (
+        f"128 MiB cliff detected: t1={t1:.3f}ms t2={t2:.3f}ms "
+        f"per_req_ratio={per_req_ratio:.3f}x > 1.15x"
+    )
+
+    # Also verify single-request > 128 MiB (INLINE_KV hot path + local cold isolation):
+    # D=256, Hq=16, Hkv=8, page=16 -> 128 KiB/blk_pair -> cap_blks=1024;
+    # kv_len=18000 -> 1125 blocks > 1024 -> exercises INLINE_KV directly.
+    d_inl, hq_inl, hkv_inl, q_inl, kv_inl = 256, 16, 8, 64, 18000
+    sc_inl = 1.0 / math.sqrt(d_inl)
+    qi = torch.randn(
+        q_inl, hq_inl, d_inl, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    ki = torch.randn(
+        kv_inl, hkv_inl, d_inl, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    vi = torch.randn(
+        kv_inl, hkv_inl, d_inl, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    kci, vci, bti = _make_paged_kv([ki], [vi], page, strided_vllm=True, seed=6302)
+    oi = torch.empty_like(qi)
+    v100_ops.sw_prefill_bf16(
+        qi, kci, vci, oi, bti,
+        torch.tensor([0, q_inl], dtype=torch.int32, device=dev),
+        torch.tensor([kv_inl], dtype=torch.int32, device=dev),
+        q_inl, sc_inl, 0, 0.0,
+    )
+    assert torch.isfinite(oi).all()
+    q_pos_i = torch.arange(kv_inl - q_inl, kv_inl, device=dev)[:, None]
+    k_pos_i = torch.arange(kv_inl, device=dev)[None, :]
+    scores_i = (qi[[0, 63], 0].float() @ ki[:, 0].float().t()) * sc_inl
+    scores_i = scores_i.masked_fill(k_pos_i > q_pos_i[[0, 63]], float("-inf"))
+    ref_i = torch.softmax(scores_i, dim=-1) @ vi[:, 0].float()
+    assert _rel_l2(oi[[0, 63], 0], ref_i) < 1.5e-2
+
+
+@pytest.mark.parametrize("bad_kind", ["v_1e30", "q_nan", "k_nan", "v_nan"])
+def test_a04_opus_p1_6_cross_request_outlier_isolation_bitwise(
+    bad_kind: str,
+) -> None:
+    """A-04 / Opus P1-6: req0 outlier/NaN never perturbs req1 (max|diff| == 0)."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(6400 + hash(bad_kind) % 97)
+    page = 16
+
+    for d in (128, 256, 512):
+        hq, hkv, m = 8, 2, 64
+        scale = 1.0 / math.sqrt(d)
+        q0 = torch.randn(m, hq, d, generator=g, device=dev, dtype=torch.bfloat16)
+        q1 = torch.randn(m, hq, d, generator=g, device=dev, dtype=torch.bfloat16)
+        k0 = torch.randn(m, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+        v0 = torch.randn(m, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+        k1 = torch.randn(m, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+        v1 = torch.randn(m, hkv, d, generator=g, device=dev, dtype=torch.bfloat16)
+
+        if bad_kind == "v_1e30":
+            v0[0, 0, 0] = 1e30
+        elif bad_kind == "q_nan":
+            q0[0, 0, 0] = float("nan")
+        elif bad_kind == "k_nan":
+            k0[0, 0, 0] = float("nan")
+        else:
+            v0[0, 0, 0] = float("nan")
+
+        kc, vc, bt = _make_paged_kv(
+            [k0, k1], [v0, v1], page, strided_vllm=True, seed=d + 33
+        )
+        o1_solo = torch.empty_like(q1)
+        v100_ops.sw_prefill_bf16(
+            q1, kc, vc, o1_solo, bt[1:2].contiguous(),
+            torch.tensor([0, m], dtype=torch.int32, device=dev),
+            torch.tensor([m], dtype=torch.int32, device=dev),
+            m, scale, 0, 0.0,
+        )
+        o_bat = torch.empty(2 * m, hq, d, dtype=torch.bfloat16, device=dev)
+        v100_ops.sw_prefill_bf16(
+            torch.cat([q0, q1], dim=0).contiguous(), kc, vc, o_bat, bt,
+            torch.tensor([0, m, 2 * m], dtype=torch.int32, device=dev),
+            torch.tensor([m, m], dtype=torch.int32, device=dev),
+            m, scale, 0, 0.0,
+        )
+        assert torch.equal(
+            o_bat[m:].view(torch.uint16), o1_solo.view(torch.uint16)
+        ), f"sw_prefill D={d} {bad_kind} perturbed req1!"
+        if bad_kind == "v_1e30":
+            ref0 = _ref_causal_f64(q0, k0, v0, scale)
+            assert torch.isfinite(o_bat[:m]).all()
+            assert _rel_l2(o_bat[:m], ref0) < 2e-2
+
+    # bidir_attn_d128_bf16: both 8w (gq=1) and v3 (gq=7)
+    for hq_b, hkv_b in ((4, 4), (28, 4)):
+        seq_b, d_b = 64, 128
+        scale_b = 1.0 / math.sqrt(d_b)
+        q0 = torch.randn(
+            seq_b, hq_b, d_b, generator=g, device=dev, dtype=torch.bfloat16
+        )
+        q1 = torch.randn(
+            seq_b, hq_b, d_b, generator=g, device=dev, dtype=torch.bfloat16
+        )
+        k0 = torch.randn(
+            seq_b, hkv_b, d_b, generator=g, device=dev, dtype=torch.bfloat16
+        )
+        v0 = torch.randn(
+            seq_b, hkv_b, d_b, generator=g, device=dev, dtype=torch.bfloat16
+        )
+        k1 = torch.randn(
+            seq_b, hkv_b, d_b, generator=g, device=dev, dtype=torch.bfloat16
+        )
+        v1 = torch.randn(
+            seq_b, hkv_b, d_b, generator=g, device=dev, dtype=torch.bfloat16
+        )
+        if bad_kind == "v_1e30":
+            v0[0, 0, 0] = 1e30
+        elif bad_kind == "q_nan":
+            q0[0, 0, 0] = float("nan")
+        elif bad_kind == "k_nan":
+            k0[0, 0, 0] = float("nan")
+        else:
+            v0[0, 0, 0] = float("nan")
+
+        o1_solo = torch.empty_like(q1)
+        v100_ops.bidir_attn_d128_bf16(
+            q1, k1, v1, o1_solo,
+            torch.tensor([0, seq_b], dtype=torch.int32, device=dev),
+            seq_b, scale_b,
+        )
+        o_bat = torch.empty(2 * seq_b, hq_b, d_b, dtype=torch.bfloat16, device=dev)
+        v100_ops.bidir_attn_d128_bf16(
+            torch.cat([q0, q1], dim=0).contiguous(),
+            torch.cat([k0, k1], dim=0).contiguous(),
+            torch.cat([v0, v1], dim=0).contiguous(),
+            o_bat,
+            torch.tensor([0, seq_b, 2 * seq_b], dtype=torch.int32, device=dev),
+            seq_b, scale_b,
+        )
+        assert torch.equal(
+            o_bat[seq_b:].view(torch.uint16), o1_solo.view(torch.uint16)
+        ), f"bidir hq={hq_b} hkv={hkv_b} {bad_kind} perturbed seq1!"
+        if bad_kind == "v_1e30":
+            ref0 = _ref_bidir_f64(q0, k0, v0, scale_b)
+            assert torch.isfinite(o_bat[:seq_b]).all()
+            assert _rel_l2(o_bat[:seq_b], ref0) < 2e-2
+
+
+def test_a04_opus_p2_12_reject_out_aliasing_qkv() -> None:
+    """A-04 / Opus P2-12: sw_prefill_bf16 & bidir_attn_d128_bf16 reject out aliasing."""
+    dev = torch.device("cuda")
+    m, hq, hkv, d, page = 32, 4, 4, 128, 16
+    scale = 1.0 / math.sqrt(d)
+
+    q = torch.randn(m, hq, d, device=dev, dtype=torch.bfloat16)
+    ks = torch.randn(m, hkv, d, device=dev, dtype=torch.bfloat16)
+    vs = torch.randn(m, hkv, d, device=dev, dtype=torch.bfloat16)
+    kc, vc, bt = _make_paged_kv([ks], [vs], page, strided_vllm=True, seed=6501)
+    cu = torch.tensor([0, m], dtype=torch.int32, device=dev)
+    sk = torch.tensor([m], dtype=torch.int32, device=dev)
+
+    # sw_prefill_bf16: out aliases q, k_cache, v_cache
+    with pytest.raises(RuntimeError):
+        v100_ops.sw_prefill_bf16(q, kc, vc, q, bt, cu, sk, m, scale, 0, 0.0)
+    kc_contig = torch.randn(4, page, hkv, d, device=dev, dtype=torch.bfloat16)
+    vc_contig = torch.randn(4, page, hkv, d, device=dev, dtype=torch.bfloat16)
+    out_alias_k = kc_contig.view(-1, hkv, d)[:m]
+    out_alias_v = vc_contig.view(-1, hkv, d)[:m]
+    with pytest.raises(RuntimeError):
+        v100_ops.sw_prefill_bf16(
+            q, kc_contig, vc_contig, out_alias_k, bt, cu, sk, m, scale, 0, 0.0
+        )
+    with pytest.raises(RuntimeError):
+        v100_ops.sw_prefill_bf16(
+            q, kc_contig, vc_contig, out_alias_v, bt, cu, sk, m, scale, 0, 0.0
+        )
+
+    # bidir_attn_d128_bf16: out aliases q, k, v, or packed qkv slice
+    with pytest.raises(RuntimeError):
+        v100_ops.bidir_attn_d128_bf16(q, ks, vs, q, cu, m, scale)
+    with pytest.raises(RuntimeError):
+        v100_ops.bidir_attn_d128_bf16(q, ks, vs, ks, cu, m, scale)
+    with pytest.raises(RuntimeError):
+        v100_ops.bidir_attn_d128_bf16(q, ks, vs, vs, cu, m, scale)
+    qkv = torch.randn(m, hq + 2 * hkv, d, device=dev, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError):
+        v100_ops.bidir_attn_d128_bf16(
+            qkv[:, :hq], qkv[:, hq : hq + hkv], qkv[:, hq + hkv :],
+            qkv[:, :hq], cu, m, scale,
+        )

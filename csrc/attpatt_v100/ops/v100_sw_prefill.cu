@@ -121,11 +121,20 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
     uint32_t page_rcp,
     int32_t window,
     int32_t gq,
-    const int32_t* __restrict__ kv_cold_flag = nullptr,
-    int32_t* __restrict__ q_cold_flag = nullptr) {
+    const int32_t* __restrict__ kv_cold_flags = nullptr,
+    uint8_t* __restrict__ tile_cold_flags = nullptr,
+    int32_t* __restrict__ any_cold_flag = nullptr,
+    int32_t Hkv = 0,
+    const uint32_t* __restrict__ v_ch_global = nullptr) {
   using ElemT = Bf16AttnElemT<IS_BF16>;
-  if constexpr (IS_BF16) {
-    if (__ldg(kv_cold_flag) != 0) return;
+  constexpr bool FLAT_KV = IS_BF16 && POW2_PAGE;
+  constexpr bool INLINE_KV = IS_BF16 && !POW2_PAGE;
+  const int qh = blockIdx.x;
+  const int q_tile = (gridDim.y - 1) - blockIdx.y;
+  const int req = blockIdx.z;
+  const int kvh = qh / gq;
+  if constexpr (FLAT_KV) {
+    if (__ldg(kv_cold_flags + static_cast<int64_t>(req) * Hkv + kvh) != 0) return;
   }
   constexpr int BM = 64 * MTILES;
   constexpr int BN = 32;
@@ -133,10 +142,6 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
   constexpr int RSTEP = 8;        // 128 threads / 16 uint4 per row
   constexpr int QI = BM / RSTEP;  // 8 or 16
   constexpr int KVI = BN / RSTEP; // 4
-
-  const int qh = blockIdx.x;
-  const int q_tile = (gridDim.y - 1) - blockIdx.y;
-  const int req = blockIdx.z;
 
   const int q_start = __ldg(cu_seqlens_q + req);
   const int M = __ldg(cu_seqlens_q + req + 1) - q_start;
@@ -168,12 +173,10 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
   const int tid = threadIdx.x;
   const int wm = tid >> 5;
   const int lane = tid & 31;
-  const int kvh = qh / gq;
   const int r_base = tid >> 4;
   const int c0 = tid & 15;
   const int page_mask = page - 1;
 
-  constexpr bool FLAT_KV = IS_BF16 && POW2_PAGE;
   const int32_t* bt_row = FLAT_KV ? nullptr : (block_table + static_cast<int64_t>(req) * s_bt);
   const half* kc_h = k_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_kb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_kh + c0 * 8;
@@ -260,18 +263,27 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
       }
     }
   };
+  uint32_t kv_f_cold = 0u;
   auto store_k = [&](const uint4 (&src)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sK[r][c0 ^ sw_swz_row(r)] = src[t];
+      uint4 v = src[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_k(v, kv_f_cold, fabsf(scale) > 16.0f);
+      }
+      sK[r][c0 ^ sw_swz_row(r)] = v;
     }
   };
   auto store_v = [&](const uint4 (&src)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sV[r][c0 ^ sw_swz_v(r)] = src[t];
+      uint4 v = src[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_v(v, kv_f_cold);
+      }
+      sV[r][c0 ^ sw_swz_v(r)] = v;
     }
   };
 
@@ -281,8 +293,17 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
     store_k(reg_kv);
   }
   if constexpr (IS_BF16) {
+    if constexpr (FLAT_KV) {
+      q_cold |= bf16_v_ch_has_tiny(
+          __ldg(v_ch_global + (static_cast<int64_t>(req) * Hkv + kvh) * 16 + c0));
+    }
     if (__syncthreads_or(q_cold)) {
-      if (tid == 0) atomicExch(q_cold_flag, 1);
+      if (tid == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(req) * gridDim.y + q_tile) * gridDim.x + blockIdx.x;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
       return;
     }
   } else {
@@ -558,6 +579,21 @@ __global__ void __launch_bounds__(128, MTILES == 2 ? 2 : 3) sw_prefill_d128_kern
     }
   }
 
+  if constexpr (INLINE_KV) {
+    if (bf16_inline_kv_epilogue_cold(kv_f_cold, reinterpret_cast<uint32_t*>(sK), r_base, c0)) {
+      if (threadIdx.x == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(blockIdx.z) * gridDim.y +
+             ((gridDim.y - 1) - blockIdx.y)) *
+                gridDim.x +
+            blockIdx.x;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
+      return;
+    }
+  }
+
   const int q_base_ep = __ldg(cu_seqlens_q + blockIdx.z) + ((gridDim.y - 1) - blockIdx.y) * BM;
   const int64_t o_qh_ep = static_cast<int64_t>(blockIdx.x) * s_o1;
 #pragma unroll
@@ -619,11 +655,20 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
     uint32_t page_rcp,
     int32_t window,
     int32_t gq,
-    const int32_t* __restrict__ kv_cold_flag = nullptr,
-    int32_t* __restrict__ q_cold_flag = nullptr) {
+    const int32_t* __restrict__ kv_cold_flags = nullptr,
+    uint8_t* __restrict__ tile_cold_flags = nullptr,
+    int32_t* __restrict__ any_cold_flag = nullptr,
+    int32_t Hkv = 0,
+    const uint32_t* __restrict__ v_ch_global = nullptr) {
   using ElemT = Bf16AttnElemT<IS_BF16>;
-  if constexpr (IS_BF16) {
-    if (__ldg(kv_cold_flag) != 0) return;
+  constexpr bool FLAT_KV = IS_BF16 && POW2_PAGE;
+  constexpr bool INLINE_KV = IS_BF16 && !POW2_PAGE;
+  const int qh = blockIdx.x;
+  const int q_tile = (gridDim.y - 1) - blockIdx.y;
+  const int req = blockIdx.z;
+  const int kvh = qh / gq;
+  if constexpr (FLAT_KV) {
+    if (__ldg(kv_cold_flags + static_cast<int64_t>(req) * Hkv + kvh) != 0) return;
   }
   constexpr int BM = 64;
   constexpr int BN = 32;
@@ -632,10 +677,6 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
   constexpr int RSTEP = 128 / D_U4;  // 4
   constexpr int QI = BM / RSTEP;     // 16
   constexpr int KVI = BN / RSTEP;    // 8
-
-  const int qh = blockIdx.x;
-  const int q_tile = (gridDim.y - 1) - blockIdx.y;
-  const int req = blockIdx.z;
 
   const int q_start = __ldg(cu_seqlens_q + req);
   const int M = __ldg(cu_seqlens_q + req + 1) - q_start;
@@ -662,7 +703,6 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
   const int tid = threadIdx.x;
   const int wm = tid >> 5;
   const int lane = tid & 31;
-  const int kvh = qh / gq;
   const int r_base = tid / D_U4;
   const int c0 = tid & (D_U4 - 1);
   const int page_mask = page - 1;
@@ -671,7 +711,6 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
   uint4 (*sQ)[D_U4] = reinterpret_cast<uint4 (*)[D_U4]>(smem_u4);
   uint4 (*sKV)[D_U4] = sQ + BM;
 
-  constexpr bool FLAT_KV = IS_BF16 && POW2_PAGE;
   const int32_t* bt_row = FLAT_KV ? nullptr : (block_table + static_cast<int64_t>(req) * s_bt);
   const half* kc_h = k_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_kb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_kh + c0 * 8;
@@ -759,18 +798,27 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
       }
     }
   };
+  uint32_t kv_f_cold = 0u;
   auto store_k = [&](const uint4 (&reg)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sKV[r][c0 ^ sw_swz_row(r)] = reg[t];
+      uint4 v = reg[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_k(v, kv_f_cold, fabsf(scale) > 16.0f);
+      }
+      sKV[r][c0 ^ sw_swz_row(r)] = v;
     }
   };
   auto store_v = [&](const uint4 (&reg)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sKV[r][c0 ^ sw_swz_v(r)] = reg[t];
+      uint4 v = reg[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_v(v, kv_f_cold);
+      }
+      sKV[r][c0 ^ sw_swz_v(r)] = v;
     }
   };
 
@@ -780,8 +828,17 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
     store_k(reg_kv);
   }
   if constexpr (IS_BF16) {
+    if constexpr (FLAT_KV) {
+      q_cold |= bf16_v_ch_has_tiny(
+          __ldg(v_ch_global + (static_cast<int64_t>(req) * Hkv + kvh) * D_U4 + c0));
+    }
     if (__syncthreads_or(q_cold)) {
-      if (tid == 0) atomicExch(q_cold_flag, 1);
+      if (tid == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(req) * gridDim.y + q_tile) * gridDim.x + qh;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
       return;
     }
   } else {
@@ -980,6 +1037,18 @@ __global__ void __launch_bounds__(128, 2) sw_prefill_d256_zeross_kernel(
     }
   }
 
+  if constexpr (INLINE_KV) {
+    if (bf16_inline_kv_epilogue_cold(kv_f_cold, reinterpret_cast<uint32_t*>(sKV), r_base, c0)) {
+      if (threadIdx.x == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(req) * gridDim.y + q_tile) * gridDim.x + qh;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
+      return;
+    }
+  }
+
   const int64_t o_qh_off = static_cast<int64_t>(qh) * s_o1;
   if (r0 < valid_m) {
     ElemT* o0_row = out + static_cast<int64_t>(q_start + q_tile_off + r0) * s_o0 + o_qh_off;
@@ -1036,11 +1105,20 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
     uint32_t page_rcp,
     int32_t window,
     int32_t gq,
-    const int32_t* __restrict__ kv_cold_flag = nullptr,
-    int32_t* __restrict__ q_cold_flag = nullptr) {
+    const int32_t* __restrict__ kv_cold_flags = nullptr,
+    uint8_t* __restrict__ tile_cold_flags = nullptr,
+    int32_t* __restrict__ any_cold_flag = nullptr,
+    int32_t Hkv = 0,
+    const uint32_t* __restrict__ v_ch_global = nullptr) {
   using ElemT = Bf16AttnElemT<IS_BF16>;
-  if constexpr (IS_BF16) {
-    if (__ldg(kv_cold_flag) != 0) return;
+  constexpr bool FLAT_KV = IS_BF16 && POW2_PAGE;
+  constexpr bool INLINE_KV = IS_BF16 && !POW2_PAGE;
+  const int qh = blockIdx.x;
+  const int q_tile = (gridDim.y - 1) - blockIdx.y;
+  const int req = blockIdx.z;
+  const int kvh = qh / gq;
+  if constexpr (FLAT_KV) {
+    if (__ldg(kv_cold_flags + static_cast<int64_t>(req) * Hkv + kvh) != 0) return;
   }
   constexpr int BM = 64;
   constexpr int BN = 32;
@@ -1049,10 +1127,6 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
   constexpr int RSTEP = 256 / D_U4;  // 4
   constexpr int QI = BM / RSTEP;     // 16
   constexpr int KVI = BN / RSTEP;    // 8
-
-  const int qh = blockIdx.x;
-  const int q_tile = (gridDim.y - 1) - blockIdx.y;
-  const int req = blockIdx.z;
 
   const int q_start = __ldg(cu_seqlens_q + req);
   const int M = __ldg(cu_seqlens_q + req + 1) - q_start;
@@ -1081,7 +1155,6 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
   const int lane = tid & 31;
   const int wm = warp >> 1;  // 0..3
   const int wd = warp & 1;   // 0..1
-  const int kvh = qh / gq;
   const int r_base = tid / D_U4;
   const int c0 = tid & (D_U4 - 1);
   const int page_mask = page - 1;
@@ -1091,7 +1164,6 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
   uint4 (*sKV)[D_U4] = sQ + BM;
   float (*sS)[BM][BN] = reinterpret_cast<float (*)[BM][BN]>(sKV);
 
-  constexpr bool FLAT_KV = IS_BF16 && POW2_PAGE;
   const int32_t* bt_row = FLAT_KV ? nullptr : (block_table + static_cast<int64_t>(req) * s_bt);
   const half* kc_h = k_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_kb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_kh + c0 * 8;
@@ -1179,18 +1251,27 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
       }
     }
   };
+  uint32_t kv_f_cold = 0u;
   auto store_k = [&](const uint4 (&reg)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sKV[r][c0 ^ sw_swz_row(r)] = reg[t];
+      uint4 v = reg[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_k(v, kv_f_cold, fabsf(scale) > 16.0f);
+      }
+      sKV[r][c0 ^ sw_swz_row(r)] = v;
     }
   };
   auto store_v = [&](const uint4 (&reg)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sKV[r][c0 ^ sw_swz_v(r)] = reg[t];
+      uint4 v = reg[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_v(v, kv_f_cold);
+      }
+      sKV[r][c0 ^ sw_swz_v(r)] = v;
     }
   };
 
@@ -1207,8 +1288,17 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
       q_cold |= bf16_row_cold_64t_from_stats(
           s_qstat[t * 8 + (warp & ~1)], s_qstat[t * 8 + (warp | 1)], strict_tiny);
     }
+    if constexpr (FLAT_KV) {
+      q_cold |= bf16_v_ch_has_tiny(
+          __ldg(v_ch_global + (static_cast<int64_t>(req) * Hkv + kvh) * D_U4 + c0));
+    }
     if (__syncthreads_or(q_cold)) {
-      if (tid == 0) atomicExch(q_cold_flag, 1);
+      if (tid == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(req) * gridDim.y + q_tile) * gridDim.x + qh;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
       return;
     }
   }
@@ -1435,6 +1525,18 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
     }
   }
 
+  if constexpr (INLINE_KV) {
+    if (bf16_inline_kv_epilogue_cold(kv_f_cold, reinterpret_cast<uint32_t*>(sKV), r_base, c0)) {
+      if (threadIdx.x == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(req) * gridDim.y + q_tile) * gridDim.x + qh;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
+      return;
+    }
+  }
+
   const int64_t o_qh_off = static_cast<int64_t>(qh) * s_o1 + wd * 256;
   if (r0 < valid_m) {
     ElemT* o0_row = out + static_cast<int64_t>(q_start + q_tile_off + r0) * s_o0 + o_qh_off;
@@ -1472,7 +1574,7 @@ __global__ void __launch_bounds__(256, 1) sw_prefill_d512_wd2_kernel(
 //   2. sw_gqa4_d256_kernel:         D=256, BM_TOK=16 x G=4, BN=32, 128t, 48 KiB (2 CTAs/SM) -> SW/L>=2560
 //   3. sw_gqa4_d512_kernel:         D=512, BM_TOK=16 x G=4, BN=32, 256t, 96 KiB (1 CTA/SM)  -> L>=2560
 // ---------------------------------------------------------------------------
-template <bool IS_BF16 = false>
+template <bool IS_BF16 = false, bool INLINE_KV = false>
 __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_1m_bn64_kernel(
     const Bf16AttnElemT<IS_BF16>* __restrict__ q,
     const half* __restrict__ k_cache,
@@ -1490,16 +1592,20 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_1m_bn64_kernel(
     int32_t page,
     int32_t page_shift,
     int32_t window,
-    const int32_t* __restrict__ kv_cold_flag = nullptr,
-    int32_t* __restrict__ q_cold_flag = nullptr) {
+    const int32_t* __restrict__ kv_cold_flags = nullptr,
+    uint8_t* __restrict__ tile_cold_flags = nullptr,
+    int32_t* __restrict__ any_cold_flag = nullptr,
+    int32_t Hkv = 0,
+    const uint32_t* __restrict__ v_ch_global = nullptr) {
   using ElemT = Bf16AttnElemT<IS_BF16>;
-  if constexpr (IS_BF16) {
-    if (__ldg(kv_cold_flag) != 0) return;
-  }
-  constexpr int BM_TOK = 16, BM = 64, BN = 64, N_TILES = 4, RSTEP = 8, QI = 8, KVI = 8;
+  constexpr bool FLAT_KV = IS_BF16 && !INLINE_KV;
   const int kvh = blockIdx.x;
   const int q_tile = (gridDim.y - 1) - blockIdx.y;
   const int req = blockIdx.z;
+  if constexpr (FLAT_KV) {
+    if (__ldg(kv_cold_flags + static_cast<int64_t>(req) * Hkv + kvh) != 0) return;
+  }
+  constexpr int BM_TOK = 16, BM = 64, BN = 64, N_TILES = 4, RSTEP = 8, QI = 8, KVI = 8;
 
   const int q_start = __ldg(cu_seqlens_q + req);
   const int M = __ldg(cu_seqlens_q + req + 1) - q_start;
@@ -1532,10 +1638,10 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_1m_bn64_kernel(
   const int tid = threadIdx.x, wm = tid >> 5, lane = tid & 31;
   const int r_base = tid >> 4, c0 = tid & 15;
   const int page_mask = page - 1;
-  const int32_t* bt_row = IS_BF16 ? nullptr : (block_table + static_cast<int64_t>(req) * s_bt);
-  const half* kc_h = k_cache + (IS_BF16 ? (static_cast<int64_t>(req) * s_kb) : 0LL) +
+  const int32_t* bt_row = FLAT_KV ? nullptr : (block_table + static_cast<int64_t>(req) * s_bt);
+  const half* kc_h = k_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_kb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_kh + c0 * 8;
-  const half* vc_h = v_cache + (IS_BF16 ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
+  const half* vc_h = v_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_vh + c0 * 8;
 
   bool q_cold = false;
@@ -1559,7 +1665,7 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_1m_bn64_kernel(
   }
 
   auto load_kv = [&](const half* base_h, int32_t sb, int32_t sp, int k_base, uint4 (&dst)[KVI]) {
-    if constexpr (IS_BF16) {
+    if constexpr (FLAT_KV) {
       sw_load_kv_flat<BN, RSTEP, KVI>(base_h, sp, k_base, k_hi, r_base, dst);
       return;
     } else {
@@ -1588,26 +1694,44 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_1m_bn64_kernel(
       }
     }
   };
+  uint32_t kv_f_cold = 0u;
   auto store_k = [&](const uint4 (&src)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sK[r][c0 ^ sw_swz_row(r)] = src[t];
+      uint4 v = src[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_k(v, kv_f_cold, fabsf(scale) > 16.0f);
+      }
+      sK[r][c0 ^ sw_swz_row(r)] = v;
     }
   };
   auto store_v = [&](const uint4 (&src)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sV[r][c0 ^ sw_swz_v(r)] = src[t];
+      uint4 v = src[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_v(v, kv_f_cold);
+      }
+      sV[r][c0 ^ sw_swz_v(r)] = v;
     }
   };
 
   uint4 reg_kv[KVI];
   if (k_lo < k_hi) { load_kv(kc_h, s_kb, s_kp, k_lo, reg_kv); store_k(reg_kv); }
   if constexpr (IS_BF16) {
+    if constexpr (FLAT_KV) {
+      q_cold |= bf16_v_ch_has_tiny(
+          __ldg(v_ch_global + (static_cast<int64_t>(req) * Hkv + kvh) * 16 + c0));
+    }
     if (__syncthreads_or(q_cold)) {
-      if (tid == 0) atomicExch(q_cold_flag, 1);
+      if (tid == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(req) * gridDim.y + q_tile) * gridDim.x + blockIdx.x;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
       return;
     }
   } else {
@@ -1757,6 +1881,18 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_1m_bn64_kernel(
     }
   }
 
+  if constexpr (INLINE_KV) {
+    if (bf16_inline_kv_epilogue_cold(kv_f_cold, reinterpret_cast<uint32_t*>(sK), r_base, c0)) {
+      if (threadIdx.x == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(req) * gridDim.y + q_tile) * gridDim.x + blockIdx.x;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
+      return;
+    }
+  }
+
   const int qh = kvh * 4 + wm;
   const int64_t o_qh_off = static_cast<int64_t>(qh) * s_o1;
   if (r0 < valid_m) {
@@ -1789,7 +1925,7 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_1m_bn64_kernel(
 
 // Wave-3 GQA-4 Packed 2-M-Tile D=128 Kernel (BM=128 = 32 tok x 4 Q-heads, BN=32, 2 CTAs/SM, 0/0 spills!)
 // Supports any gq % 4 == 0 (GQA=4, 8, 16) via gq4_div = gq / 4.
-template <bool IS_BF16 = false>
+template <bool IS_BF16 = false, bool INLINE_KV = false>
 __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
     const Bf16AttnElemT<IS_BF16>* __restrict__ q,
     const half* __restrict__ k_cache,
@@ -1808,18 +1944,22 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
     int32_t page_shift,
     int32_t window,
     int32_t gq4_div,
-    const int32_t* __restrict__ kv_cold_flag = nullptr,
-    int32_t* __restrict__ q_cold_flag = nullptr) {
+    const int32_t* __restrict__ kv_cold_flags = nullptr,
+    uint8_t* __restrict__ tile_cold_flags = nullptr,
+    int32_t* __restrict__ any_cold_flag = nullptr,
+    int32_t Hkv = 0,
+    const uint32_t* __restrict__ v_ch_global = nullptr) {
   using ElemT = Bf16AttnElemT<IS_BF16>;
-  if constexpr (IS_BF16) {
-    if (__ldg(kv_cold_flag) != 0) return;
-  }
-  constexpr int BM_TOK = 32, BM = 128, BN = 32, MTILES = 2, N_TILES = 2, RSTEP = 8, QI = 16, KVI = 4;
+  constexpr bool FLAT_KV = IS_BF16 && !INLINE_KV;
   const int grp4 = blockIdx.x;
   const int qh_base = grp4 * 4;
   const int kvh = grp4 / gq4_div;
   const int q_tile = (gridDim.y - 1) - blockIdx.y;
   const int req = blockIdx.z;
+  if constexpr (FLAT_KV) {
+    if (__ldg(kv_cold_flags + static_cast<int64_t>(req) * Hkv + kvh) != 0) return;
+  }
+  constexpr int BM_TOK = 32, BM = 128, BN = 32, MTILES = 2, N_TILES = 2, RSTEP = 8, QI = 16, KVI = 4;
 
   const int q_start = __ldg(cu_seqlens_q + req);
   const int M = __ldg(cu_seqlens_q + req + 1) - q_start;
@@ -1853,10 +1993,10 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
   uint4 (*sK)[16] = sQ + BM;
   uint4 (*sV)[16] = sK + BN;
 
-  const int32_t* bt_row = IS_BF16 ? nullptr : (block_table + static_cast<int64_t>(req) * s_bt);
-  const half* kc_h = k_cache + (IS_BF16 ? (static_cast<int64_t>(req) * s_kb) : 0LL) +
+  const int32_t* bt_row = FLAT_KV ? nullptr : (block_table + static_cast<int64_t>(req) * s_bt);
+  const half* kc_h = k_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_kb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_kh + c0 * 8;
-  const half* vc_h = v_cache + (IS_BF16 ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
+  const half* vc_h = v_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_vh + c0 * 8;
 
   bool q_cold = false;
@@ -1880,7 +2020,7 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
   }
 
   auto load_kv = [&](const half* base_h, int32_t sb, int32_t sp, int k_base, uint4 (&dst)[KVI]) {
-    if constexpr (IS_BF16) {
+    if constexpr (FLAT_KV) {
       sw_load_kv_flat<BN, RSTEP, KVI>(base_h, sp, k_base, k_hi, r_base, dst);
       return;
     } else {
@@ -1921,18 +2061,27 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
       }
     }
   };
+  uint32_t kv_f_cold = 0u;
   auto store_k = [&](const uint4 (&src)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sK[r][c0 ^ sw_swz_row(r)] = src[t];
+      uint4 v = src[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_k(v, kv_f_cold, fabsf(scale) > 16.0f);
+      }
+      sK[r][c0 ^ sw_swz_row(r)] = v;
     }
   };
   auto store_v = [&](const uint4 (&src)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sV[r][c0 ^ sw_swz_v(r)] = src[t];
+      uint4 v = src[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_v(v, kv_f_cold);
+      }
+      sV[r][c0 ^ sw_swz_v(r)] = v;
     }
   };
 
@@ -1942,8 +2091,17 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
     store_k(reg_kv);
   }
   if constexpr (IS_BF16) {
+    if constexpr (FLAT_KV) {
+      q_cold |= bf16_v_ch_has_tiny(
+          __ldg(v_ch_global + (static_cast<int64_t>(req) * Hkv + kvh) * 16 + c0));
+    }
     if (__syncthreads_or(q_cold)) {
-      if (tid == 0) atomicExch(q_cold_flag, 1);
+      if (tid == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(req) * gridDim.y + q_tile) * gridDim.x + blockIdx.x;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
       return;
     }
   } else {
@@ -2133,6 +2291,21 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
     }
   }
 
+  if constexpr (INLINE_KV) {
+    if (bf16_inline_kv_epilogue_cold(kv_f_cold, reinterpret_cast<uint32_t*>(sK), r_base, c0)) {
+      if (threadIdx.x == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(blockIdx.z) * gridDim.y +
+             ((gridDim.y - 1) - blockIdx.y)) *
+                gridDim.x +
+            blockIdx.x;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
+      return;
+    }
+  }
+
   const int q_start_ep = __ldg(cu_seqlens_q + static_cast<int>(blockIdx.z));
   const int q_tile_off_ep = ((gridDim.y - 1) - static_cast<int>(blockIdx.y)) * BM_TOK;
   const int qh = static_cast<int>(blockIdx.x) * 4 + wm;
@@ -2169,7 +2342,7 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d128_2m_bn32_kernel(
   }
 }
 
-template <bool IS_BF16 = false>
+template <bool IS_BF16 = false, bool INLINE_KV = false>
 __global__ void __launch_bounds__(128, 2) sw_gqa4_d256_kernel(
     const Bf16AttnElemT<IS_BF16>* __restrict__ q,
     const half* __restrict__ k_cache,
@@ -2188,18 +2361,22 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d256_kernel(
     int32_t page_shift,
     int32_t window,
     int32_t gq4_div,
-    const int32_t* __restrict__ kv_cold_flag = nullptr,
-    int32_t* __restrict__ q_cold_flag = nullptr) {
+    const int32_t* __restrict__ kv_cold_flags = nullptr,
+    uint8_t* __restrict__ tile_cold_flags = nullptr,
+    int32_t* __restrict__ any_cold_flag = nullptr,
+    int32_t Hkv = 0,
+    const uint32_t* __restrict__ v_ch_global = nullptr) {
   using ElemT = Bf16AttnElemT<IS_BF16>;
-  if constexpr (IS_BF16) {
-    if (__ldg(kv_cold_flag) != 0) return;
-  }
-  constexpr int BM_TOK = 16, BM = 64, BN = 32, RSTEP = 4, QI = 16, KVI = 8;
+  constexpr bool FLAT_KV = IS_BF16 && !INLINE_KV;
   const int grp4 = blockIdx.x;
   const int qh_base = grp4 * 4;
   const int kvh = grp4 / gq4_div;
   const int q_tile = (gridDim.y - 1) - blockIdx.y;
   const int req = blockIdx.z;
+  if constexpr (FLAT_KV) {
+    if (__ldg(kv_cold_flags + static_cast<int64_t>(req) * Hkv + kvh) != 0) return;
+  }
+  constexpr int BM_TOK = 16, BM = 64, BN = 32, RSTEP = 4, QI = 16, KVI = 8;
 
   const int q_start = __ldg(cu_seqlens_q + req);
   const int M = __ldg(cu_seqlens_q + req + 1) - q_start;
@@ -2231,10 +2408,10 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d256_kernel(
   const int tid = threadIdx.x, wm = tid >> 5, lane = tid & 31;
   const int r_base = tid >> 5, c0 = tid & 31;
   const int page_mask = page - 1;
-  const int32_t* bt_row = IS_BF16 ? nullptr : (block_table + static_cast<int64_t>(req) * s_bt);
-  const half* kc_h = k_cache + (IS_BF16 ? (static_cast<int64_t>(req) * s_kb) : 0LL) +
+  const int32_t* bt_row = FLAT_KV ? nullptr : (block_table + static_cast<int64_t>(req) * s_bt);
+  const half* kc_h = k_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_kb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_kh + c0 * 8;
-  const half* vc_h = v_cache + (IS_BF16 ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
+  const half* vc_h = v_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_vh + c0 * 8;
 
   bool q_cold = false;
@@ -2258,7 +2435,7 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d256_kernel(
   }
 
   auto load_kv = [&](const half* base_h, int32_t sb, int32_t sp, int k_base, uint4 (&dst)[KVI]) {
-    if constexpr (IS_BF16) {
+    if constexpr (FLAT_KV) {
       sw_load_kv_flat<BN, RSTEP, KVI>(base_h, sp, k_base, k_hi, r_base, dst);
       return;
     } else {
@@ -2297,26 +2474,44 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d256_kernel(
       }
     }
   };
+  uint32_t kv_f_cold = 0u;
   auto store_k = [&](const uint4 (&src)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sKV[r][c0 ^ sw_swz_row(r)] = src[t];
+      uint4 v = src[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_k(v, kv_f_cold, fabsf(scale) > 16.0f);
+      }
+      sKV[r][c0 ^ sw_swz_row(r)] = v;
     }
   };
   auto store_v = [&](const uint4 (&src)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sKV[r][c0 ^ sw_swz_v(r)] = src[t];
+      uint4 v = src[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_v(v, kv_f_cold);
+      }
+      sKV[r][c0 ^ sw_swz_v(r)] = v;
     }
   };
 
   uint4 reg_kv[KVI];
   if (k_lo < k_hi) { load_kv(kc_h, s_kb, s_kp, k_lo, reg_kv); store_k(reg_kv); }
   if constexpr (IS_BF16) {
+    if constexpr (FLAT_KV) {
+      q_cold |= bf16_v_ch_has_tiny(
+          __ldg(v_ch_global + (static_cast<int64_t>(req) * Hkv + kvh) * 32 + c0));
+    }
     if (__syncthreads_or(q_cold)) {
-      if (tid == 0) atomicExch(q_cold_flag, 1);
+      if (tid == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(req) * gridDim.y + q_tile) * gridDim.x + blockIdx.x;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
       return;
     }
   } else {
@@ -2466,6 +2661,18 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d256_kernel(
     }
   }
 
+  if constexpr (INLINE_KV) {
+    if (bf16_inline_kv_epilogue_cold(kv_f_cold, reinterpret_cast<uint32_t*>(sKV), r_base, c0)) {
+      if (threadIdx.x == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(req) * gridDim.y + q_tile) * gridDim.x + blockIdx.x;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
+      return;
+    }
+  }
+
   const int qh = qh_base + wm;
   const int64_t o_qh_off = static_cast<int64_t>(qh) * s_o1;
   if (r0 < valid_m) {
@@ -2496,7 +2703,7 @@ __global__ void __launch_bounds__(128, 2) sw_gqa4_d256_kernel(
   }
 }
 
-template <bool IS_BF16 = false>
+template <bool IS_BF16 = false, bool INLINE_KV = false>
 __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
     const Bf16AttnElemT<IS_BF16>* __restrict__ q,
     const half* __restrict__ k_cache,
@@ -2515,18 +2722,22 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
     int32_t page_shift,
     int32_t window,
     int32_t gq4_div,
-    const int32_t* __restrict__ kv_cold_flag = nullptr,
-    int32_t* __restrict__ q_cold_flag = nullptr) {
+    const int32_t* __restrict__ kv_cold_flags = nullptr,
+    uint8_t* __restrict__ tile_cold_flags = nullptr,
+    int32_t* __restrict__ any_cold_flag = nullptr,
+    int32_t Hkv = 0,
+    const uint32_t* __restrict__ v_ch_global = nullptr) {
   using ElemT = Bf16AttnElemT<IS_BF16>;
-  if constexpr (IS_BF16) {
-    if (__ldg(kv_cold_flag) != 0) return;
-  }
-  constexpr int BM_TOK = 16, BM = 64, BN = 32, D_U4 = 64, RSTEP = 4, QI = 16, KVI = 8;
+  constexpr bool FLAT_KV = IS_BF16 && !INLINE_KV;
   const int grp4 = blockIdx.x;
   const int qh_base = grp4 * 4;
   const int kvh = grp4 / gq4_div;
   const int q_tile = (gridDim.y - 1) - blockIdx.y;
   const int req = blockIdx.z;
+  if constexpr (FLAT_KV) {
+    if (__ldg(kv_cold_flags + static_cast<int64_t>(req) * Hkv + kvh) != 0) return;
+  }
+  constexpr int BM_TOK = 16, BM = 64, BN = 32, D_U4 = 64, RSTEP = 4, QI = 16, KVI = 8;
 
   const int q_start = __ldg(cu_seqlens_q + req);
   const int M = __ldg(cu_seqlens_q + req + 1) - q_start;
@@ -2563,10 +2774,10 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
   uint4 (*sKV)[D_U4] = sQ + BM;
   float (*sS)[BM][BN] = reinterpret_cast<float (*)[BM][BN]>(sKV);
 
-  const int32_t* bt_row = IS_BF16 ? nullptr : (block_table + static_cast<int64_t>(req) * s_bt);
-  const half* kc_h = k_cache + (IS_BF16 ? (static_cast<int64_t>(req) * s_kb) : 0LL) +
+  const int32_t* bt_row = FLAT_KV ? nullptr : (block_table + static_cast<int64_t>(req) * s_bt);
+  const half* kc_h = k_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_kb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_kh + c0 * 8;
-  const half* vc_h = v_cache + (IS_BF16 ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
+  const half* vc_h = v_cache + (FLAT_KV ? (static_cast<int64_t>(req) * s_vb) : 0LL) +
                      static_cast<int64_t>(kvh) * s_vh + c0 * 8;
 
   uint32_t* s_qstat = reinterpret_cast<uint32_t*>(sKV);
@@ -2590,7 +2801,7 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
   }
 
   auto load_kv = [&](const half* base_h, int32_t sb, int32_t sp, int k_base, uint4 (&reg)[KVI]) {
-    if constexpr (IS_BF16) {
+    if constexpr (FLAT_KV) {
       sw_load_kv_flat<BN, RSTEP, KVI>(base_h, sp, k_base, k_hi, r_base, reg);
       return;
     } else {
@@ -2629,18 +2840,27 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
       }
     }
   };
+  uint32_t kv_f_cold = 0u;
   auto store_k = [&](const uint4 (&reg)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sKV[r][c0 ^ sw_swz_row(r)] = reg[t];
+      uint4 v = reg[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_k(v, kv_f_cold, fabsf(scale) > 16.0f);
+      }
+      sKV[r][c0 ^ sw_swz_row(r)] = v;
     }
   };
   auto store_v = [&](const uint4 (&reg)[KVI]) {
 #pragma unroll
     for (int t = 0; t < KVI; ++t) {
       const int r = r_base + t * RSTEP;
-      sKV[r][c0 ^ sw_swz_v(r)] = reg[t];
+      uint4 v = reg[t];
+      if constexpr (INLINE_KV) {
+        v = bf16_u4_to_h8_inline_v(v, kv_f_cold);
+      }
+      sKV[r][c0 ^ sw_swz_v(r)] = v;
     }
   };
 
@@ -2655,8 +2875,17 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
       q_cold |= bf16_row_cold_64t_from_stats(
           s_qstat[t * 8 + (warp & ~1)], s_qstat[t * 8 + (warp | 1)], strict_tiny);
     }
+    if constexpr (FLAT_KV) {
+      q_cold |= bf16_v_ch_has_tiny(
+          __ldg(v_ch_global + (static_cast<int64_t>(req) * Hkv + kvh) * D_U4 + c0));
+    }
     if (__syncthreads_or(q_cold)) {
-      if (tid == 0) atomicExch(q_cold_flag, 1);
+      if (tid == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(req) * gridDim.y + q_tile) * gridDim.x + blockIdx.x;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
       return;
     }
   }
@@ -2831,6 +3060,18 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
     }
   }
 
+  if constexpr (INLINE_KV) {
+    if (bf16_inline_kv_epilogue_cold(kv_f_cold, reinterpret_cast<uint32_t*>(sKV), r_base, c0)) {
+      if (threadIdx.x == 0) {
+        const int64_t cta_id =
+            (static_cast<int64_t>(req) * gridDim.y + q_tile) * gridDim.x + blockIdx.x;
+        tile_cold_flags[cta_id] = 1u;
+        atomicExch(any_cold_flag, 1);
+      }
+      return;
+    }
+  }
+
   const int qh = qh_base + wm;
   const int64_t o_qh_off = static_cast<int64_t>(qh) * s_o1 + wd * 256;
   if (r0_tok < valid_m) {
@@ -2864,26 +3105,24 @@ __global__ void __launch_bounds__(256, 1) sw_gqa4_d512_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Stage-1 Active-Page BF16 -> Contiguous FP16 KV Converter + Per-Row Range Guard:
-//   Converts ONLY active KV pages referenced by (block_table, seqused_k, window)
-//   into a bounded contiguous FP16 workspace using forced 128-bit STG.E.128 stores
-//   (750+ GB/s on V100 HBM2); zero host sync, CUDA-Graph safe.
-//   DIRECT=true writes flat [req, Hkv, max_blocks*page, D] (zero block_table lookup in hot!).
-//   DIRECT=false compacts active pages into [ws_blk, Hkv, page, D] capped at 128 MiB.
+// Stage-1 Active-Page BF16 -> Contiguous Flat FP16 KV Converter + Per-(req, hkv) Range Guard:
+//   Used when num_reqs * max_blocks <= 128 MiB budget; writes flat [req, Hkv, max_blocks*page, D]
+//   with forced 128-bit STG.E.128 stores (750+ GB/s on V100 HBM2); zero host sync, CUDA-Graph safe.
+//   Larger contexts (> 128 MiB) skip Stage-1 and run full-speed INLINE_KV HMMA.884 hot kernels
+//   with zero 128 MiB allocation cliff and zero cross-request coupling.
 // ---------------------------------------------------------------------------
-template <int D, bool DIRECT>
+template <int D>
 __global__ void __launch_bounds__(256, 4) bf16_kv_prepare_paged_fp16_kernel(
     const __nv_bfloat16* __restrict__ k_cache,
     const __nv_bfloat16* __restrict__ v_cache,
     half* __restrict__ k_fp16,
     half* __restrict__ v_fp16,
     const int32_t* __restrict__ block_table,
-    int32_t* __restrict__ ws_block_table,
     const int32_t* __restrict__ cu_seqlens_q,
     const int32_t* __restrict__ seqused_k,
-    int32_t* __restrict__ kv_cold_flag,
-    int32_t* __restrict__ ws_counter,
-    int32_t num_ws_blocks,
+    int32_t* __restrict__ kv_cold_flags,
+    uint32_t* __restrict__ v_ch_global,
+    int32_t* __restrict__ any_cold_flag,
     int32_t s_bt,
     int32_t max_blocks,
     int32_t s_kb, int32_t s_kp, int32_t s_kh,
@@ -2892,7 +3131,8 @@ __global__ void __launch_bounds__(256, 4) bf16_kv_prepare_paged_fp16_kernel(
     int32_t Hkv,
     int32_t window,
     bool strict_tiny_k) {
-  const int req = static_cast<int>(DIRECT ? blockIdx.z : blockIdx.y);
+  const int req = static_cast<int>(blockIdx.z);
+  const int hkv = static_cast<int>(blockIdx.y);
   const int seq_k = __ldg(seqused_k + req);
   const int q_len = __ldg(cu_seqlens_q + req + 1) - __ldg(cu_seqlens_q + req);
   if (seq_k <= 0 || q_len <= 0) return;
@@ -2905,15 +3145,23 @@ __global__ void __launch_bounds__(256, 4) bf16_kv_prepare_paged_fp16_kernel(
   uint4* kf_u4 = reinterpret_cast<uint4*>(k_fp16);
   uint4* vf_u4 = reinterpret_cast<uint4*>(v_fp16);
   const int64_t ws_page_u4 = static_cast<int64_t>(page) * D_U4;
-  const int64_t ws_head_u4 = DIRECT ? (static_cast<int64_t>(max_blocks) * ws_page_u4) : ws_page_u4;
-  const int64_t ws_blk_u4 = static_cast<int64_t>(Hkv) * ws_head_u4;
-  __shared__ int32_t s_ws_blk;
+  const int64_t ws_head_u4 = static_cast<int64_t>(max_blocks) * ws_page_u4;
+  const int64_t ws_req_u4 = static_cast<int64_t>(Hkv) * ws_head_u4;
+  const int64_t head_base_u4 =
+      static_cast<int64_t>(req) * ws_req_u4 + static_cast<int64_t>(hkv) * ws_head_u4;
+  const int64_t rh_idx = static_cast<int64_t>(req) * Hkv + hkv;
+  int32_t* my_kv_cold = kv_cold_flags + rh_idx;
+  uint32_t v_ch_stat0 = 0u, v_ch_stat1 = 0u;
 
-  auto convert_hkv_page = [&](const __nv_bfloat16* k_blk, const __nv_bfloat16* v_blk,
-                              uint4* kfh, uint4* vfh, int blk_start, int hkv) {
-    const __nv_bfloat16* kh = k_blk + static_cast<int64_t>(hkv) * s_kh;
-    const __nv_bfloat16* vh = v_blk + static_cast<int64_t>(hkv) * s_vh;
+  for (int b = k_lo_blk + static_cast<int>(blockIdx.x); b < k_hi_blk; b += static_cast<int>(gridDim.x)) {
+    const int32_t phys_blk = __ldg(block_table + static_cast<int64_t>(req) * s_bt + b);
+    const int blk_start = b * page;
+    const __nv_bfloat16* kh = k_cache + static_cast<int64_t>(phys_blk) * s_kb + static_cast<int64_t>(hkv) * s_kh;
+    const __nv_bfloat16* vh = v_cache + static_cast<int64_t>(phys_blk) * s_vb + static_cast<int64_t>(hkv) * s_vh;
+    uint4* kfh = kf_u4 + head_base_u4 + static_cast<int64_t>(b) * ws_page_u4;
+    uint4* vfh = vf_u4 + head_base_u4 + static_cast<int64_t>(b) * ws_page_u4;
     const bool full_blk = (blk_start >= k_lo_raw) && (blk_start + page <= seq_k);
+
     if constexpr (D == 128) {
       const int c0 = lane & 15;
       const int num_w = (page + 1) >> 1;
@@ -2927,15 +3175,19 @@ __global__ void __launch_bounds__(256, 4) bf16_kv_prepare_paged_fp16_kernel(
             active = true;
             const uint4 kv = bf16_ldg_cs_u4(reinterpret_cast<const uint4*>(kh + static_cast<int64_t>(tok) * s_kp + c0 * 8));
             const uint4 vv = bf16_ldg_cs_u4(reinterpret_cast<const uint4*>(vh + static_cast<int64_t>(tok) * s_vp + c0 * 8));
-            bf16_stg_u4(kfh + dst_off, bf16_u4_to_h8_track(kv, fk));
-            bf16_stg_u4(vfh + dst_off, bf16_u4_to_h8_track<kBf16VHiAdd>(vv, fv));
+            const uint4 kh8 = bf16_u4_to_h8_track(kv, fk);
+            const uint4 vh8 = bf16_u4_to_h8_track<kBf16VHiAdd>(vv, fv);
+            bf16_stg_u4(kfh + dst_off, kh8);
+            bf16_stg_u4(vfh + dst_off, vh8);
+            bf16_v_ch_update_u4(vv, vh8, v_ch_stat0);
           } else {
             bf16_stg_u4(kfh + dst_off, make_uint4(0, 0, 0, 0));
             bf16_stg_u4(vfh + dst_off, make_uint4(0, 0, 0, 0));
           }
         }
         if (bf16_kv_row_cold_16t(fk, fv, lane, strict_tiny_k) && active && c0 == 0) {
-          atomicExch(kv_cold_flag, 1);
+          atomicExch(my_kv_cold, 1);
+          atomicExch(any_cold_flag, 1);
         }
       }
     } else {
@@ -2951,11 +3203,15 @@ __global__ void __launch_bounds__(256, 4) bf16_kv_prepare_paged_fp16_kernel(
             const int c = lane + u * 32;
             const uint4 kv = bf16_ldg_cs_u4(reinterpret_cast<const uint4*>(kr + c * 8));
             const uint4 vv = bf16_ldg_cs_u4(reinterpret_cast<const uint4*>(vr + c * 8));
-            bf16_stg_u4(kfh + dst_base + c, bf16_u4_to_h8_track(kv, fk));
-            bf16_stg_u4(vfh + dst_base + c, bf16_u4_to_h8_track<kBf16VHiAdd>(vv, fv));
+            const uint4 kh8 = bf16_u4_to_h8_track(kv, fk);
+            const uint4 vh8 = bf16_u4_to_h8_track<kBf16VHiAdd>(vv, fv);
+            bf16_stg_u4(kfh + dst_base + c, kh8);
+            bf16_stg_u4(vfh + dst_base + c, vh8);
+            bf16_v_ch_update_u4(vv, vh8, (u == 0) ? v_ch_stat0 : v_ch_stat1);
           }
           if (bf16_kv_row_cold_32t(fk, fv, strict_tiny_k) && lane == 0) {
-            atomicExch(kv_cold_flag, 1);
+            atomicExch(my_kv_cold, 1);
+            atomicExch(any_cold_flag, 1);
           }
         } else {
 #pragma unroll
@@ -2967,51 +3223,35 @@ __global__ void __launch_bounds__(256, 4) bf16_kv_prepare_paged_fp16_kernel(
         }
       }
     }
-  };
+  }
 
-  for (int b = k_lo_blk + static_cast<int>(blockIdx.x); b < k_hi_blk; b += static_cast<int>(gridDim.x)) {
-    const int32_t phys_blk = __ldg(block_table + static_cast<int64_t>(req) * s_bt + b);
-    const int blk_start = b * page;
-    const __nv_bfloat16* k_blk = k_cache + static_cast<int64_t>(phys_blk) * s_kb;
-    const __nv_bfloat16* v_blk = v_cache + static_cast<int64_t>(phys_blk) * s_vb;
-    if constexpr (DIRECT) {
-      const int hkv = static_cast<int>(blockIdx.y);
-      const int64_t dst_off = static_cast<int64_t>(req) * ws_blk_u4 +
-                              static_cast<int64_t>(hkv) * ws_head_u4 +
-                              static_cast<int64_t>(b) * ws_page_u4;
-      convert_hkv_page(k_blk, v_blk, kf_u4 + dst_off, vf_u4 + dst_off, blk_start, hkv);
-    } else {
-      if (tid == 0) s_ws_blk = atomicAdd(ws_counter, 1);
-      __syncthreads();
-      const int32_t ws_blk = s_ws_blk;
-      if (ws_blk >= num_ws_blocks) {
-        if (tid == 0) atomicExch(kv_cold_flag, 1);
-        return;
-      }
-      if (tid == 0) {
-        ws_block_table[static_cast<int64_t>(req) * max_blocks + b] = ws_blk;
-      }
-      uint4* kf_blk = kf_u4 + static_cast<int64_t>(ws_blk) * ws_blk_u4;
-      uint4* vf_blk = vf_u4 + static_cast<int64_t>(ws_blk) * ws_blk_u4;
-      for (int hkv = 0; hkv < Hkv; ++hkv) {
-        convert_hkv_page(k_blk, v_blk,
-                         kf_blk + static_cast<int64_t>(hkv) * ws_page_u4,
-                         vf_blk + static_cast<int64_t>(hkv) * ws_page_u4,
-                         blk_start, hkv);
-      }
-      __syncthreads();
-    }
+  __shared__ uint32_t s_vch[D_U4];
+  if (tid < D_U4) s_vch[tid] = 0u;
+  __syncthreads();
+  if constexpr (D == 128) {
+    if (v_ch_stat0 != 0u) atomicOr(&s_vch[lane & 15], v_ch_stat0);
+  } else if constexpr (D == 256) {
+    if (v_ch_stat0 != 0u) atomicOr(&s_vch[lane], v_ch_stat0);
+  } else {
+    if (v_ch_stat0 != 0u) atomicOr(&s_vch[lane], v_ch_stat0);
+    if (v_ch_stat1 != 0u) atomicOr(&s_vch[lane + 32], v_ch_stat1);
+  }
+  __syncthreads();
+  if (tid < D_U4 && s_vch[tid] != 0u) {
+    atomicOr(v_ch_global + rh_idx * D_U4 + tid, s_vch[tid]);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Unified Guarded 0.01% Exact Per-Row Cold Fallback for sw_prefill_bf16 (D in {128, 256, 512}):
-//   Persistent 1-wave (<= 80 CTAs): exits immediately in ~1.5 us when hot.
-//   Uses strict per-row int16 scaling (sE_Q[BM], sE_KV[BN]) + non-finite V tile FP32 isolation
-//   to eliminate cross-row outlier zeroing (1e15 + 1.0) and masked NaN/+-Inf poisoning!
+// Guarded Pure-FP32 Exact Cold Fallback for sw_prefill_bf16 (D in {128, 256, 512}):
+//   - Persistent 1-wave (<= 80 CTAs, 0 bytes SMEM, 0/0 spills): exits in ~1.5 us when hot.
+//   - Recomputes ONLY cold CTAs (tile_cold_flags[cta_id] != 0 or kv_cold_flags[req, kvh] != 0),
+//     leaving all hot requests/heads/tiles 100% untouched (zero batch coupling).
+//   - 1 warp (32 lanes) per query row, exact lossless BF16->FP32 QK/softmax/PV with normalized
+//     online updates matching decode_attn_bf16 (immune to 1e15+1.0 flushing and V=1e37 overflow).
 // ---------------------------------------------------------------------------
 template <int D>
-__global__ void __launch_bounds__(128, D == 512 ? 1 : 2) sw_prefill_bf16_cold_kernel(
+__global__ void __launch_bounds__(128, 4) sw_prefill_bf16_cold_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k_cache,
     const __nv_bfloat16* __restrict__ v_cache,
@@ -3029,395 +3269,152 @@ __global__ void __launch_bounds__(128, D == 512 ? 1 : 2) sw_prefill_bf16_cold_ke
     int32_t page,
     int32_t window,
     int32_t gq,
-    int32_t Hq,
-    int32_t tiles_cold,
+    int32_t Hkv,
+    int32_t hot_bm_tok,
+    int32_t hot_hq_per_cta,
+    int32_t hot_grid_x,
+    int32_t hot_grid_y,
     int32_t num_reqs,
-    const int32_t* __restrict__ kv_cold_flag,
-    const int32_t* __restrict__ q_cold_flag) {
-  if ((__ldg(kv_cold_flag) | __ldg(q_cold_flag)) == 0) return;
+    const int32_t* __restrict__ kv_cold_flags,
+    const uint8_t* __restrict__ tile_cold_flags,
+    const int32_t* __restrict__ any_cold_flag) {
+  if (__ldg(any_cold_flag) == 0) return;
 
-  constexpr int D_U4 = D / 8;
-  constexpr int WD_CNT = (D == 512) ? 2 : 1;
-  constexpr int BM = (D == 512) ? 32 : 64;
-  constexpr int BN = (D == 128) ? 32 : 16;
-  constexpr int N_TILES = BN / 16;
-  constexpr int D_TILES = (D == 128) ? 8 : 16;
-  constexpr int RSTEP = 128 / D_U4;  // 8, 4, or 2
-  constexpr int QI = BM / RSTEP;
-  constexpr int KVI = BN / RSTEP;
-
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int wm = (WD_CNT == 2) ? (warp >> 1) : warp;
-  const int wd = (WD_CNT == 2) ? (warp & 1) : 0;
-  const int r_base = tid / D_U4;
-  const int c0 = tid & (D_U4 - 1);
-
-  extern __shared__ uint4 smem_u4[];
-  uint4 (*sQ)[D_U4] = reinterpret_cast<uint4 (*)[D_U4]>(smem_u4);
-  uint4 (*sKV)[D_U4] = sQ + BM;
-  float (*sS)[BM][BN] = reinterpret_cast<float (*)[BM][BN]>(sKV);
-  int16_t* sE_Q = reinterpret_cast<int16_t*>(sKV + BN);
-  int16_t* sE_KV = sE_Q + BM;
-  uint32_t* s_red = reinterpret_cast<uint32_t*>(sE_KV + BN);
-
-  const int a_r = (lane & 3) | ((lane & 16) >> 2) | ((lane & 4) << 1);
-  const int b_r = (lane & 3) | ((lane & 16) >> 2) | (lane & 8);
-  const int swz_a = sw_swz_row(a_r), swz_b = sw_swz_row(b_r);
-  const int r0 = wm * 16 + (((lane & 4) << 1) | ((lane & 16) >> 2) | (lane & 1));
-  const int c_base = (lane & 8) | (lane & 2);
-  const int d_u4_off = wd * 32;
-  const uint4* q_ptr = &sQ[wm * 16 + a_r][0];
-  const int vk_off = lane & 3, vc_u4_bit = (lane & 8) >> 3, vc_half_off = (lane & 16) >> 4;
-  const uint2* v_base_zbc = reinterpret_cast<const uint2*>(&sKV[vk_off][d_u4_off]) + vc_half_off;
-
+  constexpr int EPT = D / 32;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
   const bool has_sc = (softcap > 0.0f);
-  const float scale_log2 = scale * SW_LOG2E;
-  const float scale_inv_sc = has_sc ? (scale / softcap) : 0.0f;
-  const float softcap_log2 = has_sc ? (softcap * SW_LOG2E) : 0.0f;
+  const float inv_sc = has_sc ? (1.0f / softcap) : 0.0f;
 
-  const int64_t ht = static_cast<int64_t>(Hq) * tiles_cold;
-  const int64_t total_ctas = ht * num_reqs;
-  for (int64_t cta = static_cast<int64_t>(blockIdx.x); cta < total_ctas;
-       cta += static_cast<int64_t>(gridDim.x)) {
-    const int req = static_cast<int>(cta / ht);
-    const int64_t rem = cta - static_cast<int64_t>(req) * ht;
-    const int q_tile = (tiles_cold - 1) - static_cast<int>(rem / Hq);
-    const int qh = static_cast<int>(rem % Hq);
+  const int rows_per_cta = hot_bm_tok * hot_hq_per_cta;
+  const int sub_groups = (rows_per_cta + 3) >> 2;
+  const int64_t total_hot_ctas =
+      static_cast<int64_t>(num_reqs) * hot_grid_y * hot_grid_x;
+  const int64_t total_work = total_hot_ctas * sub_groups;
+
+  for (int64_t work = static_cast<int64_t>(blockIdx.x); work < total_work;
+       work += static_cast<int64_t>(gridDim.x)) {
+    const int64_t cta_id = work / sub_groups;
+    const int sub_g = static_cast<int>(work - cta_id * sub_groups);
+    const int bx = static_cast<int>(cta_id % hot_grid_x);
+    const int64_t tmp = cta_id / hot_grid_x;
+    const int q_tile = static_cast<int>(tmp % hot_grid_y);
+    const int req = static_cast<int>(tmp / hot_grid_y);
+    const int qh_base = bx * hot_hq_per_cta;
+    const int kvh = qh_base / gq;
+
+    const bool is_cold =
+        (tile_cold_flags[cta_id] != 0u) ||
+        (kv_cold_flags != nullptr &&
+         __ldg(kv_cold_flags + static_cast<int64_t>(req) * Hkv + kvh) != 0);
+    if (!is_cold) continue;
+
+    const int local_row = sub_g * 4 + warp;
+    if (local_row >= rows_per_cta) continue;
+    const int h_loc = local_row / hot_bm_tok;
+    const int r_loc = local_row - h_loc * hot_bm_tok;
+    const int qh = qh_base + h_loc;
 
     const int q_start = __ldg(cu_seqlens_q + req);
     const int M = __ldg(cu_seqlens_q + req + 1) - q_start;
-    const int q_tile_off = q_tile * BM;
-    if (q_tile_off >= M) continue;
+    const int q_idx = q_tile * hot_bm_tok + r_loc;
+    if (q_idx >= M) continue;
 
     const int L = __ldg(seqused_k + req);
-    const int valid_m = min(BM, M - q_tile_off);
-    if (L <= 0) {
-      const int64_t o_qh_off = static_cast<int64_t>(qh) * s_o1;
-      for (int idx = threadIdx.x; idx < valid_m * (D / 2); idx += 128) {
-        const int r = idx / (D / 2);
-        const int c2 = (idx - r * (D / 2)) * 2;
-        *reinterpret_cast<uint32_t*>(
-            out + static_cast<int64_t>(q_start + q_tile_off + r) * s_o0 + o_qh_off + c2) = 0u;
+    const int q_pos = (L - M) + q_idx;
+    const int k_begin = (window > 0) ? max(0, q_pos - window + 1) : 0;
+    const int k_end = (L > 0) ? min(L, q_pos + 1) : 0;
+
+    float o[EPT];
+#pragma unroll
+    for (int i = 0; i < EPT; ++i) o[i] = 0.0f;
+    bool score_nan = false;
+
+    if (k_begin < k_end) {
+      const __nv_bfloat16* q_row =
+          q + static_cast<int64_t>(q_start + q_idx) * s_q0 + static_cast<int64_t>(qh) * s_q1;
+      float q_f[EPT];
+      uint32_t q_max_u = 0u;
+      bool q_nf = false;
+      bf16_cold_load_f32_and_scan<D>(q_row, lane, q_f, q_max_u, q_nf);
+      const bool q_zero = (q_max_u == 0u);
+      const int eq = q_zero ? 0 : frexp_exp_pos_finite(bf16_to_f32_fast(static_cast<uint16_t>(q_max_u)));
+
+      const int32_t* bt_row = block_table + static_cast<int64_t>(req) * s_bt;
+      const __nv_bfloat16* kc_h = k_cache + static_cast<int64_t>(kvh) * s_kh;
+      const __nv_bfloat16* vc_h = v_cache + static_cast<int64_t>(kvh) * s_vh;
+
+      float m = -INFINITY;
+      float l = 0.0f;
+      int pb = k_begin / page;
+      int off = k_begin - pb * page;
+      int blk = __ldg(bt_row + pb);
+      for (int k = k_begin; k < k_end; ++k) {
+        const __nv_bfloat16* k_row =
+            kc_h + static_cast<int64_t>(blk) * s_kb + static_cast<int64_t>(off) * s_kp;
+        const __nv_bfloat16* v_row =
+            vc_h + static_cast<int64_t>(blk) * s_vb + static_cast<int64_t>(off) * s_vp;
+        float k_f[EPT];
+        uint32_t k_max_u = 0u;
+        bool k_nf = false;
+        bf16_cold_load_f32_and_scan<D>(k_row, lane, k_f, k_max_u, k_nf);
+        const bool k_zero = (k_max_u == 0u);
+        const int ek = k_zero ? 0 : frexp_exp_pos_finite(bf16_to_f32_fast(static_cast<uint16_t>(k_max_u)));
+        float sv = bf16_cold_score_f32<D>(q_f, eq, q_zero, q_nf, k_f, ek, k_zero, k_nf, scale);
+        if (has_sc) sv = softcap * tanhf(sv * inv_sc);
+        bf16_cold_softmax_pv_step<D>(sv, v_row, lane, m, l, o, score_nan);
+        if (score_nan) break;
+        ++off;
+        if (off == page && k + 1 < k_end) {
+          off = 0;
+          ++pb;
+          blk = __ldg(bt_row + pb);
+        }
       }
-      continue;
     }
 
-    const int q_abs_0 = (L - M) + q_tile_off;
-    const int k_lo = (window > 0) ? max(0, q_abs_0 - window + 1) : 0;
-    const int k_hi = min(L, q_abs_0 + valid_m);
-    const int kvh = qh / gq;
-
-    const int32_t* bt_row = block_table + static_cast<int64_t>(req) * s_bt;
-    const __nv_bfloat16* kc_h = k_cache + static_cast<int64_t>(kvh) * s_kh + c0 * 8;
-    const __nv_bfloat16* vc_h = v_cache + static_cast<int64_t>(kvh) * s_vh + c0 * 8;
-
-    auto load_q_u4 = [&](int r) -> uint4 {
-      if (r < valid_m) {
-        return __ldg(reinterpret_cast<const uint4*>(
-            q + static_cast<int64_t>(q_start + q_tile_off + r) * s_q0 +
-            static_cast<int64_t>(qh) * s_q1 + c0 * 8));
-      }
-      return make_uint4(0, 0, 0, 0);
-    };
-    if constexpr (D == 512) {
-#pragma unroll 1
-      for (int t = 0; t < QI; ++t) {
-        const uint32_t p = bf16_cold_scan_row_32t(load_q_u4(r_base + t * RSTEP));
-        if (lane == 0) s_red[t * 4 + warp] = p;
-      }
-      __syncthreads();
-#pragma unroll 1
-      for (int t = 0; t < QI; ++t) {
-        const int r = r_base + t * RSTEP;
-        const uint32_t p = bf16_combine_max_nf(
-            s_red[t * 4 + (warp & ~1)], s_red[t * 4 + (warp | 1)]);
-        const int16_t e = bf16_packed_to_row_exp(p, kBf16AttnTargetExp);
-        if (c0 == 0) sE_Q[r] = e;
-        sQ[r][c0 ^ sw_swz_row(r)] = bf16_cold_scale_u4(load_q_u4(r), e);
-      }
-    } else {
-#pragma unroll 1
-      for (int t = 0; t < QI; ++t) {
-        const int r = r_base + t * RSTEP;
-        const uint4 qv = load_q_u4(r);
-        const uint32_t p = (D == 128) ? bf16_cold_scan_row_16t(qv) : bf16_cold_scan_row_32t(qv);
-        const int16_t e = bf16_packed_to_row_exp(p, kBf16AttnTargetExp);
-        if (c0 == 0) sE_Q[r] = e;
-        sQ[r][c0 ^ sw_swz_row(r)] = bf16_cold_scale_u4(qv, e);
-      }
-    }
-    __syncthreads();
-    const int16_t eq0 = sE_Q[r0];
-    const int16_t eq1 = sE_Q[r0 + 2];
-
-    auto load_kv_elem = [&](const __nv_bfloat16* base_h, int32_t sb, int32_t sp, int k_base, int t) -> uint4 {
-      const int j = k_base + r_base + t * RSTEP;
-      if (j < k_hi) {
-        const int pb = j / page;
-        const int off = j - pb * page;
-        const int blk = __ldg(bt_row + pb);
-        return __ldg(reinterpret_cast<const uint4*>(
-            base_h + static_cast<int64_t>(blk) * sb + static_cast<int64_t>(off) * sp));
-      }
-      return make_uint4(0, 0, 0, 0);
-    };
-    auto cold_load_k = [&](int k_base) {
-      if constexpr (D == 512) {
-#pragma unroll 1
-        for (int t = 0; t < KVI; ++t) {
-          const uint32_t p = bf16_cold_scan_row_32t(load_kv_elem(kc_h, s_kb, s_kp, k_base, t));
-          if (lane == 0) s_red[t * 4 + warp] = p;
-        }
-        __syncthreads();
-#pragma unroll 1
-        for (int t = 0; t < KVI; ++t) {
-          const int r = r_base + t * RSTEP;
-          const uint32_t p = bf16_combine_max_nf(
-              s_red[t * 4 + (warp & ~1)], s_red[t * 4 + (warp | 1)]);
-          const int16_t e = bf16_packed_to_row_exp(p, kBf16AttnTargetExp);
-          if (c0 == 0) sE_KV[r] = e;
-          sKV[r][c0 ^ sw_swz_row(r)] = bf16_cold_scale_u4(load_kv_elem(kc_h, s_kb, s_kp, k_base, t), e);
-        }
-      } else {
-#pragma unroll 1
-        for (int t = 0; t < KVI; ++t) {
-          const int r = r_base + t * RSTEP;
-          const uint4 kv = load_kv_elem(kc_h, s_kb, s_kp, k_base, t);
-          const uint32_t p = (D == 128) ? bf16_cold_scan_row_16t(kv) : bf16_cold_scan_row_32t(kv);
-          const int16_t e = bf16_packed_to_row_exp(p, kBf16AttnTargetExp);
-          if (c0 == 0) sE_KV[r] = e;
-          sKV[r][c0 ^ sw_swz_row(r)] = bf16_cold_scale_u4(kv, e);
-        }
-      }
-      __syncthreads();
-    };
-    auto cold_load_v = [&](int k_base) -> int {
-      uint32_t local_nf = 0u;
-      if constexpr (D == 512) {
-#pragma unroll 1
-        for (int t = 0; t < KVI; ++t) {
-          const uint32_t p = bf16_cold_scan_row_32t(load_kv_elem(vc_h, s_vb, s_vp, k_base, t));
-          if (lane == 0) s_red[t * 4 + warp] = p;
-        }
-        __syncthreads();
-#pragma unroll 1
-        for (int t = 0; t < KVI; ++t) {
-          const int r = r_base + t * RSTEP;
-          const uint32_t p = bf16_combine_max_nf(
-              s_red[t * 4 + (warp & ~1)], s_red[t * 4 + (warp | 1)]);
-          local_nf |= (p >> 16);
-          if (c0 == 0) sE_KV[r] = bf16_packed_to_row_exp(p, kBf16AttnTargetExp);
-        }
-      } else {
-#pragma unroll 1
-        for (int t = 0; t < KVI; ++t) {
-          const int r = r_base + t * RSTEP;
-          const uint4 vv = load_kv_elem(vc_h, s_vb, s_vp, k_base, t);
-          const uint32_t p = (D == 128) ? bf16_cold_scan_row_16t(vv) : bf16_cold_scan_row_32t(vv);
-          local_nf |= (p >> 16);
-          if (c0 == 0) sE_KV[r] = bf16_packed_to_row_exp(p, kBf16AttnTargetExp);
-        }
-      }
-      const int v_has_nf = __syncthreads_or(local_nf != 0u);
-      if (v_has_nf == 0) {
-#pragma unroll 1
-        for (int t = 0; t < KVI; ++t) {
-          const int r = r_base + t * RSTEP;
-          const uint4 vv = load_kv_elem(vc_h, s_vb, s_vp, k_base, t);
-          sKV[r][c0 ^ sw_swz_v(r)] = bf16_cold_scale_u4(vv, sE_KV[r]);
-        }
-      } else {
-#pragma unroll 1
-        for (int t = 0; t < KVI; ++t) {
-          const int r = r_base + t * RSTEP;
-          sKV[r][c0] = load_kv_elem(vc_h, s_vb, s_vp, k_base, t);
-        }
-      }
-      __syncthreads();
-      return v_has_nf;
-    };
-
-    float o_acc[D_TILES][8];
-#pragma unroll
-    for (int d = 0; d < D_TILES; ++d)
-#pragma unroll
-      for (int e = 0; e < 8; ++e) o_acc[d][e] = 0.0f;
-    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
-    int eo0 = volta_bf16::core::kNegInfExp, eo1 = volta_bf16::core::kNegInfExp;
-
-    for (int k0 = k_lo; k0 < k_hi; k0 += BN) {
-      cold_load_k(k0);
-      float s_acc[N_TILES][8];
-#pragma unroll
-      for (int j = 0; j < N_TILES; ++j)
-#pragma unroll
-        for (int e = 0; e < 8; ++e) s_acc[j][e] = 0.0f;
-
-      constexpr int KS_ITERS = (D == 128) ? 16 : 32;
-#pragma unroll 1
-      for (int ks = 0; ks < KS_ITERS; ++ks) {
-        const int kc_col = d_u4_off + ks;
-        const uint4 qa = q_ptr[kc_col ^ swz_a];
-#pragma unroll
-        for (int j = 0; j < N_TILES; ++j) {
-          const uint4 kb = sKV[j * 16 + b_r][kc_col ^ swz_b];
-          sw_mma_rc(s_acc[j], qa.x, qa.y, kb.x, kb.y);
-          sw_mma_rc(s_acc[j], qa.z, qa.w, kb.z, kb.w);
-        }
-      }
-      if constexpr (WD_CNT == 2) {
-        __syncthreads();
-#pragma unroll
-        for (int j = 0; j < N_TILES; ++j) {
-          const int cc = j * 16 + c_base;
-          sS[wd][r0][cc]         = s_acc[j][0]; sS[wd][r0][cc + 1]     = s_acc[j][1];
-          sS[wd][r0 + 2][cc]     = s_acc[j][2]; sS[wd][r0 + 2][cc + 1] = s_acc[j][3];
-          sS[wd][r0][cc + 4]     = s_acc[j][4]; sS[wd][r0][cc + 5]     = s_acc[j][5];
-          sS[wd][r0 + 2][cc + 4] = s_acc[j][6]; sS[wd][r0 + 2][cc + 5] = s_acc[j][7];
-        }
-        __syncthreads();
-#pragma unroll
-        for (int j = 0; j < N_TILES; ++j) {
-          const int cc = j * 16 + c_base;
-          s_acc[j][0] = sS[0][r0][cc]         + sS[1][r0][cc];
-          s_acc[j][1] = sS[0][r0][cc + 1]     + sS[1][r0][cc + 1];
-          s_acc[j][2] = sS[0][r0 + 2][cc]     + sS[1][r0 + 2][cc];
-          s_acc[j][3] = sS[0][r0 + 2][cc + 1] + sS[1][r0 + 2][cc + 1];
-          s_acc[j][4] = sS[0][r0][cc + 4]     + sS[1][r0][cc + 4];
-          s_acc[j][5] = sS[0][r0][cc + 5]     + sS[1][r0][cc + 5];
-          s_acc[j][6] = sS[0][r0 + 2][cc + 4] + sS[1][r0 + 2][cc + 4];
-          s_acc[j][7] = sS[0][r0 + 2][cc + 5] + sS[1][r0 + 2][cc + 5];
-        }
-      }
-      bf16_rescale_s_tile_cold<N_TILES>(s_acc, eq0, eq1, sE_KV, c_base);
-      __syncthreads();
-      const int v_has_nf = cold_load_v(k0);
-
-      float lmax0 = -INFINITY, lmax1 = -INFINITY;
-      const bool v_r0 = (r0 < valid_m), v_r1 = (r0 + 2 < valid_m);
-      const int q_pos0 = q_abs_0 + r0, q_pos1 = q_pos0 + 2;
-      const int k_min0 = (window > 0) ? (q_pos0 - window + 1) : 0;
-      const int k_min1 = (window > 0) ? (q_pos1 - window + 1) : 0;
-#pragma unroll
-      for (int j = 0; j < N_TILES; ++j) {
-        const int kc0 = k0 + j * 16 + c_base;
-        const int cols[4] = {kc0, kc0 + 1, kc0 + 4, kc0 + 5};
-        const int i0[4] = {0, 1, 4, 5}, i1[4] = {2, 3, 6, 7};
-#pragma unroll
-        for (int t = 0; t < 4; ++t) {
-          const int kp = cols[t];
-          if (v_r0 && kp < k_hi && kp <= q_pos0 && kp >= k_min0) {
-            const float v = has_sc ? (softcap_log2 * tanhf(s_acc[j][i0[t]] * scale_inv_sc)) : s_acc[j][i0[t]];
-            s_acc[j][i0[t]] = v;
-            lmax0 = fmaxf(lmax0, v);
-          } else {
-            s_acc[j][i0[t]] = -INFINITY;
-          }
-          if (v_r1 && kp < k_hi && kp <= q_pos1 && kp >= k_min1) {
-            const float v = has_sc ? (softcap_log2 * tanhf(s_acc[j][i1[t]] * scale_inv_sc)) : s_acc[j][i1[t]];
-            s_acc[j][i1[t]] = v;
-            lmax1 = fmaxf(lmax1, v);
-          } else {
-            s_acc[j][i1[t]] = -INFINITY;
-          }
-        }
-      }
-      lmax0 = fmaxf(lmax0, __shfl_xor_sync(0xffffffffu, lmax0, 2));
-      lmax0 = fmaxf(lmax0, __shfl_xor_sync(0xffffffffu, lmax0, 8));
-      lmax1 = fmaxf(lmax1, __shfl_xor_sync(0xffffffffu, lmax1, 2));
-      lmax1 = fmaxf(lmax1, __shfl_xor_sync(0xffffffffu, lmax1, 8));
-
-      const float m0_new = fmaxf(m0, lmax0), m1_new = fmaxf(m1, lmax1);
-      float md0 = 0.0f, md1 = 0.0f;
-      if (m0_new != m0) {
-        float a0 = 0.0f;
-        if (m0_new > -INFINITY && m0 > -INFINITY) {
-          md0 = has_sc ? (m0 - m0_new) : ((m0 - m0_new) * scale_log2);
-          a0 = sw_exp2f(md0);
-        }
-        m0 = m0_new; l0 *= a0;
-      }
-      if (m1_new != m1) {
-        float a1 = 0.0f;
-        if (m1_new > -INFINITY && m1 > -INFINITY) {
-          md1 = has_sc ? (m1 - m1_new) : ((m1 - m1_new) * scale_log2);
-          a1 = sw_exp2f(md1);
-        }
-        m1 = m1_new; l1 *= a1;
-      }
-
-      const bool m0_ok = (m0 != -INFINITY), m1_ok = (m1 != -INFINITY);
-      auto exp_c = [&](float v, float m_cur) -> float {
-        return sw_exp2f(has_sc ? (v - m_cur) : ((v - m_cur) * scale_log2));
-      };
-      float lsum0 = 0.0f, lsum1 = 0.0f;
-#pragma unroll
-      for (int j = 0; j < N_TILES; ++j) {
-        auto ok0 = [&](float v) { return (m0_ok && v != -INFINITY) || isnan(v); };
-        auto ok1 = [&](float v) { return (m1_ok && v != -INFINITY) || isnan(v); };
-        s_acc[j][0] = ok0(s_acc[j][0]) ? exp_c(s_acc[j][0], m0) : 0.0f;
-        s_acc[j][1] = ok0(s_acc[j][1]) ? exp_c(s_acc[j][1], m0) : 0.0f;
-        s_acc[j][4] = ok0(s_acc[j][4]) ? exp_c(s_acc[j][4], m0) : 0.0f;
-        s_acc[j][5] = ok0(s_acc[j][5]) ? exp_c(s_acc[j][5], m0) : 0.0f;
-        s_acc[j][2] = ok1(s_acc[j][2]) ? exp_c(s_acc[j][2], m1) : 0.0f;
-        s_acc[j][3] = ok1(s_acc[j][3]) ? exp_c(s_acc[j][3], m1) : 0.0f;
-        s_acc[j][6] = ok1(s_acc[j][6]) ? exp_c(s_acc[j][6], m1) : 0.0f;
-        s_acc[j][7] = ok1(s_acc[j][7]) ? exp_c(s_acc[j][7], m1) : 0.0f;
-        lsum0 += (s_acc[j][0] + s_acc[j][1]) + (s_acc[j][4] + s_acc[j][5]);
-        lsum1 += (s_acc[j][2] + s_acc[j][3]) + (s_acc[j][6] + s_acc[j][7]);
-      }
-      lsum0 += __shfl_xor_sync(0xffffffffu, lsum0, 2); lsum0 += __shfl_xor_sync(0xffffffffu, lsum0, 8);
-      lsum1 += __shfl_xor_sync(0xffffffffu, lsum1, 2); lsum1 += __shfl_xor_sync(0xffffffffu, lsum1, 8);
-      l0 += lsum0; l1 += lsum1;
-
-      if (v_has_nf == 0) {
-        bf16_cold_pv_rescale_and_pack_p<N_TILES, D_TILES>(
-            s_acc, o_acc, sE_KV, c_base, lane, md0, md1, eo0, eo1, k0 == k_lo);
-#pragma unroll
-        for (int j = 0; j < N_TILES; ++j)
-#pragma unroll
-          for (int k4 = 0; k4 < 4; ++k4) {
-            const uint32_t a_x = __float_as_uint(s_acc[j][k4 * 2]);
-            const uint32_t a_y = __float_as_uint(s_acc[j][k4 * 2 + 1]);
-            const int row_u2 = (j * 16 + k4 * 4) * (D_U4 * 2);
-#pragma unroll
-            for (int d = 0; d < D_TILES; ++d) {
-              const int u4_col = ((d << 1) ^ (vk_off << 1)) | vc_u4_bit;
-              const uint2 vv = v_base_zbc[row_u2 + u4_col * 2];
-              sw_mma_rr(o_acc[d], a_x, a_y, vv.x, vv.y);
-            }
-          }
-      } else {
-        bf16_cold_pv_nonfinite<N_TILES, D_TILES, D>(
-            s_acc, o_acc, reinterpret_cast<const __nv_bfloat16*>(sKV),
-            sE_KV, wd * 256, c_base, lane, md0, md1, eo0, eo1, k0 == k_lo);
-      }
-      __syncthreads();
-    }
-
-    const int64_t o_qh_off = static_cast<int64_t>(qh) * s_o1 + wd * 256;
-    if (r0 < valid_m) {
-      bf16_store_o_row_cold<D_TILES, false>(
-          out + static_cast<int64_t>(q_start + q_tile_off + r0) * s_o0 + o_qh_off, o_acc, l0, eo0, c_base);
-    }
-    if (r0 + 2 < valid_m) {
-      bf16_store_o_row_cold<D_TILES, true>(
-          out + static_cast<int64_t>(q_start + q_tile_off + r0 + 2) * s_o0 + o_qh_off, o_acc, l1, eo1, c_base);
-    }
-    __syncthreads();
+    __nv_bfloat16* o_row =
+        out + static_cast<int64_t>(q_start + q_idx) * s_o0 + static_cast<int64_t>(qh) * s_o1;
+    bf16_cold_store_o_f32<D>(o_row, lane, o, score_nan);
   }
 }
 
 namespace {
 
 // Exact Volta SMEM occupancy budgets (identical for FP16 & BF16 — ZERO extra SMEM for BF16!):
-constexpr int kSwD128_1M_SMEM  = 32768;  // 32 KiB -> 3 CTAs/SM
-constexpr int kSwD128_2M_SMEM  = 49152;  // 48 KiB -> 2 CTAs/SM
-constexpr int kSwD256_SMEM     = 49152;  // 48 KiB -> 2 CTAs/SM
-constexpr int kSwD512_SMEM     = 98304;  // 96 KiB -> 1 CTA/SM
-constexpr int kSwColdD128_SMEM = 25088;  // sQ+sKV+sE_Q+sE_KV -> 3 CTAs/SM
-constexpr int kSwColdD256_SMEM = 41472;  // BM=64 BN=16 + sE -> 2 CTAs/SM
-constexpr int kSwColdD512_SMEM = 49664;  // BM=32 BN=16 + sE + s_red -> 1 CTA/SM
+constexpr int kSwD128_1M_SMEM = 32768;  // 32 KiB -> 3 CTAs/SM
+constexpr int kSwD128_2M_SMEM = 49152;  // 48 KiB -> 2 CTAs/SM
+constexpr int kSwD256_SMEM    = 49152;  // 48 KiB -> 2 CTAs/SM
+constexpr int kSwD512_SMEM    = 98304;  // 96 KiB -> 1 CTA/SM
+
+inline bool sw_tensors_overlap(const at::Tensor& a, const at::Tensor& b) {
+  if (a.numel() == 0 || b.numel() == 0) return false;
+  auto byte_span = [](const at::Tensor& t) -> std::pair<uintptr_t, uintptr_t> {
+    const uint64_t es = static_cast<uint64_t>(t.element_size());
+    uint64_t neg_span = 0;
+    uint64_t pos_span = 0;
+    for (int64_t i = 0; i < t.dim(); ++i) {
+      const int64_t sz = t.size(i);
+      const int64_t st = t.stride(i);
+      if (sz > 1) {
+        if (st >= 0) {
+          pos_span += static_cast<uint64_t>(sz - 1) * static_cast<uint64_t>(st) * es;
+        } else {
+          neg_span += static_cast<uint64_t>(sz - 1) * static_cast<uint64_t>(-st) * es;
+        }
+      }
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(t.data_ptr());
+    return {base - static_cast<uintptr_t>(neg_span),
+            base + static_cast<uintptr_t>(pos_span) + static_cast<uintptr_t>(es)};
+  };
+  const auto [a_lo, a_hi] = byte_span(a);
+  const auto [b_lo, b_hi] = byte_span(b);
+  return (a_lo < b_hi) && (b_lo < a_hi);
+}
+
+enum class SwHotKind { WIDE, GQA4_D128_1M, GQA4_D128_2M, GQA4_D256, GQA4_D512 };
 
 std::mutex g_sw_carveout_mu;
 std::unordered_set<int> g_sw_carveout_devs;
@@ -3464,16 +3461,17 @@ void prewarm_sw_prefill_carveouts_for_device(int dev_idx) {
     cfg_dyn(sw_prefill_d512_wd2_kernel<false, false, B>, kSwD512_SMEM);
     cfg_dyn(sw_prefill_d512_wd2_kernel<true,  true,  B>, kSwD512_SMEM);
     cfg_dyn(sw_prefill_d512_wd2_kernel<true,  false, B>, kSwD512_SMEM);
-    cfg_dyn(sw_gqa4_d128_1m_bn64_kernel<B>, kSwD128_2M_SMEM);
-    cfg_dyn(sw_gqa4_d128_2m_bn32_kernel<B>, kSwD128_2M_SMEM);
-    cfg_dyn(sw_gqa4_d256_kernel<B>, kSwD256_SMEM);
-    cfg_dyn(sw_gqa4_d512_kernel<B>, kSwD512_SMEM);
+    cfg_dyn(sw_gqa4_d128_1m_bn64_kernel<B, false>, kSwD128_2M_SMEM);
+    cfg_dyn(sw_gqa4_d128_2m_bn32_kernel<B, false>, kSwD128_2M_SMEM);
+    cfg_dyn(sw_gqa4_d256_kernel<B, false>, kSwD256_SMEM);
+    cfg_dyn(sw_gqa4_d512_kernel<B, false>, kSwD512_SMEM);
   };
   cfg_dtype(std::false_type{});
   cfg_dtype(std::true_type{});
-  cfg_dyn(sw_prefill_bf16_cold_kernel<128>, kSwColdD128_SMEM);
-  cfg_dyn(sw_prefill_bf16_cold_kernel<256>, kSwColdD256_SMEM);
-  cfg_dyn(sw_prefill_bf16_cold_kernel<512>, kSwColdD512_SMEM);
+  cfg_dyn(sw_gqa4_d128_1m_bn64_kernel<true, true>, kSwD128_2M_SMEM);
+  cfg_dyn(sw_gqa4_d128_2m_bn32_kernel<true, true>, kSwD128_2M_SMEM);
+  cfg_dyn(sw_gqa4_d256_kernel<true, true>, kSwD256_SMEM);
+  cfg_dyn(sw_gqa4_d512_kernel<true, true>, kSwD512_SMEM);
 
   g_sw_carveout_devs.insert(dev_idx);
   if (dev_idx >= 0 && dev_idx < 64) {
@@ -3559,6 +3557,13 @@ static void sw_prefill_impl(
               op_name, " strides exceed int32");
   if (num_reqs_64 == 0 || max_seqlen_q <= 0 || q.size(0) == 0) return;
 
+  if constexpr (IS_BF16) {
+    TORCH_CHECK(
+        !sw_tensors_overlap(out, q) && !sw_tensors_overlap(out, k_cache) &&
+            !sw_tensors_overlap(out, v_cache),
+        op_name, " does not support out aliasing q, k_cache, or v_cache");
+  }
+
   TORCH_CHECK(((reinterpret_cast<uintptr_t>(q.data_ptr()) |
                 reinterpret_cast<uintptr_t>(k_cache.data_ptr()) |
                 reinterpret_cast<uintptr_t>(v_cache.data_ptr())) & 15u) == 0u,
@@ -3607,13 +3612,71 @@ static void sw_prefill_impl(
   const float scale_f = static_cast<float>(scale);
   const int32_t win_i = static_cast<int32_t>(window);
 
-  // For IS_BF16=true: Stage-1 prepares active KV pages as contiguous FP16 + per-row range guard.
-  // Hot kernels run the identical FP16 HMMA.884 inner loop; 0.01% cold inputs fall back seamlessly
-  // (zero host sync, CUDA-Graph safe) to sw_prefill_bf16_cold_kernel<D> on untouched raw BF16.
+  // Determine BF16 KV path:
+  //   1) If max_blocks_per_req <= cap_blks (<= 128 MiB/req): 2-stage flat FP16 in request chunks
+  //      of req_chunk = min(num_reqs, cap_blks / max_blocks_per_req) reusing one <= 128 MiB buffer
+  //      (1.00x linear scaling for 2x20k/4x20k, bitwise-identical per request, CUDA-Graph safe).
+  //   2) If a single request exceeds 128 MiB (max_blocks_per_req > cap_blks, e.g. 1x64k):
+  //      zero-workspace INLINE_KV HMMA.884 hot kernel (zero 128 MiB cliff, zero OOM).
+  const int64_t max_blocks_per_req = block_table.size(1);
+  int32_t req_chunk = num_reqs;
+  bool use_direct = false;
+  if constexpr (IS_BF16) {
+    const int64_t bytes_per_blk_pair = 2LL * page * Hkv * D * 2LL;
+    const int64_t cap_blks = std::max<int64_t>(1, (128LL << 20) / bytes_per_blk_pair);
+    if (max_blocks_per_req > 0 && max_blocks_per_req <= cap_blks && Hkv <= 65535) {
+      use_direct = true;
+      req_chunk = static_cast<int32_t>(
+          std::min<int64_t>(num_reqs_64, cap_blks / max_blocks_per_req));
+    }
+  }
+  const bool inline_kv = IS_BF16 && !use_direct;
+
+  const int32_t gq4_div = gq / 4;
+  const int64_t gqa16_tiles = (max_seqlen_q + 15) / 16;
+  const int64_t gqa32_tiles = (max_seqlen_q + 31) / 32;
+  const bool can_gqa4 = ((gq % 4) == 0) && !has_sc && (IS_BF16 ? (use_direct || pow2) : pow2);
+  SwHotKind hot_kind = SwHotKind::WIDE;
+  int32_t hot_bm_tok = BM;
+  int32_t hot_hq_per_cta = 1;
+  int32_t hot_grid_x = Hq;
+  int32_t hot_grid_y = num_q_tiles;
+  if (can_gqa4) {
+    const bool use_gqa4_d128_2m =
+        (D == 128 && ((window > 0 && max_seqlen_q >= 768) ||
+                      (window <= 0 && max_seqlen_q >= 1024 &&
+                       max_seqlen_q <= (IS_BF16 && use_d128_2m ? 1535 : 3072))));
+    if (D == 128 && gq == 4 && max_seqlen_q <= 768 && gqa16_tiles <= 65535) {
+      hot_kind = SwHotKind::GQA4_D128_1M;
+      hot_bm_tok = 16;
+      hot_hq_per_cta = 4;
+      hot_grid_x = Hkv;
+      hot_grid_y = static_cast<int32_t>(gqa16_tiles);
+    } else if (use_gqa4_d128_2m && gqa32_tiles <= 65535) {
+      hot_kind = SwHotKind::GQA4_D128_2M;
+      hot_bm_tok = 32;
+      hot_hq_per_cta = 4;
+      hot_grid_x = Hq / 4;
+      hot_grid_y = static_cast<int32_t>(gqa32_tiles);
+    } else if (D == 256 && ((window > 0 && max_seqlen_q >= 1024) || max_seqlen_q >= 2560) &&
+               gqa16_tiles <= 65535) {
+      hot_kind = SwHotKind::GQA4_D256;
+      hot_bm_tok = 16;
+      hot_hq_per_cta = 4;
+      hot_grid_x = Hq / 4;
+      hot_grid_y = static_cast<int32_t>(gqa16_tiles);
+    } else if (D == 512 && max_seqlen_q >= 2560 && gqa16_tiles <= 65535) {
+      hot_kind = SwHotKind::GQA4_D512;
+      hot_bm_tok = 16;
+      hot_hq_per_cta = 4;
+      hot_grid_x = Hq / 4;
+      hot_grid_y = static_cast<int32_t>(gqa16_tiles);
+    }
+  }
+
   at::Tensor ws;
-  const half* k_fast_ptr = nullptr;
-  const half* v_fast_ptr = nullptr;
-  const int32_t* bt_fast_ptr = bt_ptr;
+  const half* k_fast_ptr = reinterpret_cast<const half*>(k_ptr);
+  const half* v_fast_ptr = reinterpret_cast<const half*>(v_ptr);
   int32_t s_bt_fast = static_cast<int32_t>(block_table.stride(0));
   int32_t s_kb_fast = static_cast<int32_t>(k_cache.stride(0));
   int32_t s_kp_fast = static_cast<int32_t>(k_cache.stride(1));
@@ -3621,243 +3684,224 @@ static void sw_prefill_impl(
   int32_t s_vb_fast = static_cast<int32_t>(v_cache.stride(0));
   int32_t s_vp_fast = static_cast<int32_t>(v_cache.stride(1));
   int32_t s_vh_fast = static_cast<int32_t>(v_cache.stride(2));
-  int32_t* kv_cold_flag = nullptr;
-  int32_t* q_cold_flag = nullptr;
+  half* k_fp16_ws = nullptr;
+  half* v_fp16_ws = nullptr;
+  uint8_t* ctrl_ptr = nullptr;
+  int64_t ctrl_bytes = 0LL;
+  int32_t* kv_cold_flags = nullptr;
+  uint32_t* v_ch_global = nullptr;
+  uint8_t* tile_cold_flags = nullptr;
+  int32_t* any_cold_flag = nullptr;
+  bool pow2_fast = IS_BF16 ? use_direct : pow2;
 
-  bool pow2_fast = pow2;
   if constexpr (IS_BF16) {
-    const int64_t max_blocks_per_req = block_table.size(1);
-    const int64_t bytes_per_blk_pair = 2LL * page * Hkv * D * 2LL;
-    const int64_t direct_blks = num_reqs_64 * max_blocks_per_req;
-    const int64_t cap_blks = std::max<int64_t>(1, (128LL << 20) / bytes_per_blk_pair);
-    const bool use_direct = (direct_blks > 0 && direct_blks <= cap_blks && Hkv <= 65535);
-    int64_t num_ws_blocks;
+    const int64_t total_hot_ctas = static_cast<int64_t>(req_chunk) * hot_grid_y * hot_grid_x;
+    const int64_t kv_flags_bytes =
+        use_direct ? ((static_cast<int64_t>(req_chunk) * Hkv * 4LL + 15LL) & ~15LL) : 0LL;
+    const int64_t v_ch_bytes =
+        use_direct ? ((static_cast<int64_t>(req_chunk) * Hkv * (D / 8) * 4LL + 15LL) & ~15LL) : 0LL;
+    const int64_t tile_flags_bytes = (total_hot_ctas + 15LL) & ~15LL;
+    ctrl_bytes = 16LL + kv_flags_bytes + v_ch_bytes + tile_flags_bytes;
+    int64_t kv_bytes_aligned = 0LL;
     if (use_direct) {
-      num_ws_blocks = direct_blks;
-    } else {
-      // Do NOT cap by k_cache.size(0): prefix-cached requests can share fewer physical
-      // blocks than logical active blocks while still fitting comfortably within cap_blks.
-      int64_t upper_blks = std::min<int64_t>(direct_blks, cap_blks);
-      if (window > 0) {
-        const int64_t win_blks = std::min<int64_t>(
-            max_blocks_per_req, ((window + max_seqlen_q + page - 1) / page) + 2);
-        upper_blks = std::min<int64_t>(upper_blks, num_reqs_64 * win_blks);
-      }
-      num_ws_blocks = std::max<int64_t>(1, upper_blks);
+      const int64_t kv_half_bytes =
+          static_cast<int64_t>(req_chunk) * max_blocks_per_req * page * Hkv * D * 2LL;
+      kv_bytes_aligned = (kv_half_bytes + 127LL) & ~127LL;
     }
-    const int64_t kv_half_bytes = num_ws_blocks * page * Hkv * D * 2LL;
-    const int64_t kv_bytes_aligned = (kv_half_bytes + 127) & ~127LL;
-    const int64_t bt_bytes = use_direct ? 0LL : (num_reqs_64 * max_blocks_per_req * static_cast<int64_t>(sizeof(int32_t)));
-    const int64_t bt_bytes_aligned = (bt_bytes + 127) & ~127LL;
-    ws = at::empty({kv_bytes_aligned * 2 + bt_bytes_aligned + 128}, k_cache.options().dtype(torch::kByte));
+    ws = at::empty({kv_bytes_aligned * 2 + ctrl_bytes}, k_cache.options().dtype(torch::kByte));
     uint8_t* ws_ptr = ws.data_ptr<uint8_t>();
-    half* k_fp16 = reinterpret_cast<half*>(ws_ptr);
-    half* v_fp16 = reinterpret_cast<half*>(ws_ptr + kv_bytes_aligned);
-    int32_t* ws_bt = use_direct ? nullptr : reinterpret_cast<int32_t*>(ws_ptr + kv_bytes_aligned * 2);
-    int32_t* ctrl = reinterpret_cast<int32_t*>(ws_ptr + kv_bytes_aligned * 2 + bt_bytes_aligned);
-    kv_cold_flag = ctrl;
-    q_cold_flag = ctrl + 1;
-    int32_t* ws_counter = ctrl + 2;
-    C10_CUDA_CHECK(cudaMemsetAsync(ctrl, 0, 3 * sizeof(int32_t), stream));
-
-    if (max_blocks_per_req > 0) {
-      const int32_t max_blk_i32 = static_cast<int32_t>(max_blocks_per_req);
-      const int32_t num_ws_i32 = static_cast<int32_t>(num_ws_blocks);
-      const int32_t raw_sbt = static_cast<int32_t>(block_table.stride(0));
-      const int32_t raw_skb = static_cast<int32_t>(k_cache.stride(0));
-      const int32_t raw_skp = static_cast<int32_t>(k_cache.stride(1));
-      const int32_t raw_skh = static_cast<int32_t>(k_cache.stride(2));
-      const int32_t raw_svb = static_cast<int32_t>(v_cache.stride(0));
-      const int32_t raw_svp = static_cast<int32_t>(v_cache.stride(1));
-      const int32_t raw_svh = static_cast<int32_t>(v_cache.stride(2));
-      const bool strict_tiny_k = (std::fabs(scale) > 16.0);
-      auto launch_prep = [&](auto dir_tag) {
-        constexpr bool DIR = decltype(dir_tag)::value;
-        const dim3 prep_grid = DIR
-            ? dim3(static_cast<uint32_t>(std::min<int64_t>(
-                       max_blocks_per_req, std::max<int64_t>(1, 320 / (static_cast<int64_t>(Hkv) * num_reqs)))),
-                   static_cast<uint32_t>(Hkv), static_cast<uint32_t>(num_reqs))
-            : dim3(static_cast<uint32_t>(std::min<int64_t>(
-                       max_blocks_per_req, std::max<int64_t>(1, 320 / num_reqs))),
-                   static_cast<uint32_t>(num_reqs));
-        int32_t* bt_out = DIR ? nullptr : ws_bt;
-        auto run_d = [&](auto d_tag) {
-          bf16_kv_prepare_paged_fp16_kernel<decltype(d_tag)::value, DIR><<<prep_grid, 256, 0, stream>>>(
-              k_ptr, v_ptr, k_fp16, v_fp16, bt_ptr, bt_out, cu_ptr, sk_ptr,
-              kv_cold_flag, ws_counter, num_ws_i32, raw_sbt, max_blk_i32,
-              raw_skb, raw_skp, raw_skh, raw_svb, raw_svp, raw_svh, page, Hkv, win_i, strict_tiny_k);
-        };
-        if (D == 128) run_d(std::integral_constant<int, 128>{});
-        else if (D == 256) run_d(std::integral_constant<int, 256>{});
-        else run_d(std::integral_constant<int, 512>{});
-      };
-      if (use_direct) launch_prep(std::true_type{});
-      else launch_prep(std::false_type{});
-    }
-    k_fast_ptr = k_fp16;
-    v_fast_ptr = v_fp16;
+    ctrl_ptr = ws_ptr + kv_bytes_aligned * 2;
+    any_cold_flag = reinterpret_cast<int32_t*>(ctrl_ptr);
     if (use_direct) {
-      // Flat [req, Hkv, max_blocks*page, D]: zero block_table indirection in hot!
-      bt_fast_ptr = nullptr;
+      kv_cold_flags = reinterpret_cast<int32_t*>(ctrl_ptr + 16);
+      v_ch_global = reinterpret_cast<uint32_t*>(ctrl_ptr + 16 + kv_flags_bytes);
+      k_fp16_ws = reinterpret_cast<half*>(ws_ptr);
+      v_fp16_ws = reinterpret_cast<half*>(ws_ptr + kv_bytes_aligned);
+      k_fast_ptr = k_fp16_ws;
+      v_fast_ptr = v_fp16_ws;
       s_bt_fast = 0;
       const int32_t head_stride = static_cast<int32_t>(max_blocks_per_req * page * D);
       s_kb_fast = Hkv * head_stride;
       s_kh_fast = head_stride;
       s_kp_fast = D;
-      pow2_fast = true;
-    } else {
-      bt_fast_ptr = ws_bt;
-      s_bt_fast = static_cast<int32_t>(max_blocks_per_req);
-      s_kb_fast = Hkv * page * D;
-      s_kh_fast = page * D;
-      s_kp_fast = D;
-      pow2_fast = false;
+      s_vb_fast = s_kb_fast;
+      s_vh_fast = s_kh_fast;
+      s_vp_fast = s_kp_fast;
     }
-    s_vb_fast = s_kb_fast;
-    s_vh_fast = s_kh_fast;
-    s_vp_fast = s_kp_fast;
-  } else {
-    k_fast_ptr = reinterpret_cast<const half*>(k_ptr);
-    v_fast_ptr = reinterpret_cast<const half*>(v_ptr);
+    tile_cold_flags = ctrl_ptr + 16 + kv_flags_bytes + v_ch_bytes;
   }
 
-  auto launch_cold_if_bf16 = [&]() {
+  const int32_t raw_sbt = static_cast<int32_t>(block_table.stride(0));
+  const int32_t raw_skb = static_cast<int32_t>(k_cache.stride(0));
+  const int32_t raw_skp = static_cast<int32_t>(k_cache.stride(1));
+  const int32_t raw_skh = static_cast<int32_t>(k_cache.stride(2));
+  const int32_t raw_svb = static_cast<int32_t>(v_cache.stride(0));
+  const int32_t raw_svp = static_cast<int32_t>(v_cache.stride(1));
+  const int32_t raw_svh = static_cast<int32_t>(v_cache.stride(2));
+  const int32_t q_s0 = static_cast<int32_t>(q.stride(0));
+  const int32_t q_s1 = static_cast<int32_t>(q.stride(1));
+  const int32_t o_s0 = static_cast<int32_t>(out.stride(0));
+  const int32_t o_s1 = static_cast<int32_t>(out.stride(1));
+  const bool strict_tiny_k = (std::fabs(scale) > 16.0);
+  const int32_t max_blk_i32 = static_cast<int32_t>(max_blocks_per_req);
+
+  for (int32_t req_off = 0; req_off < num_reqs; req_off += req_chunk) {
+    const int32_t chunk_reqs = std::min<int32_t>(req_chunk, num_reqs - req_off);
+    const int32_t* bt_chunk = bt_ptr + static_cast<int64_t>(req_off) * raw_sbt;
+    const int32_t* cu_chunk = cu_ptr + req_off;
+    const int32_t* sk_chunk = sk_ptr + req_off;
+    const int32_t* bt_fast_chunk = (IS_BF16 && use_direct) ? nullptr : bt_chunk;
+
     if constexpr (IS_BF16) {
-      const int32_t bm_cold = (D == 512) ? 32 : 64;
-      const int32_t tiles_cold = static_cast<int32_t>((max_seqlen_q + bm_cold - 1) / bm_cold);
-      const int64_t total_cold = static_cast<int64_t>(Hq) * tiles_cold * num_reqs;
-      const uint32_t cold_ctas = static_cast<uint32_t>(std::min<int64_t>(total_cold, 80));
-      const int32_t raw_sbt = static_cast<int32_t>(block_table.stride(0));
-      const int32_t raw_skb = static_cast<int32_t>(k_cache.stride(0));
-      const int32_t raw_skp = static_cast<int32_t>(k_cache.stride(1));
-      const int32_t raw_skh = static_cast<int32_t>(k_cache.stride(2));
-      const int32_t raw_svb = static_cast<int32_t>(v_cache.stride(0));
-      const int32_t raw_svp = static_cast<int32_t>(v_cache.stride(1));
-      const int32_t raw_svh = static_cast<int32_t>(v_cache.stride(2));
-      auto launch_cold_d = [&](auto d_tag, int smem) {
-        sw_prefill_bf16_cold_kernel<decltype(d_tag)::value><<<cold_ctas, 128, smem, stream>>>(
-            q_ptr, k_ptr, v_ptr, o_ptr, bt_ptr, cu_ptr, sk_ptr, scale_f, sc_f,
-            static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
-            static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
-            raw_sbt, raw_skb, raw_skp, raw_skh, raw_svb, raw_svp, raw_svh,
-            page, win_i, gq, Hq, tiles_cold, num_reqs, kv_cold_flag, q_cold_flag);
+      C10_CUDA_CHECK(cudaMemsetAsync(ctrl_ptr, 0, static_cast<size_t>(ctrl_bytes), stream));
+      if (use_direct) {
+        const dim3 prep_grid(
+            static_cast<uint32_t>(std::min<int64_t>(
+                max_blocks_per_req,
+                std::max<int64_t>(1, 320 / (static_cast<int64_t>(Hkv) * chunk_reqs)))),
+            static_cast<uint32_t>(Hkv),
+            static_cast<uint32_t>(chunk_reqs));
+        auto run_d = [&](auto d_tag) {
+          bf16_kv_prepare_paged_fp16_kernel<decltype(d_tag)::value><<<prep_grid, 256, 0, stream>>>(
+              k_ptr, v_ptr, k_fp16_ws, v_fp16_ws, bt_chunk, cu_chunk, sk_chunk,
+              kv_cold_flags, v_ch_global, any_cold_flag, raw_sbt, max_blk_i32,
+              raw_skb, raw_skp, raw_skh, raw_svb, raw_svp, raw_svh,
+              page, Hkv, win_i, strict_tiny_k);
+        };
+        if (D == 128) run_d(std::integral_constant<int, 128>{});
+        else if (D == 256) run_d(std::integral_constant<int, 256>{});
+        else run_d(std::integral_constant<int, 512>{});
+      }
+    }
+
+    auto launch_cold_if_bf16 = [&]() {
+      if constexpr (IS_BF16) {
+        const int64_t rows_per_cta = static_cast<int64_t>(hot_bm_tok) * hot_hq_per_cta;
+        const int64_t sub_groups = (rows_per_cta + 3) >> 2;
+        const int64_t total_work =
+            static_cast<int64_t>(chunk_reqs) * hot_grid_y * hot_grid_x * sub_groups;
+        const uint32_t cold_ctas = static_cast<uint32_t>(std::min<int64_t>(total_work, 80));
+        auto launch_cold_d = [&](auto d_tag) {
+          sw_prefill_bf16_cold_kernel<decltype(d_tag)::value><<<cold_ctas, 128, 0, stream>>>(
+              q_ptr, k_ptr, v_ptr, o_ptr, bt_chunk, cu_chunk, sk_chunk, scale_f, sc_f,
+              q_s0, q_s1, o_s0, o_s1, raw_sbt, raw_skb, raw_skp, raw_skh,
+              raw_svb, raw_svp, raw_svh, page, win_i, gq, Hkv,
+              hot_bm_tok, hot_hq_per_cta, hot_grid_x, hot_grid_y,
+              chunk_reqs, kv_cold_flags, tile_cold_flags, any_cold_flag);
+        };
+        if (D == 128) launch_cold_d(std::integral_constant<int, 128>{});
+        else if (D == 256) launch_cold_d(std::integral_constant<int, 256>{});
+        else launch_cold_d(std::integral_constant<int, 512>{});
+      }
+    };
+
+    const dim3 chunk_grid(
+        static_cast<uint32_t>(hot_grid_x),
+        static_cast<uint32_t>(hot_grid_y),
+        static_cast<uint32_t>(chunk_reqs));
+    if (hot_kind == SwHotKind::GQA4_D128_1M) {
+      auto run_1m = [&](auto inl_tag) {
+        sw_gqa4_d128_1m_bn64_kernel<IS_BF16, decltype(inl_tag)::value><<<chunk_grid, 128, D128_2M_SMEM, stream>>>(
+            q_ptr, k_fast_ptr, v_fast_ptr, o_ptr, bt_fast_chunk, cu_chunk, sk_chunk, scale_f,
+            q_s0, q_s1, o_s0, o_s1, s_bt_fast, s_kb_fast, s_kp_fast, s_kh_fast,
+            s_vb_fast, s_vp_fast, s_vh_fast, page, page_shift, win_i,
+            kv_cold_flags, tile_cold_flags, any_cold_flag, Hkv, v_ch_global);
       };
-      if (D == 128) launch_cold_d(std::integral_constant<int, 128>{}, kSwColdD128_SMEM);
-      else if (D == 256) launch_cold_d(std::integral_constant<int, 256>{}, kSwColdD256_SMEM);
-      else launch_cold_d(std::integral_constant<int, 512>{}, kSwColdD512_SMEM);
-    }
-  };
-
-  // V18 / Wave-3 GQA-4 Packed fast-paths (FP16 untouched; BF16 routes full D=128 >= 1536
-  // directly to upgraded flat-KV sw_prefill_d128_kernel<2>, which beats gqa4_2m by ~120 us!).
-  if ((gq % 4) == 0 && !has_sc && pow2_fast) {
-    const int32_t gq4_div = gq / 4;
-    const int64_t gqa16_tiles = (max_seqlen_q + 15) / 16;
-    const int64_t gqa32_tiles = (max_seqlen_q + 31) / 32;
-    if (D == 128 && gq == 4 && max_seqlen_q <= 768 && gqa16_tiles <= 65535) {
-      const dim3 gqa_grid(Hkv, static_cast<uint32_t>(gqa16_tiles), num_reqs);
-      sw_gqa4_d128_1m_bn64_kernel<IS_BF16><<<gqa_grid, 128, D128_2M_SMEM, stream>>>(
-          q_ptr, k_fast_ptr, v_fast_ptr, o_ptr, bt_fast_ptr, cu_ptr, sk_ptr, scale_f,
-          static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
-          static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
-          s_bt_fast, s_kb_fast, s_kp_fast, s_kh_fast,
-          s_vb_fast, s_vp_fast, s_vh_fast, page, page_shift, win_i,
-          kv_cold_flag, q_cold_flag);
-      launch_cold_if_bf16();
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-      return;
-    }
-    const bool use_gqa4_d128_2m =
-        (D == 128 && ((window > 0 && max_seqlen_q >= 768) ||
-                      (window <= 0 && max_seqlen_q >= 1024 &&
-                       max_seqlen_q <= (IS_BF16 && use_d128_2m ? 1535 : 3072))));
-    if (use_gqa4_d128_2m && gqa32_tiles <= 65535) {
-      const dim3 gqa2m_grid(Hq / 4, static_cast<uint32_t>(gqa32_tiles), num_reqs);
-      sw_gqa4_d128_2m_bn32_kernel<IS_BF16><<<gqa2m_grid, 128, D128_2M_SMEM, stream>>>(
-          q_ptr, k_fast_ptr, v_fast_ptr, o_ptr, bt_fast_ptr, cu_ptr, sk_ptr, scale_f,
-          static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
-          static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
-          s_bt_fast, s_kb_fast, s_kp_fast, s_kh_fast,
-          s_vb_fast, s_vp_fast, s_vh_fast, page, page_shift, win_i, gq4_div,
-          kv_cold_flag, q_cold_flag);
-      launch_cold_if_bf16();
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-      return;
-    }
-    if (D == 256 && ((window > 0 && max_seqlen_q >= 1024) || max_seqlen_q >= 2560) &&
-        gqa16_tiles <= 65535) {
-      const dim3 gqa_grid(Hq / 4, static_cast<uint32_t>(gqa16_tiles), num_reqs);
-      sw_gqa4_d256_kernel<IS_BF16><<<gqa_grid, 128, D256_SMEM, stream>>>(
-          q_ptr, k_fast_ptr, v_fast_ptr, o_ptr, bt_fast_ptr, cu_ptr, sk_ptr, scale_f,
-          static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
-          static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
-          s_bt_fast, s_kb_fast, s_kp_fast, s_kh_fast,
-          s_vb_fast, s_vp_fast, s_vh_fast, page, page_shift, win_i, gq4_div,
-          kv_cold_flag, q_cold_flag);
-      launch_cold_if_bf16();
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-      return;
-    }
-    if (D == 512 && max_seqlen_q >= 2560 && gqa16_tiles <= 65535) {
-      const dim3 gqa_grid(Hq / 4, static_cast<uint32_t>(gqa16_tiles), num_reqs);
-      sw_gqa4_d512_kernel<IS_BF16><<<gqa_grid, 256, D512_SMEM, stream>>>(
-          q_ptr, k_fast_ptr, v_fast_ptr, o_ptr, bt_fast_ptr, cu_ptr, sk_ptr, scale_f,
-          static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),
-          static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),
-          s_bt_fast, s_kb_fast, s_kp_fast, s_kh_fast,
-          s_vb_fast, s_vp_fast, s_vh_fast, page, page_shift, win_i, gq4_div,
-          kv_cold_flag, q_cold_flag);
-      launch_cold_if_bf16();
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-      return;
-    }
-  }
-
-#define LAUNCH_SW_WIDE(KFN, THREADS, SMEM)                                               \
-  KFN<<<grid, THREADS, SMEM, stream>>>(                                                  \
-      q_ptr, k_fast_ptr, v_fast_ptr, o_ptr, bt_fast_ptr, cu_ptr, sk_ptr, scale_f, sc_f,  \
-      static_cast<int32_t>(q.stride(0)), static_cast<int32_t>(q.stride(1)),              \
-      static_cast<int32_t>(out.stride(0)), static_cast<int32_t>(out.stride(1)),          \
-      s_bt_fast, s_kb_fast, s_kp_fast, s_kh_fast,                                        \
-      s_vb_fast, s_vp_fast, s_vh_fast, page, page_shift, page_rcp, win_i, gq,            \
-      kv_cold_flag, q_cold_flag)
-  if (D == 128) {
-    if (use_d128_2m) {
-      if (has_sc) {
-        if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, true,  true,  IS_BF16>), 128, D128_2M_SMEM); }
-        else           { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, true,  false, IS_BF16>), 128, D128_2M_SMEM); }
+      if constexpr (IS_BF16) {
+        if (inline_kv) run_1m(std::true_type{});
+        else run_1m(std::false_type{});
       } else {
-        if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, false, true,  IS_BF16>), 128, D128_2M_SMEM); }
-        else           { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, false, false, IS_BF16>), 128, D128_2M_SMEM); }
+        run_1m(std::false_type{});
+      }
+    } else if (hot_kind == SwHotKind::GQA4_D128_2M) {
+      auto run_2m = [&](auto inl_tag) {
+        sw_gqa4_d128_2m_bn32_kernel<IS_BF16, decltype(inl_tag)::value><<<chunk_grid, 128, D128_2M_SMEM, stream>>>(
+            q_ptr, k_fast_ptr, v_fast_ptr, o_ptr, bt_fast_chunk, cu_chunk, sk_chunk, scale_f,
+            q_s0, q_s1, o_s0, o_s1, s_bt_fast, s_kb_fast, s_kp_fast, s_kh_fast,
+            s_vb_fast, s_vp_fast, s_vh_fast, page, page_shift, win_i, gq4_div,
+            kv_cold_flags, tile_cold_flags, any_cold_flag, Hkv, v_ch_global);
+      };
+      if constexpr (IS_BF16) {
+        if (inline_kv) run_2m(std::true_type{});
+        else run_2m(std::false_type{});
+      } else {
+        run_2m(std::false_type{});
+      }
+    } else if (hot_kind == SwHotKind::GQA4_D256) {
+      auto run_256 = [&](auto inl_tag) {
+        sw_gqa4_d256_kernel<IS_BF16, decltype(inl_tag)::value><<<chunk_grid, 128, D256_SMEM, stream>>>(
+            q_ptr, k_fast_ptr, v_fast_ptr, o_ptr, bt_fast_chunk, cu_chunk, sk_chunk, scale_f,
+            q_s0, q_s1, o_s0, o_s1, s_bt_fast, s_kb_fast, s_kp_fast, s_kh_fast,
+            s_vb_fast, s_vp_fast, s_vh_fast, page, page_shift, win_i, gq4_div,
+            kv_cold_flags, tile_cold_flags, any_cold_flag, Hkv, v_ch_global);
+      };
+      if constexpr (IS_BF16) {
+        if (inline_kv) run_256(std::true_type{});
+        else run_256(std::false_type{});
+      } else {
+        run_256(std::false_type{});
+      }
+    } else if (hot_kind == SwHotKind::GQA4_D512) {
+      auto run_512 = [&](auto inl_tag) {
+        sw_gqa4_d512_kernel<IS_BF16, decltype(inl_tag)::value><<<chunk_grid, 256, D512_SMEM, stream>>>(
+            q_ptr, k_fast_ptr, v_fast_ptr, o_ptr, bt_fast_chunk, cu_chunk, sk_chunk, scale_f,
+            q_s0, q_s1, o_s0, o_s1, s_bt_fast, s_kb_fast, s_kp_fast, s_kh_fast,
+            s_vb_fast, s_vp_fast, s_vh_fast, page, page_shift, win_i, gq4_div,
+            kv_cold_flags, tile_cold_flags, any_cold_flag, Hkv, v_ch_global);
+      };
+      if constexpr (IS_BF16) {
+        if (inline_kv) run_512(std::true_type{});
+        else run_512(std::false_type{});
+      } else {
+        run_512(std::false_type{});
       }
     } else {
-      if (has_sc) {
-        if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, true,  true,  IS_BF16>), 128, D128_1M_SMEM); }
-        else           { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, true,  false, IS_BF16>), 128, D128_1M_SMEM); }
+#define LAUNCH_SW_WIDE(KFN, THREADS, SMEM)                                                \
+  KFN<<<chunk_grid, THREADS, SMEM, stream>>>(                                             \
+      q_ptr, k_fast_ptr, v_fast_ptr, o_ptr, bt_fast_chunk, cu_chunk, sk_chunk,            \
+      scale_f, sc_f, q_s0, q_s1, o_s0, o_s1, s_bt_fast,                                   \
+      s_kb_fast, s_kp_fast, s_kh_fast, s_vb_fast, s_vp_fast, s_vh_fast,                   \
+      page, page_shift, page_rcp, win_i, gq,                                              \
+      kv_cold_flags, tile_cold_flags, any_cold_flag, Hkv, v_ch_global)
+      if (D == 128) {
+        if (use_d128_2m) {
+          if (has_sc) {
+            if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, true,  true,  IS_BF16>), 128, D128_2M_SMEM); }
+            else           { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, true,  false, IS_BF16>), 128, D128_2M_SMEM); }
+          } else {
+            if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, false, true,  IS_BF16>), 128, D128_2M_SMEM); }
+            else           { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<2, false, false, IS_BF16>), 128, D128_2M_SMEM); }
+          }
+        } else {
+          if (has_sc) {
+            if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, true,  true,  IS_BF16>), 128, D128_1M_SMEM); }
+            else           { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, true,  false, IS_BF16>), 128, D128_1M_SMEM); }
+          } else {
+            if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, false, true,  IS_BF16>), 128, D128_1M_SMEM); }
+            else           { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, false, false, IS_BF16>), 128, D128_1M_SMEM); }
+          }
+        }
+      } else if (D == 256) {
+        if (has_sc) {
+          if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<true,  true,  IS_BF16>), 128, D256_SMEM); }
+          else           { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<true,  false, IS_BF16>), 128, D256_SMEM); }
+        } else {
+          if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<false, true,  IS_BF16>), 128, D256_SMEM); }
+          else           { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<false, false, IS_BF16>), 128, D256_SMEM); }
+        }
       } else {
-        if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, false, true,  IS_BF16>), 128, D128_1M_SMEM); }
-        else           { LAUNCH_SW_WIDE((sw_prefill_d128_kernel<1, false, false, IS_BF16>), 128, D128_1M_SMEM); }
+        if (has_sc) {
+          if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<true,  true,  IS_BF16>), 256, D512_SMEM); }
+          else           { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<true,  false, IS_BF16>), 256, D512_SMEM); }
+        } else {
+          if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<false, true,  IS_BF16>), 256, D512_SMEM); }
+          else           { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<false, false, IS_BF16>), 256, D512_SMEM); }
+        }
       }
-    }
-  } else if (D == 256) {
-    if (has_sc) {
-      if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<true,  true,  IS_BF16>), 128, D256_SMEM); }
-      else           { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<true,  false, IS_BF16>), 128, D256_SMEM); }
-    } else {
-      if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<false, true,  IS_BF16>), 128, D256_SMEM); }
-      else           { LAUNCH_SW_WIDE((sw_prefill_d256_zeross_kernel<false, false, IS_BF16>), 128, D256_SMEM); }
-    }
-  } else {
-    if (has_sc) {
-      if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<true,  true,  IS_BF16>), 256, D512_SMEM); }
-      else           { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<true,  false, IS_BF16>), 256, D512_SMEM); }
-    } else {
-      if (pow2_fast) { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<false, true,  IS_BF16>), 256, D512_SMEM); }
-      else           { LAUNCH_SW_WIDE((sw_prefill_d512_wd2_kernel<false, false, IS_BF16>), 256, D512_SMEM); }
-    }
-  }
 #undef LAUNCH_SW_WIDE
-  launch_cold_if_bf16();
+    }
+    launch_cold_if_bf16();
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
