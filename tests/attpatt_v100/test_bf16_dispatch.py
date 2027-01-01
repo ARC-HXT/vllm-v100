@@ -192,35 +192,73 @@ def test_replicated_linear_get_and_maybe_dequant_weights(monkeypatch) -> None:
     )
 
 
-def test_embedding_method_lm_head_only_and_tied_tp(monkeypatch) -> None:
-    """Only ParallelLMHead uses VoltaBF16EmbeddingMethod; tie disables fused."""
+def test_embedding_method_all_bf16_except_ple_and_lora(monkeypatch) -> None:
+    """All unquantized BF16 VocabParallelEmbedding use VoltaBF16 except PLE & LoRA."""
+    import vllm.config as vllm_cfg
     from vllm.attpatt_v100 import bf16 as v100_bf16
+    from vllm.model_executor import parameter as param_mod
+    from vllm.model_executor.layers import linear as lin_mod
     from vllm.model_executor.layers import vocab_parallel_embedding as vpe
 
     _enable_v100_bf16(monkeypatch, enabled=True)
     monkeypatch.setattr(vpe, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(vpe, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(lin_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(param_mod, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(vpe.current_platform, "is_cuda", lambda: True)
 
-    embed = vpe.VocabParallelEmbedding(128, 64, params_dtype=torch.bfloat16)
-    ple = vpe.VocabParallelEmbedding(128, 32, params_dtype=torch.bfloat16)
-    lm_head = vpe.ParallelLMHead(128, 64, params_dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        vllm_cfg,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(lora_config=None),
+    )
+    embed = vpe.VocabParallelEmbedding(
+        128, 64, params_dtype=torch.bfloat16, prefix="model.embed_tokens"
+    )
+    ple = vpe.VocabParallelEmbedding(
+        128, 32, params_dtype=torch.bfloat16, prefix="model.embed_tokens_per_layer"
+    )
+    lm_head = vpe.ParallelLMHead(
+        128, 64, params_dtype=torch.bfloat16, prefix="lm_head"
+    )
 
-    # Untied embed_tokens & PLE stay plain UnquantizedEmbeddingMethod.
-    assert isinstance(embed.quant_method, vpe.UnquantizedEmbeddingMethod)
-    assert isinstance(ple.quant_method, vpe.UnquantizedEmbeddingMethod)
+    # Standard embed_tokens & lm_head both use VoltaBF16EmbeddingMethod.
+    assert isinstance(embed.quant_method, v100_bf16.VoltaBF16EmbeddingMethod)
     assert isinstance(lm_head.quant_method, v100_bf16.VoltaBF16EmbeddingMethod)
+    assert embed.use_fused_embedding is False
     assert lm_head.use_fused_embedding is False
-    assert embed.use_fused_embedding is True
+    # Pure-lookup PLE table stays UnquantizedEmbeddingMethod.
+    assert isinstance(ple.quant_method, vpe.UnquantizedEmbeddingMethod)
+    assert ple.use_fused_embedding is True
 
-    # Tying shares weight, propagates quant_method, and disables fused TP kernel.
+    # Tying shares weight, propagates quant_method, and keeps fused TP disabled.
     lm_head.tie_weights(embed)
     assert lm_head.weight is embed.weight
     assert embed.quant_method is lm_head.quant_method
     assert embed.use_fused_embedding is False
     assert lm_head._volta_bf16_tied_embed() is embed
-    # PLE remains untouched.
-    assert isinstance(ple.quant_method, vpe.UnquantizedEmbeddingMethod)
+
+    # When LoRA is enabled, embeddings stay unpacked (.weight preserved) while
+    # Linear layers remain packed with VoltaBF16LinearMethod.
+    monkeypatch.setattr(
+        vllm_cfg,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(lora_config=SimpleNamespace(max_lora_rank=8)),
+    )
+    emb_lora = vpe.VocabParallelEmbedding(
+        128, 64, params_dtype=torch.bfloat16, prefix="model.embed_tokens"
+    )
+    lm_lora = vpe.ParallelLMHead(
+        128, 64, params_dtype=torch.bfloat16, prefix="lm_head"
+    )
+    lin_lora = lin_mod.ReplicatedLinear(
+        64, 32, bias=False, params_dtype=torch.bfloat16
+    )
+    assert isinstance(emb_lora.quant_method, vpe.UnquantizedEmbeddingMethod)
+    assert isinstance(lm_lora.quant_method, vpe.UnquantizedEmbeddingMethod)
+    assert isinstance(lin_lora.quant_method, v100_bf16.VoltaBF16LinearMethod)
 
 
 def test_mla_and_quant_utils_work_with_zero_patches(monkeypatch) -> None:
@@ -639,13 +677,6 @@ def test_ops_available_reload_clears_cached_moe_bf16_op(monkeypatch) -> None:
     assert v100_ops._c_moe_decode_bf16_packed is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="ops.available() swallows the ImportError of vllm._attpatt_v100_ops_C "
-    "without any log; v100_bf16_enabled() then turns False, so CudaPlatform drops "
-    "bfloat16 and --dtype auto silently resolves to float16 (numeric contract "
-    "fails open on a packaging error).",
-)
 def test_ops_extension_import_failure_is_reported(monkeypatch, capsys) -> None:
     import sys
 
@@ -659,6 +690,18 @@ def test_ops_extension_import_failure_is_reported(monkeypatch, capsys) -> None:
 
     assert v100_ops.available() is False
     assert "_attpatt_v100_ops_C" in capsys.readouterr().err
+
+
+def test_mla_decode_max_workspace_floats_peak_cpu() -> None:
+    """mla_decode_max_workspace_floats finds global non-monotonic peak over b<=max_B."""
+    from vllm.attpatt_v100 import ops as v100_ops
+
+    assert v100_ops.mla_decode_workspace_floats(256, 128, 0) == 0
+    assert v100_ops.mla_decode_workspace_floats(1, 128, 0) == 2_105_344
+    assert v100_ops.mla_decode_workspace_floats(39, 128, 0) == 5_131_776
+    assert v100_ops.mla_decode_max_workspace_floats(256, 128, 0) == 5_131_776
+    assert v100_ops.mla_decode_max_workspace_floats(1, 128, 0) == 2_105_344
+    assert v100_ops.mla_decode_max_workspace_floats(0, 128, 0) == 0
 
 
 def test_r5_bf16_gdn_and_qwen2_moe_mlp_dispatch_cpu(monkeypatch) -> None:
@@ -684,10 +727,11 @@ def test_r5_bf16_gdn_and_qwen2_moe_mlp_dispatch_cpu(monkeypatch) -> None:
 def test_qwen3_next_layer0_residual_none_no_inplace_mutation(
     use_fused_mlp: bool, monkeypatch
 ) -> None:
-    """P0-2: Layer-0 residual=None must never mutate inputs_embeds or Eagle3 aux0."""
+    """P0-2: Layer-0 residual=None clones on V100 BF16; skips clone on non-V100."""
     from vllm.attpatt_v100 import bf16 as v100_bf16
     from vllm.model_executor.models import qwen3_next as q3n_mod
 
+    _enable_v100_bf16(monkeypatch, enabled=True)
     layer = q3n_mod.Qwen3NextDecoderLayer.__new__(q3n_mod.Qwen3NextDecoderLayer)
     nn.Module.__init__(layer)
     layer.layer_type = "full_attention"
@@ -729,6 +773,14 @@ def test_qwen3_next_layer0_residual_none_no_inplace_mutation(
     assert out_res.data_ptr() != inputs_embeds.data_ptr()
     assert torch.equal(inputs_embeds.view(torch.uint16), orig_bits)
     assert torch.equal(aux0.view(torch.uint16), orig_bits)
+
+    # When V100 BF16 is disabled (e.g. non-SM70 or FP16), do not clone residual.
+    if not use_fused_mlp:
+        monkeypatch.setenv("ATTPATT_V100_BF16", "0")
+        layer.post_attention_layernorm = lambda x, r: (x, r)
+        inp2 = torch.randn(4, 16, dtype=torch.bfloat16)
+        _, out_res2 = layer(hidden_states=inp2, residual=None, positions=positions)
+        assert out_res2.data_ptr() == inp2.data_ptr()
 
 
 def test_gdn_chunk_prefill_misaligned_initial_state_guard_cpu(monkeypatch) -> None:

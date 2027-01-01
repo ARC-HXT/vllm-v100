@@ -144,7 +144,7 @@ __device__ __forceinline__ float moe_scale_mul_tw_exact(float acc, int exp, floa
     const float m_tw = volta_bf16::core::bf16_ldexp_3step(tw, -e_tw);
     return volta_bf16::core::bf16_ldexp_3step(acc * m_tw, exp + e_tw);
   }
-  return volta_bf16::core::bf16_ldexp_3step(acc, exp) * tw;
+  return acc * tw;
 }
 
 __device__ __forceinline__ float moe_scale_mul_tw(float acc, int exp, float tw) {

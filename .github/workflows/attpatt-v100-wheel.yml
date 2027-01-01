@@ -167,6 +167,7 @@ jobs:
 
       - name: Verify native SM70 code and record provenance
         run: |
+          set -o pipefail
           wheel=$(find dist -maxdepth 1 -name '*.whl' -print -quit)
           test -n "$wheel"
           unpack="$RUNNER_TEMP/v100-wheel-unpack"

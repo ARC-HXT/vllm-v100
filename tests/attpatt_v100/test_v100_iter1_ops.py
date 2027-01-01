@@ -871,7 +871,8 @@ def test_sm70_wave26_round2_sg_v15_attn_v16_gdn_full_gpu():
     assert ops.prefill_gemm_eligible(2048, 20480, 2560)
     assert ops.prefill_gemm_eligible(2048, 2560, 10240)
     assert ops.prefill_gemm_eligible(4096, 24576, 4096)
-    assert not ops.prefill_gemm_eligible(2048, 4096, 12288)
+    assert ops.prefill_gemm_eligible(2048, 4096, 12288)
+    assert not ops.prefill_gemm_eligible(2048, 6144, 4096)
     for M, N, K in ((512, 6144, 4096), (512, 4096, 12288), (2048, 12352, 2560), (2048, 18432, 2560), (2048, 20480, 2560), (2048, 2560, 10240)):
         x = torch.randn(M, K, dtype=torch.float16, device=dev) * 0.05
         w = torch.randn(N, K, dtype=torch.float16, device=dev) * 0.05

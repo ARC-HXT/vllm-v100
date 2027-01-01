@@ -292,16 +292,17 @@ class LinearBase(PluggableLayer):
         self.allow_fp8_block_shape_mismatch = False
         self.quant_method: QuantizeMethodBase
         if quant_config is None:
-            from vllm.attpatt_v100.bf16 import maybe_volta_bf16_linear_method
-
-            self.quant_method = (
-                maybe_volta_bf16_linear_method(self, params_dtype)
-                or UnquantizedLinearMethod()
-            )
+            self.quant_method = UnquantizedLinearMethod()
         elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
             self.quant_method = quant_method
         else:
             raise ValueError("All linear layers should support quant method.")
+        if type(self.quant_method) is UnquantizedLinearMethod:
+            from vllm.attpatt_v100.bf16 import maybe_replace_unquantized_method
+
+            self.quant_method = maybe_replace_unquantized_method(
+                self, self.quant_method, params_dtype
+            )
         self.return_bias = return_bias
         self.disable_tp = disable_tp
         if disable_tp:

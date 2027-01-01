@@ -134,7 +134,7 @@ def main():
                 "--expt-relaxed-constexpr",
                 "--expt-extended-lambda",
                 "-gencode=arch=compute_70,code=sm_70",
-                "--compiler-options", "-fPIC,-O3",
+                "--compiler-options", "-fPIC,-O3,-fvisibility=hidden",
                 "-Xptxas", "-v",
                 *def_flags,
                 *inc_flags,
@@ -142,7 +142,7 @@ def main():
         else:
             cmd = [
                 "g++", "-c", path, "-o", obj,
-                "-std=c++20", "-O3", "-fPIC",
+                "-std=c++20", "-O3", "-fPIC", "-fvisibility=hidden",
                 *common_defs,
                 *includes,
             ]
@@ -227,7 +227,7 @@ def main():
     with open(os.path.join(args.out_dir, "elf.txt"), "w") as f:
         f.write(elf.stdout)
 
-    # Run cuobjdump -sass 0-STL / 0-LDL audit via third_party/volta-bf16/tools/sass_audit.py
+    # Run cuobjdump -sass 0-STL/0-LDL/0-FTZ audit via volta-bf16 sass_audit.py
     sass_audit_py = os.path.join(
         repo_root, "third_party", "volta-bf16", "tools", "sass_audit.py"
     )
@@ -235,6 +235,11 @@ def main():
         os.path.join(cuda_home, "bin", "nvdisasm")
         if os.path.isfile(os.path.join(cuda_home, "bin", "nvdisasm"))
         else None
+    )
+    require_nvdisasm = (
+        os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
+        or os.environ.get("ATTPATT_V100_REQUIRE_NVDISASM", "").strip().lower()
+        in ("1", "true", "yes")
     )
     if os.path.isfile(sass_audit_py) and nvdisasm:
         env = os.environ.copy()
@@ -252,6 +257,14 @@ def main():
             print(f"SASS AUDIT FAILED:\n{sa.stderr}\n{sa.stdout}", file=sys.stderr)
             _cleanup_unqualified_so()
             return 1
+    elif require_nvdisasm:
+        print(
+            f"SASS AUDIT REQUIRED (CI/ATTPATT_V100_REQUIRE_NVDISASM) BUT MISSING: "
+            f"script={os.path.isfile(sass_audit_py)}, nvdisasm={nvdisasm}",
+            file=sys.stderr,
+        )
+        _cleanup_unqualified_so()
+        return 1
     else:
         print(
             f"NOTE: skipping sass_audit (script={os.path.isfile(sass_audit_py)}, "

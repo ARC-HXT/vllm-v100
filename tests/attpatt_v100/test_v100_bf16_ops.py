@@ -652,13 +652,6 @@ def test_fused_sample_topk_bf16() -> None:
         assert int(sampled_ng[row]) in top10[row].tolist()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="v100_sample_topk.cu: an all-NaN row pushes no candidate, s_id[0] stays "
-    "INT_MAX and is emitted as the token id; with logprobs the same row reads "
-    "row_ptr + INT_MAX (illegal address, kills the CUDA context, so that variant "
-    "is not run here). Inherited unchanged from the v100.11 FP16 sampler.",
-)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fused_sample_topk_all_nan_row_returns_valid_token(dtype) -> None:
     """One request with NaN logits must not emit an out-of-vocab token id."""
@@ -1286,7 +1279,8 @@ def test_layerwise_weight_hot_reload_linear_and_tied_embedding(monkeypatch) -> N
 
     assert model.embed_tokens.weight_packed is model.lm_head.weight_packed
     assert model.embed_tokens.weight_exp is model.lm_head.weight_exp
-    assert model.lin_tensor.weight_exp.shape == (1,)
+    assert model.lin_tensor.weight_exp.shape == (64,)
+    assert model.lin_tensor.weight_exp.unique().numel() == 1
     assert model.lin_row.weight_exp.shape == (64,)
 
     # Capture CUDA Graph BEFORE reload to prove device-side weight_exp tracks reload!
@@ -1464,3 +1458,419 @@ assert float((yf - ref_s).norm() / ref_s.norm()) < 5e-3
     )
     ref_post = x_all[:64].float() @ w_ref.float().t()
     assert _rel_l2(y_post, ref_post) < 5e-3
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("temp_val", [0.0, 1.0])
+def test_r65_sampler_all_nan_with_logprobs_and_small_vocab(
+    dtype: torch.dtype, temp_val: float
+) -> None:
+    """A-01: all-NaN + logprobs, V < num_logprobs, and partial-NaN LSE."""
+    dev = torch.device("cuda")
+    # 1) All-NaN row + valid row + partial-NaN row with want_logprobs=True.
+    b, v, n_lp = 3, 2048, 5
+    g = torch.Generator(device=dev).manual_seed(6501)
+    logits = torch.randn(b, v, generator=g, device=dev, dtype=dtype)
+    logits[0] = float("nan")
+    logits[2, 17] = float("nan")  # partial NaN -> LSE must propagate NaN
+    ones_f = torch.ones(b, dtype=torch.float32, device=dev)
+    temps = torch.full((b,), temp_val, dtype=torch.float32, device=dev)
+    mask = torch.zeros((b, (v + 31) // 32), dtype=torch.int32, device=dev)
+    sampled, lp_ids, lp_vals, ranks = v100_ops.fused_sample_topk(
+        logits,
+        torch.arange(b, dtype=torch.int32, device=dev),
+        torch.zeros(b, dtype=torch.int64, device=dev),
+        temps,
+        torch.full((b,), 20, dtype=torch.int32, device=dev),
+        ones_f,
+        torch.zeros(b, dtype=torch.float32, device=dev),
+        torch.full((b,), 11, dtype=torch.int64, device=dev),
+        ones_f,
+        torch.zeros(b, dtype=torch.float32, device=dev),
+        mask,
+        mask,
+        max_k=20,
+        num_logprobs=n_lp,
+        want_logprobs=True,
+        raw_logits_mode=False,
+        has_penalties=False,
+        use_fp64=False,
+    )
+    torch.cuda.synchronize()
+    assert 0 <= int(sampled[0]) < v
+    assert 0 <= int(sampled[1]) < v
+    assert 0 <= int(sampled[2]) < v
+    assert lp_ids is not None and lp_vals is not None and ranks is not None
+    # Row 0 (all-NaN): sampled logprob is NaN, padded top-k slots are -1 / NaN.
+    assert torch.isnan(lp_vals[0]).all()
+    assert (lp_ids[0, 1:] == -1).all()
+    # Row 1 (clean): finite logprobs and valid ids.
+    assert torch.isfinite(lp_vals[1]).all()
+    assert ((lp_ids[1] >= 0) & (lp_ids[1] < v)).all()
+    # Row 2 (partial NaN): COMPUTE_LSE propagates NaN to all logprobs.
+    assert torch.isnan(lp_vals[2]).all()
+
+    # 2) Small vocab V=3 < num_logprobs=5 -> no IMA, OOB slots emit (-1, -inf).
+    v_small = 3
+    logits_s = torch.tensor(
+        [[1.0, 3.0, 2.0]], device=dev, dtype=dtype
+    ).contiguous()
+    ones_1 = torch.ones(1, dtype=torch.float32, device=dev)
+    mask_1 = torch.zeros((1, 1), dtype=torch.int32, device=dev)
+    s_out, ids_s, vals_s, _ = v100_ops.fused_sample_topk(
+        logits_s,
+        torch.zeros(1, dtype=torch.int32, device=dev),
+        torch.zeros(1, dtype=torch.int64, device=dev),
+        torch.full((1,), temp_val, dtype=torch.float32, device=dev),
+        torch.full((1,), 20, dtype=torch.int32, device=dev),
+        ones_1,
+        torch.zeros(1, dtype=torch.float32, device=dev),
+        torch.full((1,), 13, dtype=torch.int64, device=dev),
+        ones_1,
+        torch.zeros(1, dtype=torch.float32, device=dev),
+        mask_1,
+        mask_1,
+        max_k=20,
+        num_logprobs=n_lp,
+        want_logprobs=True,
+        raw_logits_mode=False,
+        has_penalties=False,
+        use_fp64=False,
+    )
+    torch.cuda.synchronize()
+    assert 0 <= int(s_out[0]) < v_small
+    assert ids_s is not None and vals_s is not None
+    assert ids_s[0, 1:4].tolist() == [1, 2, 0]
+    assert ids_s[0, 4:].tolist() == [-1, -1]
+    assert torch.isneginf(vals_s[0, 4:]).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("b,nq,hkv", [(1, 4, 1), (4, 8, 2), (4, 16, 2), (64, 8, 4)])
+def test_r65_decode_attn_zero_seq_len_zeroes_output(
+    dtype: torch.dtype, b: int, nq: int, hkv: int
+) -> None:
+    """A-17: decode_attn_{bf16,fp16} must zero out rows with seq_lens == 0."""
+    dev = torch.device("cuda")
+    d, page, blocks = 128, 16, 16
+    g = torch.Generator(device=dev).manual_seed(6502 + b + nq)
+    q = torch.randn(b, nq, d, generator=g, device=dev, dtype=dtype)
+    kc = torch.randn(blocks, page, hkv, d, generator=g, device=dev, dtype=dtype)
+    vc = torch.randn(blocks, page, hkv, d, generator=g, device=dev, dtype=dtype)
+    bt = torch.zeros((b, 4), dtype=torch.int32, device=dev)
+    seq_lens = torch.full((b,), 32, dtype=torch.int32, device=dev)
+    seq_lens[0] = 0
+    if b >= 4:
+        seq_lens[-1] = 0
+    out = torch.full((b, nq, d), float("nan"), device=dev, dtype=dtype)
+    v100_ops.decode_attention(q, kc, vc, out, bt, seq_lens, scale=d**-0.5)
+    torch.cuda.synchronize()
+    assert torch.equal(out[0], torch.zeros_like(out[0]))
+    if b >= 4:
+        assert torch.equal(out[-1], torch.zeros_like(out[-1]))
+        assert torch.isfinite(out[1]).all()
+
+
+@pytest.mark.parametrize("seq_len,nq,hkv", [(100, 4, 1), (1024, 4, 1), (1024, 8, 1)])
+def test_r65_decode_attn_bf16_extreme_v_1e37_no_overflow(
+    seq_len: int, nq: int, hkv: int
+) -> None:
+    """A-17: decode_attn_bf16 stays finite for V=1e37, L=100..1024 (no +Inf)."""
+    dev = torch.device("cuda")
+    d, page = 128, 16
+    nblk = (seq_len + page - 1) // page
+    q = torch.zeros(1, nq, d, device=dev, dtype=torch.bfloat16)
+    kc = torch.zeros(nblk, page, hkv, d, device=dev, dtype=torch.bfloat16)
+    vc = torch.full((nblk, page, hkv, d), 1e37, device=dev, dtype=torch.bfloat16)
+    bt = torch.arange(nblk, dtype=torch.int32, device=dev).unsqueeze(0)
+    sl = torch.tensor([seq_len], dtype=torch.int32, device=dev)
+    out = torch.empty(1, nq, d, device=dev, dtype=torch.bfloat16)
+    v100_ops.decode_attention_bf16(q, kc, vc, out, bt, sl, scale=d**-0.5)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+    assert float((out.float() - 1e37).abs().max() / 1e37) < 2e-2
+
+
+def test_r65_canonical_bf16_nan_bit_pattern() -> None:
+    """A-17: decode_attn, skinny_gemm, and rmsnorm emit canonical 0x7FC0 NaN."""
+    dev = torch.device("cuda")
+    # 1) rmsnorm_fp16 (BF16)
+    x = torch.full((2, 128), float("nan"), device=dev, dtype=torch.bfloat16)
+    w = torch.ones(128, device=dev, dtype=torch.bfloat16)
+    y_norm = torch.ops._attpatt_v100_ops.rmsnorm_fp16(x, w, 1e-6, False)
+    assert (y_norm.view(torch.uint16) == 0x7FC0).all()
+
+    # 2) skinny_gemm_bf16_packed (M=1 scalar epi & M=16 pair epi)
+    w16 = torch.ones((64, 128), device=dev, dtype=torch.float16)
+    ew = torch.zeros(64, device=dev, dtype=torch.int16)
+    ws = v100_ops.reserve_gemm_workspace(dev, 8 * 1024 * 1024)
+    for m in (1, 16):
+        xm = torch.full((m, 128), float("nan"), device=dev, dtype=torch.bfloat16)
+        ym = torch.empty((m, 64), device=dev, dtype=torch.bfloat16)
+        torch.ops._attpatt_v100_ops.skinny_gemm_bf16_packed(
+            xm, w16, ew, 0, None, ws, ym
+        )
+        assert (ym.view(torch.uint16) == 0x7FC0).all()
+
+    # 3) decode_attn_bf16
+    q = torch.full((1, 4, 128), float("nan"), device=dev, dtype=torch.bfloat16)
+    kc = torch.ones((2, 16, 1, 128), device=dev, dtype=torch.bfloat16)
+    vc = torch.ones((2, 16, 1, 128), device=dev, dtype=torch.bfloat16)
+    bt = torch.tensor([[0, 1]], dtype=torch.int32, device=dev)
+    sl = torch.tensor([16], dtype=torch.int32, device=dev)
+    od = torch.empty((1, 4, 128), device=dev, dtype=torch.bfloat16)
+    v100_ops.decode_attention_bf16(q, kc, vc, od, bt, sl, scale=128.0**-0.5)
+    assert (od.view(torch.uint16) == 0x7FC0).all()
+
+
+def test_r65_rope_wide_cos_sin_table_rejected_and_strided_supported() -> None:
+    """A-17: wide cos_sin_cache [T, 128] with rotary_dim=64 raises; slice works."""
+    dev = torch.device("cuda")
+    t, hq, hk, d, rdim = 8, 4, 2, 128, 64
+    q_sz, kv_sz = hq * d, hk * d
+    g = torch.Generator(device=dev).manual_seed(6503)
+    qkv = torch.randn(
+        t, q_sz + 2 * kv_sz, generator=g, device=dev, dtype=torch.bfloat16
+    )
+    pos = torch.arange(t, dtype=torch.int64, device=dev)
+    cs_wide = torch.randn(16, 128, generator=g, device=dev, dtype=torch.float32)
+
+    with pytest.raises(RuntimeError):
+        torch.ops._attpatt_v100_ops.qkv_rope_inplace_fp16(
+            qkv.clone(), pos, cs_wide, q_sz, kv_sz, d, rdim, True
+        )
+    with pytest.raises(RuntimeError):
+        torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
+            qkv.clone(), None, None, pos, cs_wide, q_sz, kv_sz, d, rdim,
+            1e-6, False, True, False,
+        )
+
+    # Strided slice cs_wide[:, :64] has size(1)==rotary_dim and stride(0)==128.
+    cs_slice = cs_wide[:, :rdim]
+    cs_contig = cs_slice.contiguous()
+    qkv_a, qkv_b = qkv.clone(), qkv.clone()
+    torch.ops._attpatt_v100_ops.qkv_rope_inplace_fp16(
+        qkv_a, pos, cs_slice, q_sz, kv_sz, d, rdim, True
+    )
+    torch.ops._attpatt_v100_ops.qkv_rope_inplace_fp16(
+        qkv_b, pos, cs_contig, q_sz, kv_sz, d, rdim, True
+    )
+    assert torch.equal(qkv_a.view(torch.uint16), qkv_b.view(torch.uint16))
+
+    qkv_c, qkv_d = qkv.clone(), qkv.clone()
+    torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
+        qkv_c, None, None, pos, cs_slice, q_sz, kv_sz, d, rdim,
+        1e-6, False, True, False,
+    )
+    torch.ops._attpatt_v100_ops.fused_qkv_norm_rope_fp16(
+        qkv_d, None, None, pos, cs_contig, q_sz, kv_sz, d, rdim,
+        1e-6, False, True, False,
+    )
+    assert torch.equal(qkv_c.view(torch.uint16), qkv_d.view(torch.uint16))
+
+
+@pytest.mark.parametrize("m", [1, 4, 8, 16, 32, 64])
+def test_r65_skinny_gemm_2b_aligned_bias_rejected_cleanly(m: int) -> None:
+    """A-18: 2B-aligned bias slice triggers clean TORCH_CHECK, never CUDA IMA."""
+    dev = torch.device("cuda")
+    n, k = 512, 256
+    ws = v100_ops.reserve_gemm_workspace(dev, 8 * 1024 * 1024)
+    x16 = torch.randn(m, k, device=dev, dtype=torch.float16)
+    w16 = torch.randn(n, k, device=dev, dtype=torch.float16)
+    y16 = torch.empty(m, n, device=dev, dtype=torch.float16)
+    b_mis = torch.randn(n + 1, device=dev, dtype=torch.float16)[1:]
+    assert (b_mis.data_ptr() & 3) == 2
+    with pytest.raises(RuntimeError, match="4-byte aligned bias"):
+        torch.ops._attpatt_v100_ops.skinny_gemm_fp16(x16, w16, b_mis, ws, y16)
+
+    xb = torch.randn(m, k, device=dev, dtype=torch.bfloat16)
+    yb = torch.empty(m, n, device=dev, dtype=torch.bfloat16)
+    ew = torch.zeros(n, device=dev, dtype=torch.int16)
+    bb_mis = torch.randn(n + 1, device=dev, dtype=torch.bfloat16)[1:]
+    assert (bb_mis.data_ptr() & 3) == 2
+    with pytest.raises(RuntimeError, match="4-byte aligned bias"):
+        torch.ops._attpatt_v100_ops.skinny_gemm_bf16_packed(
+            xb, w16, ew, 0, bb_mis, ws, yb
+        )
+    torch.cuda.synchronize()
+
+
+def test_r65_moe_decode_bf16_non_contiguous_and_misaligned_out() -> None:
+    """A-18: ops.moe_decode_bf16 handles non-contiguous and non-16B-aligned out."""
+    dev = torch.device("cuda")
+    m, k, n_inter, e, topk = 4, 128, 64, 4, 2
+    g = torch.Generator(device=dev).manual_seed(6504)
+    x = torch.randn(m, k, generator=g, device=dev, dtype=torch.bfloat16) * 0.25
+    w1 = torch.randn(e, 2 * n_inter, k, generator=g, device=dev, dtype=torch.float16)
+    w2 = torch.randn(e, k, n_inter, generator=g, device=dev, dtype=torch.float16)
+    ew1 = torch.zeros((e, 2 * n_inter), dtype=torch.int16, device=dev)
+    ew2 = torch.zeros((e, k), dtype=torch.int16, device=dev)
+    topk_ids = torch.tensor(
+        [[0, 1], [1, 2], [2, 3], [3, 0]], dtype=torch.int32, device=dev
+    )
+    topk_w = torch.full((m, topk), 0.5, dtype=torch.float32, device=dev)
+
+    ref = v100_ops.moe_decode_bf16(
+        x, w1, w2, topk_w, topk_ids, ew1_rows=ew1, ew2_rows=ew2
+    )
+    # 1) Non-contiguous strided slice out
+    big = torch.zeros(m, k * 2, device=dev, dtype=torch.bfloat16)
+    out_nc = big[:, :k]
+    assert not out_nc.is_contiguous()
+    res_nc = v100_ops.moe_decode_bf16(
+        x, w1, w2, topk_w, topk_ids, out=out_nc, ew1_rows=ew1, ew2_rows=ew2
+    )
+    assert res_nc.data_ptr() == out_nc.data_ptr()
+    assert torch.equal(out_nc.view(torch.uint16), ref.view(torch.uint16))
+
+    # 2) Contiguous but 2B-aligned (non-16B-aligned) out
+    flat = torch.zeros(m * k + 1, device=dev, dtype=torch.bfloat16)
+    out_mis = flat[1:].view(m, k)
+    assert (out_mis.data_ptr() & 15) != 0
+    res_mis = v100_ops.moe_decode_bf16(
+        x, w1, w2, topk_w, topk_ids, out=out_mis, ew1_rows=ew1, ew2_rows=ew2
+    )
+    assert res_mis.data_ptr() == out_mis.data_ptr()
+    assert torch.equal(out_mis.view(torch.uint16), ref.view(torch.uint16))
+
+
+def test_r65_mla_peak_reserve_cuda_graph_and_alignment() -> None:
+    """A-06: MLA peak workspace reserve supports B=1 CG capture; misaligned fails."""
+    dev = torch.device("cuda")
+    v100_ops.clear_caches()
+    h, page, nblk = 128, 16, 8
+    need = v100_ops.mla_decode_max_workspace_floats(256, h, 0)
+    assert need == 5_131_776
+    v100_ops.reserve_mla_workspace(dev, need)
+
+    q = torch.randn(1, h, 576, device=dev, dtype=torch.float16)
+    kv = torch.randn(nblk, page, 576, device=dev, dtype=torch.float16)
+    bt = torch.arange(nblk, dtype=torch.int32, device=dev).unsqueeze(0)
+    sl = torch.tensor([64], dtype=torch.int32, device=dev)
+    out = torch.empty(1, h, 512, device=dev, dtype=torch.float16)
+    lse = torch.empty(1, h, device=dev, dtype=torch.float32)
+
+    # Warmup outside capture, then capture B=1 with small 1-split external workspace
+    # so mla_decode falls back to the pre-reserved peak workspace inside capture!
+    small_ws = torch.empty(65664, dtype=torch.float32, device=dev)
+    v100_ops.mla_decode(q, kv, bt, sl, out, lse, scale=576.0**-0.5, workspace=small_ws)
+    torch.cuda.synchronize()
+    cg = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(cg):
+        v100_ops.mla_decode(
+            q, kv, bt, sl, out, lse, scale=576.0**-0.5, workspace=small_ws
+        )
+    out.zero_()
+    cg.replay()
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+
+    # Misaligned q/kv_cache/out rejected cleanly via TORCH_CHECK.
+    q_mis = torch.randn(1 * h * 576 + 1, device=dev, dtype=torch.float16)[1:].view(
+        1, h, 576
+    )
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        v100_ops.mla_decode(q_mis, kv, bt, sl, out, lse, scale=576.0**-0.5)
+    out_mis = torch.empty(1 * h * 512 + 1, device=dev, dtype=torch.float16)[1:].view(
+        1, h, 512
+    )
+    with pytest.raises(RuntimeError, match="4-byte aligned"):
+        v100_ops.mla_decode(q, kv, bt, sl, out_mis, lse, scale=576.0**-0.5)
+
+
+def test_r65_opcheck_all_fp16_and_bf16_meta_and_schema() -> None:
+    """A-15: torch.library.opcheck passes schema + FakeTensor for all 7 FP16 ops."""
+    dev = torch.device("cuda")
+    ns = torch.ops._attpatt_v100_ops
+    checks = ("test_schema", "test_faketensor")
+
+    # 1. skinny_gemm_fp16
+    ws = v100_ops.reserve_gemm_workspace(dev, 8 * 1024 * 1024)
+    x = torch.randn(8, 128, device=dev, dtype=torch.float16)
+    w = torch.randn(64, 128, device=dev, dtype=torch.float16)
+    y = torch.empty(8, 64, device=dev, dtype=torch.float16)
+    torch.library.opcheck(
+        ns.skinny_gemm_fp16.default, (x, w, None, ws, y), test_utils=checks
+    )
+
+    # 2. moe_decode_fp16
+    w1 = torch.randn(4, 128, 128, device=dev, dtype=torch.float16)
+    w2 = torch.randn(4, 128, 64, device=dev, dtype=torch.float16)
+    tw = torch.full((2, 2), 0.5, device=dev, dtype=torch.float32)
+    ti = torch.tensor([[0, 1], [2, 3]], device=dev, dtype=torch.int32)
+    inter = torch.empty(4, 64, device=dev, dtype=torch.float16)
+    c3 = torch.empty(4, 128, device=dev, dtype=torch.float16)
+    sc = torch.empty(4096, device=dev, dtype=torch.int32)
+    om = torch.empty(2, 128, device=dev, dtype=torch.float16)
+    torch.library.opcheck(
+        ns.moe_decode_fp16.default,
+        (x[:2], w1, w2, tw, ti, None, inter, c3, sc, om),
+        test_utils=checks,
+    )
+
+    # 3. decode_attn_fp16
+    q = torch.randn(1, 4, 128, device=dev, dtype=torch.float16)
+    kc = torch.randn(2, 16, 1, 128, device=dev, dtype=torch.float16)
+    vc = torch.randn(2, 16, 1, 128, device=dev, dtype=torch.float16)
+    od = torch.empty_like(q)
+    bt = torch.tensor([[0, 1]], device=dev, dtype=torch.int32)
+    sl = torch.tensor([16], device=dev, dtype=torch.int32)
+    sf = torch.empty(262144, device=dev, dtype=torch.float32)
+    torch.library.opcheck(
+        ns.decode_attn_fp16.default,
+        (q, kc, vc, od, bt, sl, sf, 128.0**-0.5, 0, 0.0),
+        test_utils=checks,
+    )
+
+    # 4. fused_sample_topk_fp16
+    lg = torch.randn(2, 128, device=dev, dtype=torch.float16)
+    im = torch.arange(2, device=dev, dtype=torch.int32)
+    ps = torch.zeros(2, device=dev, dtype=torch.int64)
+    ones = torch.ones(2, device=dev, dtype=torch.float32)
+    zeros = torch.zeros(2, device=dev, dtype=torch.float32)
+    tk = torch.full((2,), 10, device=dev, dtype=torch.int32)
+    sd = torch.full((2,), 1, device=dev, dtype=torch.int64)
+    msk = torch.zeros((2, 4), device=dev, dtype=torch.int32)
+    ssc = torch.empty(65536, device=dev, dtype=torch.int32)
+    so = torch.empty(2, device=dev, dtype=torch.int64)
+    lpi = torch.empty(2, 1, device=dev, dtype=torch.int64)
+    lpv = torch.empty(2, 1, device=dev, dtype=torch.float32)
+    rk = torch.empty(2, device=dev, dtype=torch.int64)
+    torch.library.opcheck(
+        ns.fused_sample_topk_fp16.default,
+        (lg, im, ps, ones, tk, ones, zeros, sd, ones, zeros, msk, msk,
+         ssc, so, lpi, lpv, rk, 10, 0, False, False, False, False),
+        test_utils=checks,
+    )
+
+    # 5. mla_decode_fp16
+    qm = torch.randn(1, 16, 576, device=dev, dtype=torch.float16)
+    kvm = torch.randn(2, 16, 576, device=dev, dtype=torch.float16)
+    omla = torch.empty(1, 16, 512, device=dev, dtype=torch.float16)
+    lsem = torch.empty(1, 16, device=dev, dtype=torch.float32)
+    wsm = torch.empty(1024 * 1024, device=dev, dtype=torch.float32)
+    torch.library.opcheck(
+        ns.mla_decode_fp16.default,
+        (qm, kvm, bt, sl, omla, lsem, wsm, 576.0**-0.5, 0, 1),
+        test_utils=checks,
+    )
+
+    # 6. prefill_gemm_fp16
+    xp = torch.randn(512, 4096, device=dev, dtype=torch.float16)
+    wp = torch.randn(4096, 4096, device=dev, dtype=torch.float16)
+    yp = torch.empty(512, 4096, device=dev, dtype=torch.float16)
+    torch.library.opcheck(
+        ns.prefill_gemm_fp16.default,
+        (xp, wp, None, yp),
+        test_utils=checks,
+    )
+
+    # 7. sw_prefill_fp16
+    qp = torch.randn(16, 4, 128, device=dev, dtype=torch.float16)
+    op = torch.empty_like(qp)
+    cu = torch.tensor([0, 16], device=dev, dtype=torch.int32)
+    torch.library.opcheck(
+        ns.sw_prefill_fp16.default,
+        (qp, kc, vc, op, bt, cu, sl, 16, 128.0**-0.5, 0, 0.0),
+        test_utils=checks,
+    )

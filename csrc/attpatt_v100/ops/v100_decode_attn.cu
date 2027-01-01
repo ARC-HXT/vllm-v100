@@ -11,6 +11,7 @@
 //   4. High-occupancy 2-warp-group G=8 split kernel (256 threads = 2x4-head warp groups sharing
 //      s_blk/s_off & Volta L1 K/V): drops G=8 regs from 182 -> ~120 (2x occupancy for Llama-70B
 //      TP=8, Qwen3-32B/72B, Qwen3.5-35B TP=1, Gemma-4 G=8!).
+#include "format.cuh"
 #include <torch/all.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -129,7 +130,7 @@ __device__ __forceinline__ float2 attn_u32_to_f2(uint32_t u) {
 template <bool IS_BF16>
 __device__ __forceinline__ AttnElemT<IS_BF16> attn_f32_to_elem(float v) {
   if constexpr (IS_BF16) {
-    return __float2bfloat16_rn(v);
+    return volta_bf16::core::f32_to_bf16_rn(v);
   } else {
     return __float2half_rn(v);
   }
@@ -138,11 +139,24 @@ __device__ __forceinline__ AttnElemT<IS_BF16> attn_f32_to_elem(float v) {
 template <bool IS_BF16>
 __device__ __forceinline__ uint32_t attn_f2_to_u32(float a, float b) {
   if constexpr (IS_BF16) {
-    const __nv_bfloat162 b2 = __floats2bfloat162_rn(a, b);
-    return *reinterpret_cast<const uint32_t*>(&b2);
+    return volta_bf16::core::f32x2_to_bf16x2_rn(a, b);
   } else {
     const half2 h2 = __floats2half2_rn(a, b);
     return *reinterpret_cast<const uint32_t*>(&h2);
+  }
+}
+
+template <int D, int NT, bool IS_BF16>
+__device__ __forceinline__ void attn_zero_out_row(
+    AttnElemT<IS_BF16>* __restrict__ out,
+    int32_t b, int32_t h, int32_t gq, int64_t s_o0, int64_t s_o1) {
+  constexpr int D2 = D / 2;
+  const int tid = threadIdx.x;
+  for (int idx = tid; idx < gq * D2; idx += NT) {
+    const int g = idx / D2;
+    const int d0 = (idx - g * D2) * 2;
+    const int qh = h * gq + g;
+    *reinterpret_cast<uint32_t*>(&out[b * s_o0 + qh * s_o1 + d0]) = 0u;
   }
 }
 
@@ -181,7 +195,7 @@ __device__ __forceinline__ void attn_b1_plan(
     int32_t& out_nseg, int32_t& out_len) {
   const int32_t span = attn_span_of(L, window);
   if (span <= 0) {
-    out_nseg = 0;
+    out_nseg = 1;
     out_len = 0;
     return;
   }
@@ -215,7 +229,7 @@ __device__ __forceinline__ bool attn_inline_uniform_check_le32(
   }
   if (mx != mn) return false;
   if (mx <= 0) {
-    out_nseg = 0;
+    out_nseg = 1;
     out_len = 0;
     return true;
   }
@@ -306,11 +320,15 @@ __device__ __forceinline__ void attn_inline_plan_le64(
           ++cur_sum;
         }
         int32_t len = 0;
-        if (lane < B && span > 0) {
-          len = (span + nseg - 1) / nseg;
-          nseg = (span + len - 1) / len;
+        if (lane < B) {
+          if (span > 0) {
+            len = (span + nseg - 1) / nseg;
+            nseg = (span + len - 1) / len;
+          } else {
+            nseg = 1;
+          }
+          s_seglen[lane] = len;
         }
-        if (lane < B) s_seglen[lane] = len;
         int32_t x = nseg;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
@@ -409,10 +427,16 @@ __device__ __forceinline__ void attn_inline_plan_le64(
       if (sp0 > 0) {
         len0 = (sp0 + ns0 - 1) / ns0;
         ns0 = (sp0 + len0 - 1) / len0;
+      } else {
+        ns0 = 1;
       }
-      if (sp1 > 0) {
-        len1 = (sp1 + ns1 - 1) / ns1;
-        ns1 = (sp1 + len1 - 1) / len1;
+      if (lane + 32 < B) {
+        if (sp1 > 0) {
+          len1 = (sp1 + ns1 - 1) / ns1;
+          ns1 = (sp1 + len1 - 1) / len1;
+        } else {
+          ns1 = 1;
+        }
       }
       s_seglen[lane] = len0;
       if (lane + 32 < B) s_seglen[lane + 32] = len1;
@@ -480,6 +504,9 @@ __global__ void __launch_bounds__(256) attn_plan_kernel(
         nseg = (span + seglen - 1) / seglen;
         len = (span + nseg - 1) / nseg;
         nseg = (span + len - 1) / len;
+      } else {
+        nseg = 1;
+        len = 0;
       }
       seg_len[i] = len;
     }
@@ -595,7 +622,6 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
     first_item = item;
     L = __ldg(lens + b);
     len = attn_span_of(L, window);
-    if (len <= 0) return;
   } else if (plan_mode == 1) {
     b = 0;
     L = __ldg(lens);
@@ -635,7 +661,6 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
         first_item = item;
         L = __ldg(lens + b);
         len = attn_span_of(L, window);
-        if (len <= 0) return;
       } else {
         if (item >= offsets[B]) return;
         int lo = 0, hi = B - 1;
@@ -651,6 +676,10 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
         L = __ldg(lens + b);
       }
     }
+  }
+  if (len <= 0) {
+    attn_zero_out_row<D, NT, IS_BF16>(out, b, h, gq, s_o0, s_o1);
+    return;
   }
   const int nq = hkv * gq;
 
@@ -879,14 +908,27 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
     }
     __syncthreads();
 
+    float p_scale[G];
 #pragma unroll
     for (int g = 0; g < G; ++g) {
       float v = 0.0f;
 #pragma unroll
       for (int w = 0; w < NW; ++w) v += red_sum[g][w];
-      l_run[g] = l_run[g] * alpha[g] + v;
+      if constexpr (IS_BF16) {
+        const float l_old_scaled = l_run[g] * alpha[g];
+        const float l_new = l_old_scaled + v;
+        const float inv_l_new = (l_new == 0.0f) ? 0.0f : (1.0f / l_new);
+        const float acc_scale = l_old_scaled * inv_l_new;
+        l_run[g] = l_new;
+        p_scale[g] = inv_l_new;
 #pragma unroll
-      for (int e = 0; e < ATTN_VEC; ++e) acc[g][e] *= alpha[g];
+        for (int e = 0; e < ATTN_VEC; ++e) acc[g][e] *= acc_scale;
+      } else {
+        l_run[g] = l_run[g] * alpha[g] + v;
+        p_scale[g] = 1.0f;
+#pragma unroll
+        for (int e = 0; e < ATTN_VEC; ++e) acc[g][e] *= alpha[g];
+      }
     }
 
     for (int t0 = slot; t0 < nc; t0 += SLOTS * UNROLL) {
@@ -913,10 +955,11 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
           const float2 f3 = attn_u32_to_f2<IS_BF16>(v[u].w);
 #pragma unroll
           for (int g = 0; g < G; ++g) {
-            acc[g][0] = fmaf(p[g], f0.x, acc[g][0]); acc[g][1] = fmaf(p[g], f0.y, acc[g][1]);
-            acc[g][2] = fmaf(p[g], f1.x, acc[g][2]); acc[g][3] = fmaf(p[g], f1.y, acc[g][3]);
-            acc[g][4] = fmaf(p[g], f2.x, acc[g][4]); acc[g][5] = fmaf(p[g], f2.y, acc[g][5]);
-            acc[g][6] = fmaf(p[g], f3.x, acc[g][6]); acc[g][7] = fmaf(p[g], f3.y, acc[g][7]);
+            const float pg = IS_BF16 ? (p[g] * p_scale[g]) : p[g];
+            acc[g][0] = fmaf(pg, f0.x, acc[g][0]); acc[g][1] = fmaf(pg, f0.y, acc[g][1]);
+            acc[g][2] = fmaf(pg, f1.x, acc[g][2]); acc[g][3] = fmaf(pg, f1.y, acc[g][3]);
+            acc[g][4] = fmaf(pg, f2.x, acc[g][4]); acc[g][5] = fmaf(pg, f2.y, acc[g][5]);
+            acc[g][6] = fmaf(pg, f3.x, acc[g][6]); acc[g][7] = fmaf(pg, f3.y, acc[g][7]);
           }
         }
       }
@@ -963,7 +1006,7 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
       for (int idx = tid; idx < gq * D2; idx += NT) {
         const int g = idx / D2;
         const int d0 = (idx - g * D2) * 2;
-        const float inv = 1.0f / (stat[1][g] + 1e-30f);
+        const float inv = IS_BF16 ? 1.0f : (1.0f / (stat[1][g] + 1e-30f));
         float o0 = 0.0f, o1 = 0.0f;
 #pragma unroll
         for (int pr = 0; pr < PR; ++pr) {
@@ -1013,7 +1056,7 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
       __syncthreads();
       const int qh = h * gq + g;
       if (single) {
-        const float inv = 1.0f / (stat[1][g] + 1e-30f);
+        const float inv = IS_BF16 ? 1.0f : (1.0f / (stat[1][g] + 1e-30f));
         for (int d2 = tid; d2 < D / 2; d2 += NT) {
           float o0 = 0.0f, o1 = 0.0f;
 #pragma unroll
@@ -1085,11 +1128,21 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
           for (int s = lane; s < nseg; s += 32) {
             const int64_t idx = static_cast<int64_t>(first_item + s) * nq + qh;
             const float ms = attn_ld_cg_f32(&max_logits[idx]);
-            const float w = (ms > -FLT_MAX * 0.5f) ? attn_exp2f(ms - g_max) : 0.0f;
-            if (s < W_CAP) my_w[s] = w;
-            ls += w * attn_ld_cg_f32(&exp_sums[idx]);
+            const float es = attn_ld_cg_f32(&exp_sums[idx]);
+            if constexpr (IS_BF16) {
+              const float w = (ms > -FLT_MAX * 0.5f) ? (attn_exp2f(ms - g_max) * es) : 0.0f;
+              if (s < W_CAP) my_w[s] = w;
+              ls += w;
+            } else {
+              const float w = (ms > -FLT_MAX * 0.5f) ? attn_exp2f(ms - g_max) : 0.0f;
+              if (s < W_CAP) my_w[s] = w;
+              ls += w * es;
+            }
           }
-          const float inv_l = 1.0f / (attn_warp_sum(ls) + 1e-30f);
+          const float tot_ls = attn_warp_sum(ls);
+          const float inv_l = IS_BF16
+                                  ? ((tot_ls == 0.0f) ? 0.0f : (1.0f / tot_ls))
+                                  : (1.0f / (tot_ls + 1e-30f));
           __syncwarp();
 
           constexpr int D4_PW = D4 / WPG;
@@ -1106,19 +1159,26 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
             if (s < W_CAP) {
               w = my_w[s];
             } else {
-              const float ms = attn_ld_cg_f32(&max_logits[static_cast<int64_t>(first_item + s) * nq + qh]);
-              w = (ms > -FLT_MAX * 0.5f) ? attn_exp2f(ms - g_max) : 0.0f;
+              const int64_t idx = static_cast<int64_t>(first_item + s) * nq + qh;
+              const float ms = attn_ld_cg_f32(&max_logits[idx]);
+              if constexpr (IS_BF16) {
+                w = (ms > -FLT_MAX * 0.5f) ? (attn_exp2f(ms - g_max) * attn_ld_cg_f32(&exp_sums[idx])) : 0.0f;
+              } else {
+                w = (ms > -FLT_MAX * 0.5f) ? attn_exp2f(ms - g_max) : 0.0f;
+              }
             }
+            const float we = IS_BF16 ? (w * inv_l) : w;
             const int64_t row4 = static_cast<int64_t>(first_item + s) * stride4 + base4;
 #pragma unroll
             for (int v = 0; v < VPL; ++v) {
               const float4 fv = attn_ld_cg_f4(tmp4 + row4 + v * 32);
-              acc_v[v].x = fmaf(w, fv.x, acc_v[v].x);
-              acc_v[v].y = fmaf(w, fv.y, acc_v[v].y);
-              acc_v[v].z = fmaf(w, fv.z, acc_v[v].z);
-              acc_v[v].w = fmaf(w, fv.w, acc_v[v].w);
+              acc_v[v].x = fmaf(we, fv.x, acc_v[v].x);
+              acc_v[v].y = fmaf(we, fv.y, acc_v[v].y);
+              acc_v[v].z = fmaf(we, fv.z, acc_v[v].z);
+              acc_v[v].w = fmaf(we, fv.w, acc_v[v].w);
             }
           }
+          const float out_mul = IS_BF16 ? 1.0f : inv_l;
           AttnElemT<IS_BF16>* out_row = &out[b * s_o0 + qh * s_o1];
           const bool out_u2_aligned = (reinterpret_cast<uintptr_t>(out_row) & 7) == 0;
           if (out_u2_aligned) {
@@ -1126,8 +1186,8 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
 #pragma unroll
             for (int v = 0; v < VPL; ++v) {
               uint2 out2;
-              out2.x = attn_f2_to_u32<IS_BF16>(acc_v[v].x * inv_l, acc_v[v].y * inv_l);
-              out2.y = attn_f2_to_u32<IS_BF16>(acc_v[v].z * inv_l, acc_v[v].w * inv_l);
+              out2.x = attn_f2_to_u32<IS_BF16>(acc_v[v].x * out_mul, acc_v[v].y * out_mul);
+              out2.y = attn_f2_to_u32<IS_BF16>(acc_v[v].z * out_mul, acc_v[v].w * out_mul);
               out_u2[v * 32] = out2;
             }
           } else {
@@ -1135,10 +1195,10 @@ __global__ void __launch_bounds__(NT, (NT == 128) ? 4 : 2) attn_split_kernel(
 #pragma unroll
             for (int v = 0; v < VPL; ++v) {
               const int dc = col_base + v * 128;
-              out_row[dc] = attn_f32_to_elem<IS_BF16>(acc_v[v].x * inv_l);
-              out_row[dc + 1] = attn_f32_to_elem<IS_BF16>(acc_v[v].y * inv_l);
-              out_row[dc + 2] = attn_f32_to_elem<IS_BF16>(acc_v[v].z * inv_l);
-              out_row[dc + 3] = attn_f32_to_elem<IS_BF16>(acc_v[v].w * inv_l);
+              out_row[dc] = attn_f32_to_elem<IS_BF16>(acc_v[v].x * out_mul);
+              out_row[dc + 1] = attn_f32_to_elem<IS_BF16>(acc_v[v].y * out_mul);
+              out_row[dc + 2] = attn_f32_to_elem<IS_BF16>(acc_v[v].z * out_mul);
+              out_row[dc + 3] = attn_f32_to_elem<IS_BF16>(acc_v[v].w * out_mul);
             }
           }
         }
@@ -1203,7 +1263,6 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
     nseg = 1;
     L = lens[b];
     len = attn_span_of(L, window);
-    if (len <= 0) return;
   } else if (plan_mode == 1) {
     b = 0;
     L = lens[0];
@@ -1240,7 +1299,6 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
         nseg = 1;
         L = __ldg(lens + b);
         len = attn_span_of(L, window);
-        if (len <= 0) return;
       } else {
         if (item >= offsets[B]) return;
         int lo = 0, hi = B - 1;
@@ -1255,6 +1313,10 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
         L = lens[b];
       }
     }
+  }
+  if (len <= 0) {
+    attn_zero_out_row<D, 256, IS_BF16>(out, b, h, gq, s_o0, s_o1);
+    return;
   }
   const int nq = hkv * gq;
 
@@ -1485,14 +1547,27 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
     }
     __syncthreads();
 
+    float p_scale[GH];
 #pragma unroll
     for (int g = 0; g < GH; ++g) {
       float v = 0.0f;
 #pragma unroll
       for (int w = 0; w < ATTN_NW; ++w) v += red_sum[wg][g][w];
-      l_run[g] = l_run[g] * alpha[g] + v;
+      if constexpr (IS_BF16) {
+        const float l_old_scaled = l_run[g] * alpha[g];
+        const float l_new = l_old_scaled + v;
+        const float inv_l_new = (l_new == 0.0f) ? 0.0f : (1.0f / l_new);
+        const float acc_scale = l_old_scaled * inv_l_new;
+        l_run[g] = l_new;
+        p_scale[g] = inv_l_new;
 #pragma unroll
-      for (int e = 0; e < ATTN_VEC; ++e) acc[g][e] *= alpha[g];
+        for (int e = 0; e < ATTN_VEC; ++e) acc[g][e] *= acc_scale;
+      } else {
+        l_run[g] = l_run[g] * alpha[g] + v;
+        p_scale[g] = 1.0f;
+#pragma unroll
+        for (int e = 0; e < ATTN_VEC; ++e) acc[g][e] *= alpha[g];
+      }
     }
 
     for (int t0 = slot; t0 < nc; t0 += SLOTS * UNROLL) {
@@ -1519,10 +1594,11 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
           const float2 f3 = attn_u32_to_f2<IS_BF16>(v[u].w);
 #pragma unroll
           for (int g = 0; g < GH; ++g) {
-            acc[g][0] = fmaf(p[g], f0.x, acc[g][0]); acc[g][1] = fmaf(p[g], f0.y, acc[g][1]);
-            acc[g][2] = fmaf(p[g], f1.x, acc[g][2]); acc[g][3] = fmaf(p[g], f1.y, acc[g][3]);
-            acc[g][4] = fmaf(p[g], f2.x, acc[g][4]); acc[g][5] = fmaf(p[g], f2.y, acc[g][5]);
-            acc[g][6] = fmaf(p[g], f3.x, acc[g][6]); acc[g][7] = fmaf(p[g], f3.y, acc[g][7]);
+            const float pg = IS_BF16 ? (p[g] * p_scale[g]) : p[g];
+            acc[g][0] = fmaf(pg, f0.x, acc[g][0]); acc[g][1] = fmaf(pg, f0.y, acc[g][1]);
+            acc[g][2] = fmaf(pg, f1.x, acc[g][2]); acc[g][3] = fmaf(pg, f1.y, acc[g][3]);
+            acc[g][4] = fmaf(pg, f2.x, acc[g][4]); acc[g][5] = fmaf(pg, f2.y, acc[g][5]);
+            acc[g][6] = fmaf(pg, f3.x, acc[g][6]); acc[g][7] = fmaf(pg, f3.y, acc[g][7]);
           }
         }
       }
@@ -1561,7 +1637,7 @@ __global__ void __launch_bounds__(256, 2) attn_split_g8_kernel(
     __syncthreads();
     if (ga < gq) {
       const int qh = h * gq + ga;
-      const float inv = 1.0f / (stat[wg][1][g] + 1e-30f);
+      const float inv = IS_BF16 ? 1.0f : (1.0f / (stat[wg][1][g] + 1e-30f));
       for (int d = ltid; d < D; d += ATTN_NT) {
         float o = 0.0f;
 #pragma unroll
@@ -1644,7 +1720,8 @@ __global__ void __launch_bounds__(128, 4) attn_combine_parallel_kernel(
   const int lane = tid & 31;
   const int d2_col = (d_tile >> 1) + lane;
 
-  __shared__ float s_red[4];
+  __shared__ float s_red_m[4];
+  __shared__ float s_red_l[4];
   __shared__ float s_w[512];
   __shared__ float2 s_acc[4][32];
 
@@ -1655,38 +1732,54 @@ __global__ void __launch_bounds__(128, 4) attn_combine_parallel_kernel(
     const float ml = (tid < nseg) ? __ldg(max_logits + idx) : -FLT_MAX;
     const float es = (tid < nseg) ? __ldg(exp_sums + idx) : 0.0f;
     float mx = attn_warp_max(ml);
-    if (lane == 0) s_red[warp] = mx;
+    if (lane == 0) s_red_m[warp] = mx;
     __syncthreads();
-    g_max = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
+    g_max = fmaxf(fmaxf(s_red_m[0], s_red_m[1]), fmaxf(s_red_m[2], s_red_m[3]));
 
-    const float w = (tid < nseg && ml > -FLT_MAX * 0.5f) ? attn_exp2f(ml - g_max) : 0.0f;
+    float w, term;
+    if constexpr (IS_BF16) {
+      w = (tid < nseg && ml > -FLT_MAX * 0.5f) ? (attn_exp2f(ml - g_max) * es) : 0.0f;
+      term = w;
+    } else {
+      w = (tid < nseg && ml > -FLT_MAX * 0.5f) ? attn_exp2f(ml - g_max) : 0.0f;
+      term = w * es;
+    }
     if (tid < nseg) s_w[tid] = w;
-    float ls = attn_warp_sum(w * es);
-    if (lane == 0) s_red[warp] = ls;
+    float ls = attn_warp_sum(term);
+    if (lane == 0) s_red_l[warp] = ls;
     __syncthreads();
-    inv_l = 1.0f / ((s_red[0] + s_red[1]) + (s_red[2] + s_red[3]) + 1e-30f);
+    const float tot_l = (s_red_l[0] + s_red_l[1]) + (s_red_l[2] + s_red_l[3]);
+    inv_l = IS_BF16 ? ((tot_l == 0.0f) ? 0.0f : (1.0f / tot_l)) : (1.0f / (tot_l + 1e-30f));
   } else {
     float mx = -FLT_MAX;
     for (int s = tid; s < nseg; s += 128) {
       mx = fmaxf(mx, __ldg(max_logits + static_cast<int64_t>(first + s) * nq + qh));
     }
     mx = attn_warp_max(mx);
-    if (lane == 0) s_red[warp] = mx;
+    if (lane == 0) s_red_m[warp] = mx;
     __syncthreads();
-    g_max = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
+    g_max = fmaxf(fmaxf(s_red_m[0], s_red_m[1]), fmaxf(s_red_m[2], s_red_m[3]));
 
     float ls = 0.0f;
     for (int s = tid; s < nseg; s += 128) {
       const int64_t idx = static_cast<int64_t>(first + s) * nq + qh;
       const float ms = __ldg(max_logits + idx);
-      const float w = (ms > -FLT_MAX * 0.5f) ? attn_exp2f(ms - g_max) : 0.0f;
-      if (s < 512) s_w[s] = w;
-      ls += w * __ldg(exp_sums + idx);
+      const float es = __ldg(exp_sums + idx);
+      if constexpr (IS_BF16) {
+        const float w = (ms > -FLT_MAX * 0.5f) ? (attn_exp2f(ms - g_max) * es) : 0.0f;
+        if (s < 512) s_w[s] = w;
+        ls += w;
+      } else {
+        const float w = (ms > -FLT_MAX * 0.5f) ? attn_exp2f(ms - g_max) : 0.0f;
+        if (s < 512) s_w[s] = w;
+        ls += w * es;
+      }
     }
     ls = attn_warp_sum(ls);
-    if (lane == 0) s_red[warp] = ls;
+    if (lane == 0) s_red_l[warp] = ls;
     __syncthreads();
-    inv_l = 1.0f / ((s_red[0] + s_red[1]) + (s_red[2] + s_red[3]) + 1e-30f);
+    const float tot_l = (s_red_l[0] + s_red_l[1]) + (s_red_l[2] + s_red_l[3]);
+    inv_l = IS_BF16 ? ((tot_l == 0.0f) ? 0.0f : (1.0f / tot_l)) : (1.0f / (tot_l + 1e-30f));
   }
 
   float2 acc = make_float2(0.0f, 0.0f);
@@ -1698,12 +1791,18 @@ __global__ void __launch_bounds__(128, 4) attn_combine_parallel_kernel(
     if (s < 512) {
       w = s_w[s];
     } else {
-      const float ms = __ldg(max_logits + static_cast<int64_t>(first + s) * nq + qh);
-      w = (ms > -FLT_MAX * 0.5f) ? attn_exp2f(ms - g_max) : 0.0f;
+      const int64_t idx = static_cast<int64_t>(first + s) * nq + qh;
+      const float ms = __ldg(max_logits + idx);
+      if constexpr (IS_BF16) {
+        w = (ms > -FLT_MAX * 0.5f) ? (attn_exp2f(ms - g_max) * __ldg(exp_sums + idx)) : 0.0f;
+      } else {
+        w = (ms > -FLT_MAX * 0.5f) ? attn_exp2f(ms - g_max) : 0.0f;
+      }
     }
+    const float we = IS_BF16 ? (w * inv_l) : w;
     const float2 v = __ldg(tmp2 + static_cast<int64_t>(first + s) * stride2 + qh_off2);
-    acc.x = fmaf(w, v.x, acc.x);
-    acc.y = fmaf(w, v.y, acc.y);
+    acc.x = fmaf(we, v.x, acc.x);
+    acc.y = fmaf(we, v.y, acc.y);
   }
   s_acc[warp][lane] = acc;
   __syncthreads();
@@ -1713,8 +1812,9 @@ __global__ void __launch_bounds__(128, 4) attn_combine_parallel_kernel(
     const float2 a1 = s_acc[1][lane];
     const float2 a2 = s_acc[2][lane];
     const float2 a3 = s_acc[3][lane];
-    const float tx = ((a0.x + a1.x) + (a2.x + a3.x)) * inv_l;
-    const float ty = ((a0.y + a1.y) + (a2.y + a3.y)) * inv_l;
+    const float out_mul = IS_BF16 ? 1.0f : inv_l;
+    const float tx = ((a0.x + a1.x) + (a2.x + a3.x)) * out_mul;
+    const float ty = ((a0.y + a1.y) + (a2.y + a3.y)) * out_mul;
     *reinterpret_cast<uint32_t*>(&out[b * s_o0 + qh * s_o1 + d_tile + lane * 2]) =
         attn_f2_to_u32<IS_BF16>(tx, ty);
   }

@@ -141,11 +141,17 @@ def from_layer_logits_processor(
     lora_config: LoRAConfig,
     model_config: PreTrainedConfig | None = None,
 ) -> LogitsProcessorWithLoRA:
+    lm_weight = getattr(lm_head, "weight", None)
+    if lm_weight is not None:
+        lm_dtype, lm_device = lm_weight.dtype, lm_weight.device
+    else:
+        lm_dtype = lm_head.params_dtype
+        lm_device = lm_head.weight_packed.device
     ret = LogitsProcessorWithLoRA(
         layer,
         lm_head.embedding_dim,
-        lm_head.weight.dtype,
-        lm_head.weight.device,
+        lm_dtype,
+        lm_device,
         lm_head.get_sharded_to_full_mapping(),
     )
     ret.create_lora_weights(max_loras, lora_config, model_config)

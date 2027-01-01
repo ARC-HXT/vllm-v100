@@ -1686,3 +1686,73 @@ def test_gdn_chunk_prefill_large_g_span_no_uninit_smem(
     assert _cos_sim(o, o_ref) > 0.999
     assert _rel_l2(o, o_ref) < 2e-2
     assert _rel_l2(ht, ht_ref) < 2e-2
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("use_norm", [False, True])
+def test_r65_gdn_prefill_full_null_block_id_slot0_not_mutated(
+    dtype: torch.dtype, use_norm: bool
+) -> None:
+    """A-05: NULL_BLOCK_ID=0 must leave both conv_state[0] and ssm_state[0] intact."""
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(6505 + int(use_norm))
+    H, HV, L = 2, 4, 32
+    cdim = (2 * H + HV) * 128
+    mixed_qkv = torch.randn(L, cdim, generator=gen, device=dev, dtype=dtype) * 0.2
+    conv_w = torch.randn(cdim, 4, generator=gen, device=dev, dtype=dtype) * 0.1
+    cs = torch.randn(3, cdim, 3, generator=gen, device=dev, dtype=dtype)
+    ss = torch.randn(3, HV, 128, 128, generator=gen, device=dev, dtype=torch.float32)
+    cs0_orig = cs[0].clone()
+    ss0_orig = ss[0].clone()
+
+    slots = torch.tensor([0], dtype=torch.int32, device=dev)
+    has_init = torch.tensor([True], dtype=torch.bool, device=dev)
+    qsl = torch.tensor([0, L], dtype=torch.int32, device=dev)
+    a = torch.randn(L, HV, generator=gen, device=dev, dtype=dtype) * 0.1
+    b = torch.randn(L, HV, generator=gen, device=dev, dtype=dtype) * 0.1
+    A_log = torch.zeros(HV, dtype=torch.float32, device=dev)
+    dt_b = torch.zeros(HV, dtype=dtype, device=dev)
+    out = torch.empty((L, HV, 128), dtype=dtype, device=dev)
+
+    if use_norm:
+        z_flat = torch.randn(L, HV * 128, generator=gen, device=dev, dtype=dtype)
+        nw = torch.ones(128, dtype=dtype, device=dev)
+        v100_ops.gdn_prefill_full_norm(
+            mixed_qkv, conv_w, None, cs, ss, has_init, slots, slots, has_init,
+            qsl, None, a, b, A_log, dt_b, z_flat, nw, out, H, 128.0**-0.5, 1e-6,
+        )
+    else:
+        v100_ops.gdn_prefill_full(
+            mixed_qkv, conv_w, None, cs, ss, has_init, slots, slots, has_init,
+            qsl, None, a, b, A_log, dt_b, out, H, 128.0**-0.5,
+        )
+    torch.cuda.synchronize()
+    assert torch.equal(cs[0].view(torch.uint16), cs0_orig.view(torch.uint16))
+    assert torch.equal(ss[0], ss0_orig)
+
+
+def test_r65_gdn_chunk_prefill_missing_chunk_indices_and_bad_shapes_checked() -> None:
+    """A-17: cu_seqlens!=None with chunk_indices=None raises TORCH_CHECK, not UB."""
+    dev = torch.device("cuda")
+    q = torch.randn(1, 32, 2, 128, device=dev, dtype=torch.bfloat16)
+    k = torch.randn(1, 32, 2, 128, device=dev, dtype=torch.bfloat16)
+    v = torch.randn(1, 32, 4, 128, device=dev, dtype=torch.bfloat16)
+    g = torch.zeros(1, 32, 4, device=dev, dtype=torch.float32)
+    beta = torch.zeros(1, 32, 4, device=dev, dtype=torch.float32)
+    out = torch.empty_like(v)
+    cu = torch.tensor([0, 32], dtype=torch.int32, device=dev)
+
+    with pytest.raises(RuntimeError, match="chunk_indices"):
+        torch.ops._attpatt_v100_ops.gdn_chunk_prefill_fp16(
+            q, k, v, g, beta, None, cu, None, None, out, None, None, 128.0**-0.5
+        )
+    with pytest.raises(RuntimeError, match="g must have shape"):
+        torch.ops._attpatt_v100_ops.gdn_chunk_prefill_fp16(
+            q, k, v, g[:, :, :2].contiguous(), beta, None, None, None, None,
+            out, None, None, 128.0**-0.5,
+        )
+    with pytest.raises(RuntimeError, match="beta must have shape"):
+        torch.ops._attpatt_v100_ops.gdn_chunk_prefill_fp16(
+            q, k, v, g, beta[:, :, :2].contiguous(), None, None, None, None,
+            out, None, None, 128.0**-0.5,
+        )

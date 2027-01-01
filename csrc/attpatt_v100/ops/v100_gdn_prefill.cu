@@ -1422,7 +1422,7 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_v8_kernel(
   const int32_t state_slot = (state_indices != nullptr) ? __ldg(state_indices + i_n) : i_n;
   const bool do_load_h0 = (h0 != nullptr) &&
                           (state_indices == nullptr ||
-                           (state_slot >= 0 && has_init_st != nullptr && __ldg(has_init_st + i_n) != 0));
+                           (state_slot > 0 && has_init_st != nullptr && __ldg(has_init_st + i_n) != 0));
   float h_acc[4][8];
   if (do_load_h0) {
     gdn_load_h0_tiles<4>(h_acc, h0, h0_mode, state_indices != nullptr, state_slot,
@@ -1971,7 +1971,7 @@ __global__ void __launch_bounds__(256, 1) gdn_recurrence_v8_kernel(
     if (i_t + 1 < NT_seq) __syncthreads();  // sync #4 before next chunk overwrites SMEM
   }
 
-  if (ht != nullptr && (state_indices == nullptr || state_slot >= 0)) {
+  if (ht != nullptr && (state_indices == nullptr || state_slot > 0)) {
     gdn_store_ht_tiles<4>(h_acc, ht, ht_mode, state_indices != nullptr, state_slot,
                           state_stride0, i_nh, i_h, v0, rr0, rr1, w_c * 4, c_d);
   }
@@ -2091,7 +2091,7 @@ __global__ void __launch_bounds__(256, 2) gdn_recurrence_v9_bv32_kernel(
   const int32_t state_slot = (state_indices != nullptr) ? __ldg(state_indices + i_n) : i_n;
   const bool do_load_h0 = (h0 != nullptr) &&
                           (state_indices == nullptr ||
-                           (state_slot >= 0 && has_init_st != nullptr && __ldg(has_init_st + i_n) != 0));
+                           (state_slot > 0 && has_init_st != nullptr && __ldg(has_init_st + i_n) != 0));
   float h_acc[2][8];
   if (do_load_h0) {
     gdn_load_h0_tiles<2>(h_acc, h0, h0_mode, state_indices != nullptr, state_slot,
@@ -2567,7 +2567,7 @@ __global__ void __launch_bounds__(256, 2) gdn_recurrence_v9_bv32_kernel(
     if (i_t + 1 < NT_seq) __syncthreads();  // sync #5 before next chunk overwrites SMEM
   }
 
-  if (ht != nullptr && (state_indices == nullptr || state_slot >= 0)) {
+  if (ht != nullptr && (state_indices == nullptr || state_slot > 0)) {
     gdn_store_ht_tiles<2>(h_acc, ht, ht_mode, state_indices != nullptr, state_slot,
                           state_stride0, i_nh, i_h, v0, hr0, hr1, wh_k * 2, c_d);
   }
@@ -2919,12 +2919,27 @@ void gdn_chunk_prefill_fp16(
               k.sizes() == q.sizes() && out.sizes() == v.sizes() &&
               v.size(0) == B && v.size(1) == T,
               "gdn_chunk_prefill_fp16 requires K=128, V=128, H % Hg == 0 and matching shapes");
+  TORCH_CHECK(g.dim() == 3 && g.size(0) == B && g.size(1) == T && g.size(2) == H,
+              "gdn_chunk_prefill_fp16 g must have shape [B, T, H]");
+  TORCH_CHECK(beta.dim() == 3 && beta.size(0) == B && beta.size(1) == T && beta.size(2) == H,
+              "gdn_chunk_prefill_fp16 beta must have shape [B, T, H]");
 
   const bool is_varlen = cu_seqlens.has_value() && cu_seqlens.value().defined();
+  if (is_varlen) {
+    const auto& cu = cu_seqlens.value();
+    TORCH_CHECK(cu.is_cuda() && cu.device() == dev && cu.dtype() == torch::kInt32 &&
+                cu.is_contiguous() && cu.dim() == 1 && cu.size(0) >= 1,
+                "gdn_chunk_prefill_fp16 requires contiguous 1D CUDA int32 cu_seqlens");
+    TORCH_CHECK(B == 1, "gdn_chunk_prefill_fp16 varlen mode requires B == 1");
+    TORCH_CHECK(chunk_indices.has_value() && chunk_indices.value().defined(),
+                "gdn_chunk_prefill_fp16 requires chunk_indices when cu_seqlens is provided");
+    const auto& ci = chunk_indices.value();
+    TORCH_CHECK(ci.is_cuda() && ci.device() == dev && ci.dtype() == torch::kInt32 &&
+                ci.is_contiguous() && ci.dim() == 2 && ci.size(1) == 2,
+                "gdn_chunk_prefill_fp16 requires contiguous 2D CUDA int32 chunk_indices [NT, 2]");
+  }
   const int32_t* cu_ptr = is_varlen ? cu_seqlens.value().data_ptr<int32_t>() : nullptr;
-  const int32_t* ci_ptr = (is_varlen && chunk_indices.has_value() && chunk_indices.value().defined())
-                              ? chunk_indices.value().data_ptr<int32_t>()
-                              : nullptr;
+  const int32_t* ci_ptr = is_varlen ? chunk_indices.value().data_ptr<int32_t>() : nullptr;
   const int32_t N = is_varlen ? static_cast<int32_t>(cu_seqlens.value().size(0) - 1) : B;
   const int32_t NT = is_varlen ? static_cast<int32_t>(chunk_indices.value().size(0)) : ((T + 63) / 64);
 

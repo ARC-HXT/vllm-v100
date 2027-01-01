@@ -490,13 +490,21 @@ def gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
         if sm70 and (_v100_ops._loaded if _v100_ops._loaded is not None else _v100_ops.available()):
             # Ensure split-K workspace is reserved eagerly (e.g. during profile_run when M > 128)
             # before any CUDA graph capture begins so M=1..128 decode graphs never fall back to F.linear.
-            if i not in _v100_ops._gemm_ws_f32 and not torch.cuda.is_current_stream_capturing():
+            if (
+                _v100_ops._stream_key(x.device) not in _v100_ops._gemm_ws_f32
+                and not torch.cuda.is_current_stream_capturing()
+            ):
                 _v100_ops.reserve_gemm_workspace(x.device)
             if M <= 128:
                 if (
                     M >= 1 and N > 0 and K > 0 and K % 8 == 0
                     and (M < 5 or (N >= 64 and K >= 256 and N * K >= 131_072))
                     and _v100_ops.is_16b_aligned(x) and _v100_ops.is_16b_aligned(weight)
+                    and (
+                        bias is None
+                        or torch.compiler.is_compiling()
+                        or (bias.data_ptr() & 3) == 0
+                    )
                 ):
                     return _v100_ops.skinny_gemm(x, weight, bias)
             elif (_v100_ops.prefill_gemm_eligible(M, N, K)

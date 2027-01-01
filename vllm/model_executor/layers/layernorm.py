@@ -591,6 +591,7 @@ def _fla_rms_norm_gated(
                 and _v100_bf16.sm70_low_prec_dtype_ok(x.dtype)
                 and _v100_ops.is_16b_aligned(x)
                 and _v100_ops.is_16b_aligned(z)
+                and _v100_ops.is_16b_aligned(weight)
             ):
                 out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
                 x2 = x.view(x.shape[0], -1) if x.ndim == 3 else x

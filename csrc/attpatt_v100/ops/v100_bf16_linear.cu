@@ -7,6 +7,10 @@
 #include "format.cuh"
 #include "kernels.cuh"
 
+static_assert(
+    VOLTA_BF16_CORE_ABI == 4,
+    "vllm-v100 requires volta_bf16 core ABI v4 (v0_4)");
+
 #include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
@@ -496,6 +500,7 @@ std::tuple<at::Tensor, at::Tensor> bf16_add_rmsnorm_pack(
       M, H, x.stride(0), residual.stride(0), H, static_cast<float>(eps), unit_offset,
       volta_bf16::core::kDefaultTargetExp, stream),
       "fused_add_rmsnorm_pack");
+  residual.unsafeGetTensorImpl()->bump_version();
   return {y16, ex};
 }
 
@@ -679,6 +684,11 @@ std::tuple<at::Tensor, at::Tensor> bf16_gate_up_act_pack(
       volta_bf16::core::kDefaultTargetExp, stream),
       "fused_act_mul_pack");
   return {mid16, e_mid};
+}
+
+void clear_bf16_f32_scratch() {
+  std::lock_guard<std::mutex> lk(g_bf16_f32_scratch_mu);
+  g_bf16_f32_scratch->clear();
 }
 
 }  // namespace attpatt_v100

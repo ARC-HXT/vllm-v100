@@ -1176,6 +1176,19 @@ class VllmConfig:
             # its load_weights runs a layerwise reload, and its post-load
             # processing replaces the weight parameter
             raise ValueError("Direct reload does not support torchao quantization.")
+        if (
+            model_config is not None
+            and model_config.dtype == torch.bfloat16
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(70)
+        ):
+            from vllm.attpatt_v100.bf16 import v100_bf16_enabled
+
+            if v100_bf16_enabled((7, 0)):
+                raise ValueError(
+                    "Direct reload does not support V100 native BF16 packed "
+                    "weights. Use VLLM_RELOAD_MODE=layerwise."
+                )
         if isinstance(self.quant_config, OnlineQuantizationConfig) or (
             getattr(self.quant_config, "online_quantization_config", None) is not None
         ):

@@ -170,7 +170,11 @@ def get_autotune_num_stages(stages: list[int]) -> list[int]:
     identical PTX/cubins, but still incur separate LLVM compilations. Keep
     all tile/warp choices and the original search space on other devices.
     """
-    if is_nvidia and torch.cuda.get_device_capability() == (7, 0):
+    if (
+        is_nvidia
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (7, 0)
+    ):
         return stages[:1]
     return stages
 

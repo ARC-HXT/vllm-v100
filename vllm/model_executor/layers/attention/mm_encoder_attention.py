@@ -774,6 +774,93 @@ class MMEncoderAttention(CustomOp):
     ) -> torch.Tensor:
         return self._forward_sdpa(query, key, value, cu_seqlens)
 
+    def _try_v100_bidir_bf16(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: torch.Tensor | int | None = None,
+    ) -> torch.Tensor | None:
+        if (
+            self.fp8_enabled
+            or self.head_size != 128
+            or not query.is_cuda
+            or query.dtype != torch.bfloat16
+            or key.dtype != torch.bfloat16
+            or value.dtype != torch.bfloat16
+        ):
+            return None
+        from vllm.attpatt_v100 import ops as _v100_ops
+
+        if not _v100_ops.bidir_attn_d128_bf16_enabled(query.device):
+            return None
+        bsz, q_len = query.size()[:2]
+        kv_len = key.size(1)
+        if bsz <= 0 or q_len <= 0 or q_len != kv_len:
+            return None
+        if cu_seqlens is not None and bsz != 1:
+            return None
+        is_reshaped = query.dim() != 4
+        q4, k4, v4 = self.view_qkv_to_4d(query, key, value, bsz, q_len, kv_len)
+        total_toks = bsz * q_len
+        q3 = q4.reshape(total_toks, self.num_heads, 128)
+        k3 = k4.reshape(total_toks, self.num_kv_heads, 128)
+        v3 = v4.reshape(total_toks, self.num_kv_heads, 128)
+        if not (
+            q3.stride(2) == 1
+            and k3.stride(2) == 1
+            and v3.stride(2) == 1
+            and (q3.stride(0) & 7) == 0
+            and (q3.stride(1) & 7) == 0
+            and (k3.stride(0) & 7) == 0
+            and (k3.stride(1) & 7) == 0
+            and (v3.stride(0) & 7) == 0
+            and (v3.stride(1) & 7) == 0
+            and _v100_ops.is_16b_aligned(q3)
+            and _v100_ops.is_16b_aligned(k3)
+            and _v100_ops.is_16b_aligned(v3)
+        ):
+            return None
+        if cu_seqlens is None:
+            cu = torch.arange(
+                0,
+                (bsz + 1) * q_len,
+                step=q_len,
+                dtype=torch.int32,
+                device=query.device,
+            )
+            max_s = q_len
+        else:
+            cu = (
+                cu_seqlens
+                if (cu_seqlens.dtype == torch.int32 and cu_seqlens.is_contiguous())
+                else cu_seqlens.to(torch.int32).contiguous()
+            )
+            if cu.numel() < 2 or cu.numel() - 1 > 65535:
+                return None
+            if max_seqlen is None:
+                from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+
+                with gpu_sync_allowed():
+                    max_s = int((cu[1:] - cu[:-1]).max().item())
+            elif isinstance(max_seqlen, torch.Tensor):
+                from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+
+                with gpu_sync_allowed():
+                    max_s = int(max_seqlen.item())
+            else:
+                max_s = int(max_seqlen)
+        out = torch.empty(
+            (total_toks, self.num_heads, 128),
+            dtype=torch.bfloat16,
+            device=query.device,
+        )
+        _v100_ops.bidir_attn_d128_bf16(q3, k3, v3, out, cu, max_s, float(self.scale))
+        if is_reshaped:
+            return out.reshape(bsz, q_len, -1)
+        return out.reshape(bsz, q_len, self.num_heads, 128)
+
     def forward_cuda(
         self,
         query: torch.Tensor,
@@ -784,6 +871,9 @@ class MMEncoderAttention(CustomOp):
         sequence_lengths: torch.Tensor
         | None = None,  # Only used for FlashInfer CuDNN backend
     ) -> torch.Tensor:
+        v100_out = self._try_v100_bidir_bf16(query, key, value, cu_seqlens, max_seqlen)
+        if v100_out is not None:
+            return v100_out
         if self.fp8_enabled and self.attn_backend == AttentionBackendEnum.ROCM_AITER_FA:
             return self._forward_aiter_fp8(query, key, value, cu_seqlens, max_seqlen)
         elif self.is_flash_attn_backend:

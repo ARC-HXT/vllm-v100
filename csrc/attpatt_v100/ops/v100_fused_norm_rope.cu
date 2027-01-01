@@ -11,6 +11,7 @@
 //   9. fused_qk_rmsnorm_rope_gate_fp16: zero-SMEM QK-RMSNorm + partial/full RoPE + gate copy (1D & 2D MRoPE).
 //  10. fused_sigmoid_gate_mul_fp16: 2D-grid coalesced uint4 out = x * sigmoid(gate).
 // Strict IEEE math (1.0f / sqrtf, FP32 variance & rotation, RTNE downcasts), <= 8 KiB SMEM, 0 register spills.
+#include "format.cuh"
 #include <torch/all.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/cuda/CUDAStream.h>
@@ -42,15 +43,14 @@ __device__ __forceinline__ float2 nr_u32_to_f2(uint32_t u) {
 
 template <bool IS_BF16>
 __device__ __forceinline__ uint32_t nr_f2_to_u32(float a, float b) {
-  uint32_t u;
   if constexpr (IS_BF16) {
-    const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
-    std::memcpy(&u, &v, sizeof(u));
+    return volta_bf16::core::f32x2_to_bf16x2_rn(a, b);
   } else {
+    uint32_t u;
     const half2 v = __floats2half2_rn(a, b);
     std::memcpy(&u, &v, sizeof(u));
+    return u;
   }
-  return u;
 }
 
 template <bool IS_BF16>
@@ -484,6 +484,7 @@ __global__ void __launch_bounds__(128, 8) fused_qk_norm_rope_kernel(
     int32_t Hkv_k,
     int32_t Hkv_v,
     int32_t rotary_dim,
+    int64_t cs_stride0,
     float eps) {
   using ElemT = NrElemT<IS_BF16>;
   constexpr int WARPS = 4;
@@ -583,7 +584,7 @@ __global__ void __launch_bounds__(128, 8) fused_qk_norm_rope_kernel(
 
   const int64_t pos = __ldg(positions + tok);
   const int half_rot = rotary_dim >> 1;
-  const int64_t cs_off = pos * rotary_dim;
+  const int64_t cs_off = pos * cs_stride0;
   for (int d = lane; d < half_rot; d += 32) {
     float c, s;
     if constexpr (COS_SIN_FP32) {
@@ -631,7 +632,7 @@ __global__ void __launch_bounds__(128, 8) fused_qk_norm_rope_d128_reg_kernel(
     const void* __restrict__ cos_sin_cache,
     int64_t s_q0, int64_t s_k0, int64_t s_v0,
     int32_t num_tokens, int32_t Hq, int32_t Hkv_k, int32_t Hkv_v,
-    int32_t rotary_dim, float eps) {
+    int32_t rotary_dim, int64_t cs_stride0, float eps) {
   using ElemT = NrElemT<IS_BF16>;
   const int tid = threadIdx.x;
   const int sub_h = tid >> 4;
@@ -694,7 +695,7 @@ __global__ void __launch_bounds__(128, 8) fused_qk_norm_rope_d128_reg_kernel(
     const int half_rot = rotary_dim >> 1;
     const int half_lanes = half_rot >> 3;
     const int64_t pos = __ldg(positions + tok);
-    const int64_t cs_off = pos * rotary_dim;
+    const int64_t cs_off = pos * cs_stride0;
     const bool in_rot = (l16 < (half_lanes << 1));
     const int d_lane = l16 & (half_lanes - 1);
     const bool hi = (l16 >= half_lanes);
@@ -750,7 +751,7 @@ __global__ void __launch_bounds__(128, 8) fused_qk_norm_rope_d256_reg_kernel(
     const void* __restrict__ cos_sin_cache,
     int64_t s_q0, int64_t s_k0, int64_t s_v0,
     int32_t num_tokens, int32_t Hq, int32_t Hkv_k, int32_t Hkv_v,
-    int32_t rotary_dim, float eps) {
+    int32_t rotary_dim, int64_t cs_stride0, float eps) {
   using ElemT = NrElemT<IS_BF16>;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -810,7 +811,7 @@ __global__ void __launch_bounds__(128, 8) fused_qk_norm_rope_d256_reg_kernel(
     const int half_rot = rotary_dim >> 1;
     const int half_lanes = half_rot >> 3;
     const int64_t pos = __ldg(positions + tok);
-    const int64_t cs_off = pos * rotary_dim;
+    const int64_t cs_off = pos * cs_stride0;
     const bool in_rot = (lane < (half_lanes << 1));
     const int d_lane = lane & (half_lanes - 1);
     const bool hi = (lane >= half_lanes);
@@ -866,7 +867,7 @@ __global__ void __launch_bounds__(128, 6) fused_qk_norm_rope_d512_reg_kernel(
     const void* __restrict__ cos_sin_cache,
     int64_t s_q0, int64_t s_k0, int64_t s_v0,
     int32_t num_tokens, int32_t Hq, int32_t Hkv_k, int32_t Hkv_v,
-    int32_t rotary_dim, float eps) {
+    int32_t rotary_dim, int64_t cs_stride0, float eps) {
   using ElemT = NrElemT<IS_BF16>;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -932,7 +933,7 @@ __global__ void __launch_bounds__(128, 6) fused_qk_norm_rope_d512_reg_kernel(
 
   if (do_rope) {
     const int64_t pos = __ldg(positions + tok);
-    const int64_t cs_off = pos * rotary_dim;
+    const int64_t cs_off = pos * cs_stride0;
     const int half_rot = rotary_dim >> 1;
     if (rotary_dim == 512) {
       float cf[8], sf[8];
@@ -1489,10 +1490,10 @@ __global__ void __launch_bounds__(256, 4) fused_post_add_scale_pre_rmsnorm_vec8_
 // ---------------------------------------------------------------------------
 template <bool WEIGHT_FP32, bool NORM_BEFORE_GATE, bool IS_SILU, bool IS_BF16 = false>
 __global__ void __launch_bounds__(128, 8) fused_gdn_gated_rmsnorm_d128_kernel(
-    const NrElemT<IS_BF16>* __restrict__ x,
+    const NrElemT<IS_BF16>* x,
     const NrElemT<IS_BF16>* __restrict__ z,
     const void* __restrict__ weight,
-    NrElemT<IS_BF16>* __restrict__ out,
+    NrElemT<IS_BF16>* out,
     int64_t s_x0,
     int64_t s_z0,
     int64_t s_o0,
@@ -1511,7 +1512,7 @@ __global__ void __launch_bounds__(128, 8) fused_gdn_gated_rmsnorm_d128_kernel(
   const int col = hv * 128 + lane16 * 8;
   const unsigned sub_mask = (sub_h & 1) ? 0xffff0000u : 0x0000ffffu;
 
-  const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(tok) * s_x0 + col));
+  const uint4 xv = *reinterpret_cast<const uint4*>(x + static_cast<int64_t>(tok) * s_x0 + col);
   const uint4 zv = __ldg(reinterpret_cast<const uint4*>(z + static_cast<int64_t>(tok) * s_z0 + col));
   const uint32_t* xu = reinterpret_cast<const uint32_t*>(&xv);
   const uint32_t* zu = reinterpret_cast<const uint32_t*>(&zv);
@@ -1712,6 +1713,10 @@ void fused_add_rmsnorm_fp16(
   TORCH_CHECK(weight.numel() == H, "fused_add_rmsnorm_fp16 weight length must match hidden dim H");
   TORCH_CHECK((H & 7) == 0 && (x.stride(0) & 7) == 0 && (residual.stride(0) & 7) == 0,
               "fused_add_rmsnorm_fp16 requires H and row strides divisible by 8");
+  TORCH_CHECK(M <= 1 || (x.stride(0) >= H && residual.stride(0) >= H),
+              "fused_add_rmsnorm_fp16 requires non-overlapping rows");
+  TORCH_CHECK(x.data_ptr() != residual.data_ptr(),
+              "fused_add_rmsnorm_fp16 requires distinct x and residual");
   TORCH_CHECK(is_aligned16(x.data_ptr()) && is_aligned16(residual.data_ptr()) &&
               is_aligned16(weight.data_ptr()),
               "fused_add_rmsnorm_fp16 requires 16-byte aligned pointers");
@@ -1791,19 +1796,19 @@ static void dispatch_qk_norm_rope(
     const int64_t* pos, const void* cs,
     int64_t sq0, int64_t sk0, int64_t sv0,
     int32_t T, int32_t Hq, int32_t Hk, int32_t Hv,
-    int32_t rotary_dim, float eps,
+    int32_t rotary_dim, int64_t cs_stride0, float eps,
     bool unit_offset, bool is_neox, bool cs_fp32, cudaStream_t stream) {
   const int32_t blocks = (T * (Hq + Hk + Hv) + 3) / 4;
 #define LAUNCH_QK(UO, NX, F32) \
   fused_qk_norm_rope_kernel<D, UO, NX, F32, IS_BF16><<<blocks, 128, 0, stream>>>( \
-      qp, kp, vp, qwp, kwp, pos, cs, sq0, sk0, sv0, T, Hq, Hk, Hv, rotary_dim, eps)
+      qp, kp, vp, qwp, kwp, pos, cs, sq0, sk0, sv0, T, Hq, Hk, Hv, rotary_dim, cs_stride0, eps)
   if (is_neox) {
     if constexpr (D == 128) {
       if (rotary_dim == 128 || rotary_dim == 64) {
         const int32_t blocks16 = (T * (Hq + Hk + Hv) + 7) / 8;
 #define LAUNCH_REG128(UO, F32) \
   fused_qk_norm_rope_d128_reg_kernel<UO, F32, IS_BF16><<<blocks16, 128, 0, stream>>>( \
-      qp, kp, vp, qwp, kwp, pos, cs, sq0, sk0, sv0, T, Hq, Hk, Hv, rotary_dim, eps)
+      qp, kp, vp, qwp, kwp, pos, cs, sq0, sk0, sv0, T, Hq, Hk, Hv, rotary_dim, cs_stride0, eps)
         if (unit_offset) {
           if (cs_fp32) LAUNCH_REG128(true, true);
           else LAUNCH_REG128(true, false);
@@ -1818,7 +1823,7 @@ static void dispatch_qk_norm_rope(
       if (rotary_dim == 256 || rotary_dim == 128 || rotary_dim == 64) {
 #define LAUNCH_REG256(UO, F32) \
   fused_qk_norm_rope_d256_reg_kernel<UO, F32, IS_BF16><<<blocks, 128, 0, stream>>>( \
-      qp, kp, vp, qwp, kwp, pos, cs, sq0, sk0, sv0, T, Hq, Hk, Hv, rotary_dim, eps)
+      qp, kp, vp, qwp, kwp, pos, cs, sq0, sk0, sv0, T, Hq, Hk, Hv, rotary_dim, cs_stride0, eps)
         if (unit_offset) {
           if (cs_fp32) LAUNCH_REG256(true, true);
           else LAUNCH_REG256(true, false);
@@ -1833,7 +1838,7 @@ static void dispatch_qk_norm_rope(
       if (rotary_dim == 512 || rotary_dim == 256 || rotary_dim == 128 || rotary_dim == 64) {
 #define LAUNCH_REG512(UO, F32) \
   fused_qk_norm_rope_d512_reg_kernel<UO, F32, IS_BF16><<<blocks, 128, 0, stream>>>( \
-      qp, kp, vp, qwp, kwp, pos, cs, sq0, sk0, sv0, T, Hq, Hk, Hv, rotary_dim, eps)
+      qp, kp, vp, qwp, kwp, pos, cs, sq0, sk0, sv0, T, Hq, Hk, Hv, rotary_dim, cs_stride0, eps)
         if (unit_offset) {
           if (cs_fp32) LAUNCH_REG512(true, true);
           else LAUNCH_REG512(true, false);
@@ -1870,7 +1875,7 @@ static void launch_qkv_norm_rope(
     const c10::optional<at::Tensor>& q_w,
     const c10::optional<at::Tensor>& k_w,
     const int64_t* pos, const void* cs,
-    int64_t q_size, int64_t kv_size, int64_t head_dim, int64_t rotary_dim,
+    int64_t q_size, int64_t kv_size, int64_t head_dim, int64_t rotary_dim, int64_t cs_stride0,
     int32_t T, int32_t Hq, int32_t Hk, int32_t Hv,
     float eps, bool unit_offset, bool is_neox, bool cs_fp32, cudaStream_t stream) {
   using ElemT = NrElemT<IS_BF16>;
@@ -1885,16 +1890,16 @@ static void launch_qkv_norm_rope(
   const ElemT* kwp = has_kw ? reinterpret_cast<const ElemT*>(k_w.value().data_ptr()) : nullptr;
   if (head_dim == 64) {
     dispatch_qk_norm_rope<64, IS_BF16>(qp, kp, vp, qwp, kwp, pos, cs, s0, s0, s0, T, Hq, Hk, Hv,
-                                       static_cast<int32_t>(rotary_dim), eps, unit_offset, is_neox, cs_fp32, stream);
+                                       static_cast<int32_t>(rotary_dim), cs_stride0, eps, unit_offset, is_neox, cs_fp32, stream);
   } else if (head_dim == 128) {
     dispatch_qk_norm_rope<128, IS_BF16>(qp, kp, vp, qwp, kwp, pos, cs, s0, s0, s0, T, Hq, Hk, Hv,
-                                        static_cast<int32_t>(rotary_dim), eps, unit_offset, is_neox, cs_fp32, stream);
+                                        static_cast<int32_t>(rotary_dim), cs_stride0, eps, unit_offset, is_neox, cs_fp32, stream);
   } else if (head_dim == 256) {
     dispatch_qk_norm_rope<256, IS_BF16>(qp, kp, vp, qwp, kwp, pos, cs, s0, s0, s0, T, Hq, Hk, Hv,
-                                        static_cast<int32_t>(rotary_dim), eps, unit_offset, is_neox, cs_fp32, stream);
+                                        static_cast<int32_t>(rotary_dim), cs_stride0, eps, unit_offset, is_neox, cs_fp32, stream);
   } else {
     dispatch_qk_norm_rope<512, IS_BF16>(qp, kp, vp, qwp, kwp, pos, cs, s0, s0, s0, T, Hq, Hk, Hv,
-                                        static_cast<int32_t>(rotary_dim), eps, unit_offset, is_neox, cs_fp32, stream);
+                                        static_cast<int32_t>(rotary_dim), cs_stride0, eps, unit_offset, is_neox, cs_fp32, stream);
   }
 }
 
@@ -1916,8 +1921,11 @@ void fused_qkv_norm_rope_fp16(
   const auto dev = qkv.device();
   TORCH_CHECK(positions.is_cuda() && positions.device() == dev &&
               positions.dtype() == torch::kInt64 && positions.is_contiguous());
-  TORCH_CHECK(cos_sin_cache.is_cuda() && cos_sin_cache.device() == dev && cos_sin_cache.is_contiguous() &&
-              (cos_sin_cache.dtype() == qkv.dtype() || cos_sin_cache.dtype() == torch::kFloat32));
+  TORCH_CHECK(cos_sin_cache.is_cuda() && cos_sin_cache.device() == dev &&
+              cos_sin_cache.dim() == 2 && cos_sin_cache.stride(1) == 1 &&
+              cos_sin_cache.size(1) == rotary_dim &&
+              (cos_sin_cache.dtype() == qkv.dtype() || cos_sin_cache.dtype() == torch::kFloat32),
+              "fused_qkv_norm_rope_fp16 requires 2D CUDA cos_sin_cache [max_pos, rotary_dim] with stride(1)==1");
   TORCH_CHECK(head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512,
               "fused_qkv_norm_rope_fp16 supports head_dim in {64, 128, 256, 512}");
   TORCH_CHECK(rotary_dim > 0 && rotary_dim <= head_dim && (rotary_dim & 1) == 0);
@@ -1970,11 +1978,12 @@ void fused_qkv_norm_rope_fp16(
   c10::DeviceGuard device_guard(dev);
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
 
+  const int64_t cs_stride0 = cos_sin_cache.stride(0);
   if (qkv.dtype() == torch::kBFloat16) {
-    launch_qkv_norm_rope<true>(qkv, q_w, k_w, pos, cs, q_size, kv_size, head_dim, rotary_dim,
+    launch_qkv_norm_rope<true>(qkv, q_w, k_w, pos, cs, q_size, kv_size, head_dim, rotary_dim, cs_stride0,
                                T, Hq, Hk, Hv, static_cast<float>(eps), unit_offset, is_neox, cs_fp32, stream);
   } else {
-    launch_qkv_norm_rope<false>(qkv, q_w, k_w, pos, cs, q_size, kv_size, head_dim, rotary_dim,
+    launch_qkv_norm_rope<false>(qkv, q_w, k_w, pos, cs, q_size, kv_size, head_dim, rotary_dim, cs_stride0,
                                 T, Hq, Hk, Hv, static_cast<float>(eps), unit_offset, is_neox, cs_fp32, stream);
   }
 }

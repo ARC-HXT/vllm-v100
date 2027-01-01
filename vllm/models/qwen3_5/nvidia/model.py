@@ -317,14 +317,17 @@ class Qwen3_5RMSNorm(nn.Module):
         if (
             self._use_sm70_cuda
             and x.is_cuda
-            and x.dtype == torch.float16
+            and x.dtype in (torch.float16, torch.bfloat16)
             and self.weight.device == x.device
-            and self.weight.dtype == torch.float16
+            and self.weight.dtype == x.dtype
             and self.weight.is_contiguous()
         ):
+            from vllm.attpatt_v100 import bf16 as _v100_bf16
             from vllm.attpatt_v100.ops import is_16b_aligned as _is_16b_aligned
 
-            if _is_16b_aligned(self.weight):
+            if _v100_bf16.sm70_low_prec_dtype_ok(x.dtype) and _is_16b_aligned(
+                self.weight
+            ):
                 orig_shape = x.shape
                 n = orig_shape[-1]
                 if residual is None:
@@ -341,7 +344,7 @@ class Qwen3_5RMSNorm(nn.Module):
                 elif (
                     residual.is_cuda
                     and residual.device == x.device
-                    and residual.dtype == torch.float16
+                    and residual.dtype == x.dtype
                     and residual.shape == orig_shape
                     and x.is_contiguous()
                     and residual.is_contiguous()

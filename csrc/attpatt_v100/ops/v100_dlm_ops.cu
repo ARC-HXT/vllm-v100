@@ -2244,7 +2244,8 @@ __global__ void __launch_bounds__(128, 8) qkv_rope_d128_neox_kernel(
     int64_t s0,
     int32_t Hq,
     int32_t Hk,
-    int32_t rotary_dim) {
+    int32_t rotary_dim,
+    int64_t cs_stride0) {
   using ElemT = Bf16AttnElemT<IS_BF16>;
   const int tid = threadIdx.x;
   const int sub_h = tid >> 4;  // 0..7 heads/CTA (16 threads/head = 1 uint4/thread)
@@ -2272,7 +2273,7 @@ __global__ void __launch_bounds__(128, 8) qkv_rope_d128_neox_kernel(
   const int d_lane = l16 & (half_lanes - 1);
   const bool hi = (l16 >= half_lanes);
   const int64_t pos = __ldg(positions + tok);
-  const int64_t cs_off = pos * rotary_dim;
+  const int64_t cs_off = pos * cs_stride0;
 
   float cf[8], sf[8];
   if constexpr (COS_SIN_FP32) {
@@ -3189,6 +3190,8 @@ void prewarm_bidir_attn_carveouts_for_device(int dev_idx) {
   cfg_dyn(gu_act_128x128x32_k6_kernel<1, true,  false>, 33280);
   cfg_dyn(gu_act_128x256x32_k5_kernel<0, true,  false>, 49664);
   cfg_dyn(gu_act_128x256x32_k5_kernel<1, true,  false>, 49664);
+  cfg_dyn(hmma_bm64_bn128_bk64_kernel<false>, 49152);
+  cfg_dyn(hmma_bm64_bn128_bk64_kernel<true>,  49152);
   cfg_dyn(gu_act_64x256x32_k56_kernel<0, true,  true>,  41472);
   cfg_dyn(gu_act_64x256x32_k56_kernel<1, true,  true>,  41472);
   cfg_dyn(gu_act_128x128x32_k6_kernel<0, true,  true>,  33280);
@@ -3626,8 +3629,10 @@ void qkv_rope_inplace_fp16(
   TORCH_CHECK(qkv.is_cuda() && (qkv.dtype() == torch::kFloat16 || qkv.dtype() == torch::kBFloat16) &&
               qkv.dim() == 2 && qkv.stride(1) == 1);
   TORCH_CHECK(positions.is_cuda() && positions.dtype() == torch::kInt64 && positions.is_contiguous());
-  TORCH_CHECK(cos_sin_cache.is_cuda() && cos_sin_cache.is_contiguous() &&
-              (cos_sin_cache.dtype() == torch::kFloat32 || cos_sin_cache.dtype() == qkv.dtype()));
+  TORCH_CHECK(cos_sin_cache.is_cuda() && cos_sin_cache.dim() == 2 &&
+              cos_sin_cache.stride(1) == 1 && cos_sin_cache.size(1) == rotary_dim &&
+              (cos_sin_cache.dtype() == torch::kFloat32 || cos_sin_cache.dtype() == qkv.dtype()),
+              "qkv_rope_inplace_fp16 requires 2D CUDA cos_sin_cache [max_pos, rotary_dim] with stride(1)==1");
   TORCH_CHECK(head_dim == 128 && (rotary_dim == 128 || rotary_dim == 64) && is_neox);
   TORCH_CHECK(q_size > 0 && q_size % 128 == 0 && kv_size >= 0 && kv_size % 128 == 0);
   TORCH_CHECK((qkv.stride(0) & 7) == 0 && qkv.size(1) >= q_size + kv_size);
@@ -3638,7 +3643,7 @@ void qkv_rope_inplace_fp16(
   TORCH_CHECK(((reinterpret_cast<uintptr_t>(qkv.data_ptr()) & 15u) == 0u) &&
                   ((reinterpret_cast<uintptr_t>(cos_sin_cache.data_ptr()) & 15u) == 0u),
               "qkv_rope_inplace_fp16 requires 16-byte aligned qkv and cos_sin_cache pointers");
-  TORCH_CHECK(cos_sin_cache.dim() < 2 || (cos_sin_cache.stride(0) & 7) == 0,
+  TORCH_CHECK((cos_sin_cache.stride(0) & 7) == 0,
               "qkv_rope_inplace_fp16 requires cos_sin_cache stride(0) divisible by 8");
   const int32_t T = static_cast<int32_t>(qkv.size(0));
   TORCH_CHECK(positions.numel() >= T, "positions length must be >= T");
@@ -3652,24 +3657,25 @@ void qkv_rope_inplace_fp16(
   const int64_t* pos_ptr = positions.data_ptr<int64_t>();
   const void* cs_ptr = cos_sin_cache.data_ptr();
   const bool cs_fp32 = (cos_sin_cache.dtype() == torch::kFloat32);
+  const int64_t cs_stride0 = cos_sin_cache.stride(0);
 
   if (qkv.dtype() == torch::kBFloat16) {
     __nv_bfloat16* qkv_ptr = reinterpret_cast<__nv_bfloat16*>(qkv.data_ptr());
     if (cs_fp32) {
       qkv_rope_d128_neox_kernel<true, true><<<grid, 128, 0, stream>>>(
-          qkv_ptr, pos_ptr, cs_ptr, qkv.stride(0), Hq, Hk, static_cast<int32_t>(rotary_dim));
+          qkv_ptr, pos_ptr, cs_ptr, qkv.stride(0), Hq, Hk, static_cast<int32_t>(rotary_dim), cs_stride0);
     } else {
       qkv_rope_d128_neox_kernel<false, true><<<grid, 128, 0, stream>>>(
-          qkv_ptr, pos_ptr, cs_ptr, qkv.stride(0), Hq, Hk, static_cast<int32_t>(rotary_dim));
+          qkv_ptr, pos_ptr, cs_ptr, qkv.stride(0), Hq, Hk, static_cast<int32_t>(rotary_dim), cs_stride0);
     }
   } else {
     half* qkv_ptr = reinterpret_cast<half*>(qkv.data_ptr<at::Half>());
     if (cs_fp32) {
       qkv_rope_d128_neox_kernel<true, false><<<grid, 128, 0, stream>>>(
-          qkv_ptr, pos_ptr, cs_ptr, qkv.stride(0), Hq, Hk, static_cast<int32_t>(rotary_dim));
+          qkv_ptr, pos_ptr, cs_ptr, qkv.stride(0), Hq, Hk, static_cast<int32_t>(rotary_dim), cs_stride0);
     } else {
       qkv_rope_d128_neox_kernel<false, false><<<grid, 128, 0, stream>>>(
-          qkv_ptr, pos_ptr, cs_ptr, qkv.stride(0), Hq, Hk, static_cast<int32_t>(rotary_dim));
+          qkv_ptr, pos_ptr, cs_ptr, qkv.stride(0), Hq, Hk, static_cast<int32_t>(rotary_dim), cs_stride0);
     }
   }
 }

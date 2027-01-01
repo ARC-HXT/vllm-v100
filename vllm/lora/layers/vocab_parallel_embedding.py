@@ -28,6 +28,9 @@ class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
         lora_config: LoRAConfig,
         model_config: PreTrainedConfig | None = None,
     ) -> None:
+        base_weight = getattr(self.base_layer, "weight", None)
+        if base_weight is None:
+            base_weight = self.base_layer.weight_packed
         self.lora_a_stacked = torch.zeros(
             (
                 max_loras,
@@ -35,7 +38,7 @@ class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
                 lora_config.max_lora_rank,
             ),
             dtype=lora_config.lora_dtype,
-            device=self.base_layer.weight.device,
+            device=base_weight.device,
         )
         self.lora_b_stacked = torch.zeros(
             (
@@ -45,7 +48,7 @@ class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
                 lora_config.max_lora_rank,
             ),
             dtype=lora_config.lora_dtype,
-            device=self.base_layer.weight.device,
+            device=base_weight.device,
         )
         self.lora_a_stacked_2d = self.lora_a_stacked.view(
             self.lora_a_stacked.shape[0] * self.lora_a_stacked.shape[1],
@@ -134,4 +137,4 @@ class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
 
     @property
     def weight(self):
-        return self.base_layer.weight
+        return getattr(self.base_layer, "weight", self.base_layer.weight_packed)

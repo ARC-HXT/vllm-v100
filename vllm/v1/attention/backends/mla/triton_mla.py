@@ -280,7 +280,9 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
             from vllm.attpatt_v100 import ops as _v100_ops
 
             if _v100_ops.mla_decode_enabled():
-                need = _v100_ops.mla_decode_workspace_floats(max_rows, q_heads, 0)
+                need = _v100_ops.mla_decode_max_workspace_floats(
+                    max_rows, q_heads, 0
+                )
                 if need > 0:
                     _v100_ops.reserve_mla_workspace(
                         current_platform.current_device(), need

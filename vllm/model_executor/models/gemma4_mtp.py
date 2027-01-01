@@ -555,7 +555,10 @@ class Gemma4MTP(nn.Module):
 
     def _gather_full_lm_head_weight(self) -> torch.Tensor:
         assert self.masked_embedding is not None
-        lm_head_weight = self.lm_head.weight
+        if hasattr(self.lm_head, "weight"):
+            lm_head_weight = self.lm_head.weight
+        else:
+            lm_head_weight = self.lm_head.quant_method.dequantize_weight(self.lm_head)
         tp_size = get_tensor_model_parallel_world_size()
         if tp_size > 1:
             lm_head_weight = tensor_model_parallel_all_gather(

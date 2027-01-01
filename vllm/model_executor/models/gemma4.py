@@ -332,6 +332,7 @@ class Gemma4MLP(nn.Module):
             and x.is_cuda
             and x.dtype == torch.float16
             and x.ndim >= 2
+            and hasattr(self.gate_up_proj, "weight")
             and self.gate_up_proj.weight.device == x.device
             and self.gate_up_proj.weight.dtype == torch.float16
             and self.gate_up_proj.weight.is_contiguous()
@@ -1014,6 +1015,8 @@ class Gemma4DecoderLayer(nn.Module):
             if (
                 self._use_sm70_fused_ple
                 and type(self.per_layer_input_gate) is ReplicatedLinear
+                and hasattr(self.per_layer_input_gate, "weight")
+                and self.per_layer_input_gate.weight.dtype == torch.float16
                 and hidden_states.dtype == torch.float16
                 and per_layer_input.dtype == torch.float16
                 and hidden_states.ndim == 2

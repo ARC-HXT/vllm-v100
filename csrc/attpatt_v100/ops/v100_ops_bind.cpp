@@ -2,8 +2,15 @@
 // PyTorch custom op registrations for hand-written V100 (sm_70) decode CUDA kernels.
 // Supports both standalone .so builds (tools/attpatt_v100_build_ops.py) and
 // in-wheel CMake extension builds (vllm._attpatt_v100_ops_C, ATTPATT_V100_CMAKE_EXT).
+#include "kernels.cuh"
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
 #include <torch/all.h>
 #include <torch/library.h>
+
+static_assert(
+    VOLTA_BF16_CORE_ABI == 4,
+    "vllm-v100 requires volta_bf16 core ABI v4 (v0_4)");
 
 #ifdef ATTPATT_V100_CMAKE_EXT
 #include "core/registration.h"
@@ -336,6 +343,19 @@ void sw_prefill_bf16(
     double softcap);
 
 void prewarm_attn_carveouts(int64_t device_index);
+void prewarm_mla_carveouts_for_device(int dev_idx);
+void prewarm_skinny_gemm_carveouts_for_device(int dev_idx);
+void clear_bf16_f32_scratch();
+
+inline void prewarm_all_carveouts(int64_t device_index) {
+  int dev_idx = static_cast<int>(device_index);
+  if (dev_idx < 0) {
+    C10_CUDA_CHECK(cudaGetDevice(&dev_idx));
+  }
+  prewarm_attn_carveouts(dev_idx);
+  prewarm_mla_carveouts_for_device(dev_idx);
+  prewarm_skinny_gemm_carveouts_for_device(dev_idx);
+}
 
 bool prefill_gemm_fp16(
     const at::Tensor& x,
@@ -511,6 +531,47 @@ void qkv_rope_inplace_fp16(
     int64_t head_dim,
     int64_t rotary_dim,
     bool is_neox);
+
+inline at::Tensor moe_decode_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const c10::optional<at::Tensor>&,
+    at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor& out) {
+  return out;
+}
+
+inline at::Tensor skinny_gemm_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const c10::optional<at::Tensor>&,
+    at::Tensor&, at::Tensor& y) {
+  return y;
+}
+
+inline at::Tensor decode_attn_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor& out,
+    const at::Tensor&, const at::Tensor&, at::Tensor&, double, int64_t, double) {
+  return out;
+}
+
+inline void fused_sample_topk_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+    int64_t, int64_t, bool, bool, bool, bool) {}
+
+inline void mla_decode_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    at::Tensor&, at::Tensor&, at::Tensor&, double, int64_t, int64_t) {}
+
+inline bool prefill_gemm_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const c10::optional<at::Tensor>&,
+    at::Tensor&) {
+  return true;
+}
+
+inline void sw_prefill_fp16_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    int64_t, double, int64_t, double) {}
 
 inline at::Tensor rmsnorm_fp16_meta(
     const at::Tensor& x, const at::Tensor&, double, bool) {
@@ -769,7 +830,7 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
   m.def(
       "moe_decode_fp16(Tensor x, Tensor w1, Tensor w2, Tensor topk_weights, "
       "Tensor topk_ids, Tensor? expert_map, Tensor(a!) inter, Tensor(b!) cache3, "
-      "Tensor(c!) scratch_i32, Tensor(d!) out) -> Tensor");
+      "Tensor(c!) scratch_i32, Tensor(d!) out) -> Tensor(d!)");
   m.def(
       "bf16_pack_groups_inplace_auto(Tensor(a!) w_buf, Tensor(b!) ws_buf, "
       "int num_groups_coarse, int num_groups_fine, int target_exp=15) -> (Tensor, int, int, float)");
@@ -782,7 +843,7 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "Tensor(g!) out, int act_type=0) -> Tensor(g!)");
   m.def(
       "skinny_gemm_fp16(Tensor x, Tensor w, Tensor? bias, Tensor(a!) ws, "
-      "Tensor(b!) y) -> Tensor");
+      "Tensor(b!) y) -> Tensor(b!)");
   m.def(
       "skinny_gemm_bf16_packed(Tensor x_bf16, Tensor w16, Tensor? ew_rows, "
       "int ew_scalar, Tensor? bias, Tensor(a!) ws, Tensor(b!) y_bf16) -> Tensor(b!)");
@@ -814,7 +875,7 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
   m.def(
       "decode_attn_fp16(Tensor q, Tensor k_cache, Tensor v_cache, Tensor(a!) out, "
       "Tensor block_table, Tensor seq_lens, Tensor(b!) scratch_f32, "
-      "float scale, int window, float softcap) -> Tensor");
+      "float scale, int window, float softcap) -> Tensor(a!)");
   m.def(
       "decode_attn_bf16(Tensor q, Tensor k_cache, Tensor v_cache, Tensor(a!) out, "
       "Tensor block_table, Tensor seq_lens, Tensor(b!) scratch_f32, "
@@ -869,7 +930,10 @@ TORCH_LIBRARY(_attpatt_v100_ops, m) {
       "int max_seqlen_q, float scale, int window, float softcap) -> ()");
   m.def(
       "prewarm_attn_carveouts(int device_index=-1) -> ()",
-      &attpatt_v100::prewarm_attn_carveouts);
+      &attpatt_v100::prewarm_all_carveouts);
+  m.def(
+      "clear_bf16_f32_scratch() -> ()",
+      &attpatt_v100::clear_bf16_f32_scratch);
   m.def(
       "prefill_gemm_fp16(Tensor x, Tensor w, Tensor? bias, Tensor(a!) y) -> bool");
   m.def(
@@ -989,6 +1053,13 @@ TORCH_LIBRARY_IMPL(_attpatt_v100_ops, CUDA, m) {
 }
 
 TORCH_LIBRARY_IMPL(_attpatt_v100_ops, Meta, m) {
+  m.impl("moe_decode_fp16", &attpatt_v100::moe_decode_fp16_meta);
+  m.impl("skinny_gemm_fp16", &attpatt_v100::skinny_gemm_fp16_meta);
+  m.impl("decode_attn_fp16", &attpatt_v100::decode_attn_fp16_meta);
+  m.impl("fused_sample_topk_fp16", &attpatt_v100::fused_sample_topk_fp16_meta);
+  m.impl("mla_decode_fp16", &attpatt_v100::mla_decode_fp16_meta);
+  m.impl("prefill_gemm_fp16", &attpatt_v100::prefill_gemm_fp16_meta);
+  m.impl("sw_prefill_fp16", &attpatt_v100::sw_prefill_fp16_meta);
   m.impl("rmsnorm_fp16", &attpatt_v100::rmsnorm_fp16_meta);
   m.impl("fused_add_rmsnorm_fp16", &attpatt_v100::fused_add_rmsnorm_fp16_meta);
   m.impl("fused_post_add_pre_rmsnorm_fp16", &attpatt_v100::fused_post_add_pre_rmsnorm_fp16_meta);

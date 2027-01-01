@@ -345,7 +345,7 @@ __global__ void __launch_bounds__(64, 4) sample_greedy_combine_kernel(
   __syncthreads();
   if (tid == 0) {
     int32_t best = kv_better(s_v[1], s_i[1], s_v[0], s_i[0]) ? s_i[1] : s_i[0];
-    sampled_out[b] = static_cast<int64_t>((best < V) ? best : 0);
+    sampled_out[b] = static_cast<int64_t>((best >= 0 && best < V) ? best : 0);
   }
 }
 
@@ -470,11 +470,21 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_split_kernel(
 
     if constexpr (COMPUTE_LSE) {
       float bmax = -INFINITY;
+      bool bnan = false;
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        if (id_a[e] >= 0) bmax = fmaxf(bmax, raw_a[e]);
+        if (id_a[e] >= 0) {
+          if (isnan(raw_a[e])) {
+            bnan = true;
+          } else {
+            bmax = fmaxf(bmax, raw_a[e]);
+          }
+        }
       }
-      if (bmax > -INFINITY) {
+      if (bnan) {
+        m_t = NAN;
+        l_t = NAN;
+      } else if (!isnan(m_t) && bmax > -INFINITY) {
         const float m_new = fmaxf(m_t, bmax);
         if (m_t > -INFINITY) l_t *= expf(m_t - m_new);
 #pragma unroll
@@ -545,16 +555,21 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_split_kernel(
   }
 
   if constexpr (COMPUTE_LSE) {
-    // Warp-level online softmax reduction
+    // Warp-level online softmax reduction (propagate NaN explicitly since fmaxf drops NaN)
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
       const float om = __shfl_xor_sync(0xffffffffu, m_t, off);
       const float ol = __shfl_xor_sync(0xffffffffu, l_t, off);
-      const float mn = fmaxf(m_t, om);
-      if (mn > -INFINITY) {
-        l_t = ((m_t > -INFINITY) ? l_t * expf(m_t - mn) : 0.0f) +
-              ((om > -INFINITY) ? ol * expf(om - mn) : 0.0f);
-        m_t = mn;
+      if (isnan(m_t) || isnan(om)) {
+        m_t = NAN;
+        l_t = NAN;
+      } else {
+        const float mn = fmaxf(m_t, om);
+        if (mn > -INFINITY) {
+          l_t = ((m_t > -INFINITY) ? l_t * expf(m_t - mn) : 0.0f) +
+                ((om > -INFINITY) ? ol * expf(om - mn) : 0.0f);
+          m_t = mn;
+        }
       }
     }
     if (lane == 0) {
@@ -569,11 +584,16 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_split_kernel(
       for (int w = 0; w < ST_NW; ++w) {
         const float wm = s_wm[w];
         const float wl = s_wl[w];
-        const float mn = fmaxf(mg, wm);
-        if (mn > -INFINITY) {
-          lg = ((mg > -INFINITY) ? lg * expf(mg - mn) : 0.0f) +
-               ((wm > -INFINITY) ? wl * expf(wm - mn) : 0.0f);
-          mg = mn;
+        if (isnan(mg) || isnan(wm)) {
+          mg = NAN;
+          lg = NAN;
+        } else {
+          const float mn = fmaxf(mg, wm);
+          if (mn > -INFINITY) {
+            lg = ((mg > -INFINITY) ? lg * expf(mg - mn) : 0.0f) +
+                 ((wm > -INFINITY) ? wl * expf(wm - mn) : 0.0f);
+            mg = mn;
+          }
         }
       }
       part_m[static_cast<int64_t>(b) * S + s] = mg;
@@ -657,15 +677,15 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
     const float tp = __ldg(top_p_arr + req);
     const float mp = __ldg(min_p_arr + req);
 
-    int32_t best_id = (s_id[0] < V) ? s_id[0] : 0;
-    if (temp != 0.0f) {
+    int32_t best_id = (s_id[0] >= 0 && s_id[0] < V) ? s_id[0] : 0;
+    if (temp != 0.0f && s_id[0] >= 0 && s_id[0] < V) {
       int k_eff = min(tk, K_CAP);
       if (k_eff < 1) k_eff = 1;
       // Trim invalid sentinels
-      while (k_eff > 1 && s_id[k_eff - 1] >= V) --k_eff;
+      while (k_eff > 1 && (s_id[k_eff - 1] < 0 || s_id[k_eff - 1] >= V)) --k_eff;
       // Preserve boundary ties (matching vLLM's logit >= k-th value mask) up to K_CAP
       const float kth_val = s_val[k_eff - 1];
-      while (k_eff < K_CAP && s_id[k_eff] < V && s_val[k_eff] == kth_val) ++k_eff;
+      while (k_eff < K_CAP && s_id[k_eff] >= 0 && s_id[k_eff] < V && s_val[k_eff] == kth_val) ++k_eff;
 
       const float max_p = s_val[0];
       const float mp_thresh = (mp > 0.0f) ? (max_p + ieee_logf(mp)) : -INFINITY;
@@ -674,6 +694,10 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
       AccT sum_w = static_cast<AccT>(0);
       int n_valid = 0;
       for (int i = 0; i < k_eff; ++i) {
+        if (s_id[i] < 0 || s_id[i] >= V) {
+          s_w[i] = static_cast<AccT>(0);
+          continue;
+        }
         if (i == 0 || (s_val[i] >= mp_thresh && s_val[i] > -INFINITY)) {
           AccT wi;
           if constexpr (USE_FP64) {
@@ -699,9 +723,9 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
 
       AccT prefix = static_cast<AccT>(0);
       AccT best_score = static_cast<AccT>(-INFINITY);
-      best_id = s_id[0];
 
       for (int i = 0; i < n_valid; ++i) {
+        if (s_id[i] < 0 || s_id[i] >= V) continue;
         if (s_w[i] <= static_cast<AccT>(0)) continue;
         if (i > 0 && tp < 1.0f && prefix >= tp_a) break;
         prefix += s_w[i] * inv_sum_w;
@@ -723,6 +747,7 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
         }
       }
     }
+    if (best_id < 0 || best_id >= V) best_id = 0;
     s_sampled_id = best_id;
     sampled_out[b] = static_cast<int64_t>(best_id);
   }
@@ -738,12 +763,19 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
       if constexpr (COMPUTE_LSE) {
         const int64_t m_base = static_cast<int64_t>(b) * S;
         AccT mg = static_cast<AccT>(-INFINITY);
+        bool lse_nan = false;
         for (int s = 0; s < S; ++s) {
           const AccT pm = static_cast<AccT>(__ldg(part_m + m_base + s));
+          if (isnan(pm)) {
+            lse_nan = true;
+            break;
+          }
           if (pm > mg) mg = pm;
         }
-        AccT lg = static_cast<AccT>(0);
-        if (mg > static_cast<AccT>(-INFINITY)) {
+        if (lse_nan) {
+          lse = static_cast<AccT>(NAN);
+        } else if (mg > static_cast<AccT>(-INFINITY)) {
+          AccT lg = static_cast<AccT>(0);
           for (int s = 0; s < S; ++s) {
             const AccT pm = static_cast<AccT>(__ldg(part_m + m_base + s));
             const AccT pl = static_cast<AccT>(__ldg(part_l + m_base + s));
@@ -765,29 +797,43 @@ __global__ void __launch_bounds__(ST_NT, 4) sample_topk_combine_kernel(
 
       const StElemT<IS_BF16>* row_ptr = logits + static_cast<int64_t>(b) * logits_stride;
       const int32_t sid = s_sampled_id;
-      const float sampled_raw = st_elem_to_f32<IS_BF16>(__ldg(row_ptr + sid));
+      const bool sid_ok = (sid >= 0 && sid < V);
+      const float sampled_raw = sid_ok ? st_elem_to_f32<IS_BF16>(__ldg(row_ptr + sid)) : NAN;
       const int64_t lp_row = static_cast<int64_t>(b) * (1 + num_logprobs);
 
-      lp_ids_out[lp_row] = static_cast<int64_t>(sid);
+      lp_ids_out[lp_row] = static_cast<int64_t>(sid_ok ? sid : -1);
       lp_vals_out[lp_row] = COMPUTE_LSE ? static_cast<float>(static_cast<AccT>(sampled_raw) - lse) : sampled_raw;
 
+      const bool row_nan = isnan(sampled_raw) || (COMPUTE_LSE && isnan(lse));
       // Top-num_logprobs raw entries (from s_val/s_id when TRACK_RAW_TOPK, else raw values of proc top-K!)
       for (int j = 0; j < num_logprobs; ++j) {
-        const int32_t rid = s_id[j];
-        const float rval = TRACK_RAW_TOPK ? s_val[j] : st_elem_to_f32<IS_BF16>(__ldg(row_ptr + rid));
-        lp_ids_out[lp_row + 1 + j] = static_cast<int64_t>(rid);
-        lp_vals_out[lp_row + 1 + j] = COMPUTE_LSE ? static_cast<float>(static_cast<AccT>(rval) - lse) : rval;
+        const int32_t rid = (j < K_CAP) ? s_id[j] : INT_MAX;
+        if (rid >= 0 && rid < V) {
+          const float rval = TRACK_RAW_TOPK ? s_val[j] : st_elem_to_f32<IS_BF16>(__ldg(row_ptr + rid));
+          lp_ids_out[lp_row + 1 + j] = static_cast<int64_t>(rid);
+          lp_vals_out[lp_row + 1 + j] = COMPUTE_LSE ? static_cast<float>(static_cast<AccT>(rval) - lse) : rval;
+        } else {
+          lp_ids_out[lp_row + 1 + j] = -1;
+          lp_vals_out[lp_row + 1 + j] = row_nan ? NAN : -INFINITY;
+        }
       }
 
       // Exact rank check: if sampled_raw > K_CAP-th raw value, ALL tokens >= sampled_raw are inside [0..K_CAP-1]!
+      const int32_t b_id = s_id[K_CAP - 1];
       const float boundary_raw = TRACK_RAW_TOPK
                                      ? s_val[K_CAP - 1]
-                                     : ((s_id[K_CAP - 1] < V) ? st_elem_to_f32<IS_BF16>(__ldg(row_ptr + s_id[K_CAP - 1])) : -INFINITY);
-      if (sampled_raw > boundary_raw) {
+                                     : ((b_id >= 0 && b_id < V)
+                                            ? st_elem_to_f32<IS_BF16>(__ldg(row_ptr + b_id))
+                                            : -INFINITY);
+      if (isnan(sampled_raw)) {
+        ranks_out[b] = 1;
+        need_fixup_out[b] = 0;
+      } else if (sampled_raw > boundary_raw) {
         int32_t rank_cnt = 0;
         for (int j = 0; j < K_CAP; ++j) {
-          if (s_id[j] >= V) break;
-          const float rval = TRACK_RAW_TOPK ? s_val[j] : st_elem_to_f32<IS_BF16>(__ldg(row_ptr + s_id[j]));
+          const int32_t jid = s_id[j];
+          if (jid < 0 || jid >= V) break;
+          const float rval = TRACK_RAW_TOPK ? s_val[j] : st_elem_to_f32<IS_BF16>(__ldg(row_ptr + jid));
           if (rval >= sampled_raw) ++rank_cnt;
         }
         ranks_out[b] = static_cast<int64_t>(rank_cnt);
@@ -953,6 +999,7 @@ static void fused_sample_topk_impl(
 
   const int32_t B = static_cast<int32_t>(logits.size(0));
   const int32_t V = static_cast<int32_t>(logits.size(1));
+  TORCH_CHECK(V > 0, "fused_sample_topk requires V > 0");
   TORCH_CHECK(idx_map.numel() >= B && positions.numel() >= B && sampled_out.numel() >= B,
               "fused_sample_topk batch buffer length too small");
   if (want_logprobs) {

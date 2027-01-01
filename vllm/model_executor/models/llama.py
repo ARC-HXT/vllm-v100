@@ -129,6 +129,7 @@ class LlamaMLP(nn.Module):
             and x.is_cuda
             and x.dtype == torch.float16
             and x.ndim >= 2
+            and hasattr(self.gate_up_proj, "weight")
             and self.gate_up_proj.weight.device == x.device
             and self.gate_up_proj.weight.dtype == torch.float16
             and self.gate_up_proj.weight.is_contiguous()

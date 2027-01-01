@@ -323,16 +323,16 @@ class VocabParallelEmbedding(PluggableLayer):
         if quant_method is None and quant_config is not None:
             quant_method = resolve_quant_method(quant_config, self, prefix=prefix)
         if quant_method is None:
-            from vllm.attpatt_v100.bf16 import maybe_volta_bf16_embedding_method
+            quant_method = UnquantizedEmbeddingMethod()
+        if type(quant_method) is UnquantizedEmbeddingMethod:
+            from vllm.attpatt_v100.bf16 import maybe_replace_unquantized_method
 
             eff_dtype = (
                 params_dtype if params_dtype is not None else torch.get_default_dtype()
             )
-            quant_method = (
-                maybe_volta_bf16_embedding_method(self, eff_dtype)
-                if quant_config is None
-                else None
-            ) or UnquantizedEmbeddingMethod()
+            quant_method = maybe_replace_unquantized_method(
+                self, quant_method, eff_dtype
+            )
 
         # If we are making an embedding layer, then our quantization linear
         # method must implement the embedding operation. If we are another

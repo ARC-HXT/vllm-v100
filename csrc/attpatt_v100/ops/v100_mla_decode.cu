@@ -716,6 +716,20 @@ static void init_mla_smem_attrs() {
   cfg(mla_decode_hmma_kernel<MT, false, false>);
 }
 
+static std::atomic<uint32_t> g_mla_smem_init_mask{0};
+
+void prewarm_mla_carveouts_for_device(int dev_idx) {
+  const uint32_t bit = (dev_idx >= 0 && dev_idx < 32) ? (1u << dev_idx) : 0u;
+  if (bit && !(g_mla_smem_init_mask.load(std::memory_order_relaxed) & bit)) {
+    c10::DeviceGuard device_guard(
+        c10::Device(c10::kCUDA, static_cast<c10::DeviceIndex>(dev_idx)));
+    init_mla_smem_attrs<1>();
+    init_mla_smem_attrs<2>();
+    init_mla_smem_attrs<4>();
+    g_mla_smem_init_mask.fetch_or(bit, std::memory_order_relaxed);
+  }
+}
+
 template <int MT>
 static void launch_mla_stage1(
     dim3 grid, cudaStream_t stream, bool direct, bool lse_fp16,
@@ -781,7 +795,17 @@ void mla_decode_fp16(
   TORCH_CHECK(out.size(0) == B && out.size(1) == H && lse.size(0) == B && lse.size(1) == H &&
               seq_lens.size(0) >= B && block_table.size(0) >= B,
               "mla_decode_fp16 batch/head metadata shape mismatch");
+  TORCH_CHECK(((q.stride(0) | q.stride(1)) & 7) == 0 &&
+                  ((kv_cache.stride(0) | kv_cache.stride(1)) & 7) == 0,
+              "mla_decode_fp16 requires q and kv_cache strides to be multiples of 8");
+  TORCH_CHECK(((out.stride(0) | out.stride(1)) & 1) == 0,
+              "mla_decode_fp16 requires even out strides");
   if (B == 0 || H == 0) return;
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(q.data_ptr()) |
+                reinterpret_cast<uintptr_t>(kv_cache.data_ptr())) & 15u) == 0u,
+              "mla_decode_fp16 requires 16-byte aligned q and kv_cache pointers");
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(out.data_ptr()) & 3u) == 0u,
+              "mla_decode_fp16 requires 4-byte aligned out pointer");
 
   // Choose head-tile MT in {1, 2, 4} to minimize KV cache reloads while filling 80 SMs
   const int32_t mt = (H >= 48) ? 4 : ((H >= 24) ? 2 : 1);
@@ -823,15 +847,7 @@ void mla_decode_fp16(
   c10::DeviceGuard device_guard(dev);
   const int dev_idx = dev.index();
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev_idx).stream();
-
-  static std::atomic<uint32_t> init_mask{0};
-  const uint32_t bit = (dev_idx >= 0 && dev_idx < 32) ? (1u << dev_idx) : 0u;
-  if (bit && !(init_mask.load(std::memory_order_relaxed) & bit)) {
-    init_mla_smem_attrs<1>();
-    init_mla_smem_attrs<2>();
-    init_mla_smem_attrs<4>();
-    init_mask.fetch_or(bit, std::memory_order_relaxed);
-  }
+  prewarm_mla_carveouts_for_device(dev_idx);
 
   const half* q_p = reinterpret_cast<const half*>(q.data_ptr<at::Half>());
   const half* kv_p = reinterpret_cast<const half*>(kv_cache.data_ptr<at::Half>());

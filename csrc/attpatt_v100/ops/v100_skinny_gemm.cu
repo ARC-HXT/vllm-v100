@@ -227,7 +227,7 @@ __device__ __forceinline__ SgOutT<BF16_OUT> sg_epi_scalar(
     const int e = static_cast<int>(__ldg(ea + gm)) + ew;
     float v = ldexpf(acc, e);
     if constexpr (HAS_BIAS) v += __bfloat162float(__ldg(bias + gn));
-    return __float2bfloat16_rn(v);
+    return volta_bf16::core::f32_to_bf16_rn(v);
   } else {
     if constexpr (HAS_BIAS) acc += __half2float(__ldg(bias + gn));
     return __float2half_rn(acc);
@@ -265,8 +265,7 @@ __device__ __forceinline__ uint32_t sg_epi_pair(
       v0 += __uint_as_float((bb & 0xFFFFu) << 16);
       v1 += __uint_as_float(bb & 0xFFFF0000u);
     }
-    const __nv_bfloat162 o2 = __floats2bfloat162_rn(v0, v1);
-    return *reinterpret_cast<const uint32_t*>(&o2);
+    return volta_bf16::core::f32x2_to_bf16x2_rn(v0, v1);
   } else {
     if constexpr (HAS_BIAS) {
       const float2 bf = __half22float2(__ldg(reinterpret_cast<const half2*>(bias + gn)));
@@ -5244,6 +5243,9 @@ at::Tensor skinny_gemm_fp16(
   TORCH_CHECK(w.size(1) == K && y.size(0) == M && y.size(1) == N,
               "skinny_gemm_fp16 shape mismatch between x, w, and y");
   TORCH_CHECK(K % 8 == 0, "skinny_gemm_fp16 supports K % 8 == 0");
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(x.data_ptr()) |
+                reinterpret_cast<uintptr_t>(w.data_ptr())) & 15u) == 0u,
+              "skinny_gemm_fp16 requires 16-byte aligned x and w pointers");
 
   const bool has_bias = bias.has_value() && bias.value().defined();
   if (has_bias) {
@@ -5251,6 +5253,8 @@ at::Tensor skinny_gemm_fp16(
     TORCH_CHECK(b.is_cuda() && b.device() == dev && b.dtype() == torch::kFloat16 &&
                 b.is_contiguous() && b.numel() == N,
                 "skinny_gemm_fp16 bias must be contiguous CUDA FP16 of length N on same device");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(b.data_ptr()) & 3u) == 0u,
+                "skinny_gemm_fp16 requires 4-byte aligned bias pointer");
   }
   const half* b_ptr = has_bias ? reinterpret_cast<const half*>(bias.value().data_ptr<at::Half>()) : nullptr;
   const half* x_ptr = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
@@ -5289,6 +5293,9 @@ at::Tensor skinny_gemm_bf16_prepacked(
   TORCH_CHECK(ex.size(0) == M && w16.size(1) == K && y_bf16.size(0) == M && y_bf16.size(1) == N,
               "skinny_gemm_bf16_prepacked shape mismatch between x16, ex, w16, and y_bf16");
   TORCH_CHECK(K % 8 == 0, "skinny_gemm_bf16_prepacked supports K % 8 == 0");
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(x16.data_ptr()) |
+                reinterpret_cast<uintptr_t>(w16.data_ptr())) & 15u) == 0u,
+              "skinny_gemm_bf16_prepacked requires 16-byte aligned x16 and w16 pointers");
 
   at::Tensor ex_c = ex.is_contiguous() ? ex : ex.contiguous();
   const bool has_ew_rows = ew_rows.has_value() && ew_rows.value().defined();
@@ -5314,6 +5321,8 @@ at::Tensor skinny_gemm_bf16_prepacked(
     TORCH_CHECK(b.is_cuda() && b.device() == dev && b.dtype() == torch::kBFloat16 &&
                 b.is_contiguous() && b.numel() == N,
                 "skinny_gemm_bf16_prepacked bias must be contiguous CUDA BF16 of length N on same device");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(b.data_ptr()) & 3u) == 0u,
+                "skinny_gemm_bf16_prepacked requires 4-byte aligned bias pointer");
     b_ptr = reinterpret_cast<const __nv_bfloat16*>(b.data_ptr());
   }
 
@@ -5412,6 +5421,8 @@ at::Tensor skinny_gemm_bf16_packed(
   const int32_t M = static_cast<int32_t>(x_bf16.size(0));
   const int32_t K = static_cast<int32_t>(x_bf16.size(1));
   TORCH_CHECK(K % 8 == 0, "skinny_gemm_bf16_packed supports K % 8 == 0");
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(x_bf16.data_ptr()) & 15u) == 0u,
+              "skinny_gemm_bf16_packed requires 16-byte aligned x_bf16 pointer");
   TORCH_CHECK(!((ew_rows.has_value() && ew_rows.value().defined()) && ew_scalar != 0),
               "skinny_gemm_bf16_packed: cannot specify both ew_rows and non-zero ew_scalar");
 
@@ -5657,6 +5668,58 @@ at::Tensor fused_ple_gate_gelu_mul_fp16(
   const int32_t blocks = static_cast<int32_t>((n_work + 255) / 256);
   gelu_tanh_mul_vec8_kernel<<<blocks, 256, 0, stream>>>(g_ptr, p_ptr, y_ptr, ple_in.stride(0), M, N);
   return out;
+}
+
+static std::atomic<uint32_t> g_sg_prewarm_mask{0};
+
+void prewarm_skinny_gemm_carveouts_for_device(int dev_idx) {
+  const uint32_t bit = (dev_idx >= 0 && dev_idx < 32) ? (1u << dev_idx) : 0u;
+  if (!bit || (g_sg_prewarm_mask.load(std::memory_order_relaxed) & bit)) return;
+  c10::DeviceGuard device_guard(
+      c10::Device(c10::kCUDA, static_cast<c10::DeviceIndex>(dev_idx)));
+  auto cfg_dyn = [](auto fn, int smem) {
+    cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+  };
+  auto cfg_co = [](auto fn) {
+    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+  };
+  auto cfg_dtype = [&](auto bf16_tag) {
+    constexpr bool B = decltype(bf16_tag)::value;
+    cfg_dyn(skinny_gemm_bm32_32x32_db256_512t_sk_kernel<false, B>, 65536);
+    cfg_dyn(skinny_gemm_bm32_32x32_db256_512t_sk_kernel<true,  B>, 65536);
+    cfg_dyn(skinny_gemm_bm32_32x32_db256_512t_kernel<false, false, false, B>, 65536);
+    cfg_dyn(skinny_gemm_bm32_32x32_db256_512t_kernel<false, false, true,  B>, 65536);
+    cfg_dyn(skinny_gemm_bm32_32x32_db256_512t_kernel<false, true,  false, B>, 65536);
+    cfg_dyn(skinny_gemm_bm32_32x32_db256_512t_kernel<true,  false, false, B>, 65536);
+    cfg_dyn(skinny_gemm_bm32_32x32_db256_512t_kernel<true,  false, true,  B>, 65536);
+    cfg_dyn(skinny_gemm_bm32_32x32_db256_512t_kernel<true,  true,  false, B>, 65536);
+    cfg_dyn(skinny_gemm_bm32_32x64_db256_512t_kernel<false, false, B>, 98304);
+    cfg_dyn(skinny_gemm_bm32_32x64_db256_512t_kernel<false, true,  B>, 98304);
+    cfg_dyn(skinny_gemm_bm32_32x64_db256_512t_kernel<true,  false, B>, 98304);
+    cfg_dyn(skinny_gemm_bm32_32x64_db256_512t_kernel<true,  true,  B>, 98304);
+    cfg_co(skinny_gemm_bm8_db256_kernel<false, false, false, B>);
+    cfg_co(skinny_gemm_bm8_db256_kernel<false, false, true,  B>);
+    cfg_co(skinny_gemm_bm8_db256_kernel<false, true,  false, B>);
+    cfg_co(skinny_gemm_bm8_db256_kernel<true,  false, false, B>);
+    cfg_co(skinny_gemm_bm8_db256_kernel<true,  false, true,  B>);
+    cfg_co(skinny_gemm_bm8_db256_kernel<true,  true,  false, B>);
+    cfg_co(skinny_gemm_bm8_db256_sk_kernel<false, B>);
+    cfg_co(skinny_gemm_bm8_db256_sk_kernel<true,  B>);
+  };
+  cfg_dtype(std::false_type{});
+  cfg_dtype(std::true_type{});
+  cfg_co(fused_gu_act_bm8_db256_kernel<0, false>);
+  cfg_co(fused_gu_act_bm8_db256_kernel<0, true>);
+  cfg_co(fused_gu_act_bm8_db256_kernel<1, false>);
+  cfg_co(fused_gu_act_bm8_db256_kernel<1, true>);
+  cfg_co(fused_gu_act_bm16_db128_kernel<0>);
+  cfg_co(fused_gu_act_bm16_db128_kernel<1>);
+  cfg_dyn(fused_gu_act_bm32_db256_512t_kernel<0, false>, 98304);
+  cfg_dyn(fused_gu_act_bm32_db256_512t_kernel<1, false>, 98304);
+  cfg_dyn(fused_gu_act_bm32_db256_512t_sk_kernel<0>, 98304);
+  cfg_dyn(fused_gu_act_bm32_db256_512t_sk_kernel<1>, 98304);
+  g_sg_prewarm_mask.fetch_or(bit, std::memory_order_relaxed);
 }
 
 }  // namespace attpatt_v100

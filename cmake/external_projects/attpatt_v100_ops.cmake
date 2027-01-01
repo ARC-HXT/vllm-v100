@@ -54,4 +54,5 @@ else()
   target_link_libraries(_attpatt_v100_ops_C PRIVATE cublasLt)
 endif()
 set_property(SOURCE ${ATTPATT_V100_OPS_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
-  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --expt-extended-lambda --ftz=false --prec-div=true --prec-sqrt=true -O3>)
+  $<$<COMPILE_LANGUAGE:CXX>:-fvisibility=hidden>
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fvisibility=hidden --expt-relaxed-constexpr --expt-extended-lambda --ftz=false --prec-div=true --prec-sqrt=true -O3>)

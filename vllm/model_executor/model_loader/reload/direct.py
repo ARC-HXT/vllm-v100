@@ -147,11 +147,22 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
 
 def _check_params_kept(model: torch.nn.Module) -> None:
     """Raise if post-load processing registered a new parameter under a
-    checkpoint name: `begin` cannot view it back, and the loader would write
-    checkpoint bytes into its runtime layout."""
+    checkpoint name or removed/repacked checkpoint parameters: `begin` cannot
+    view them back, and the loader would fail or corrupt runtime layout."""
+    from vllm.attpatt_v100.bf16 import is_volta_bf16_method
+
+    for mod_name, module in model.named_modules():
+        method = getattr(module, "quant_method", None)
+        if is_volta_bf16_method(method):
+            raise RuntimeError(
+                "direct reload: V100 native BF16 packed weights are not "
+                f"supported ({mod_name}: {type(method).__name__}); "
+                "use VLLM_RELOAD_MODE=layerwise instead"
+            )
+    current_params = dict(model.named_parameters(remove_duplicate=False))
     replaced = [
         name
-        for name, p in model.named_parameters(remove_duplicate=False)
+        for name, p in current_params.items()
         if name in model._ckpt_param_names and not hasattr(p, "_ckpt")
     ]
     if replaced:
@@ -159,6 +170,13 @@ def _check_params_kept(model: torch.nn.Module) -> None:
             f"direct reload: post-load processing replaced the parameter object "
             f"of {len(replaced)} checkpoint tensors (e.g. {replaced[:3]}); keep "
             "it with `replace_parameter` / `retire_parameter` instead"
+        )
+    missing = sorted(model._ckpt_param_names - current_params.keys())
+    if missing:
+        raise RuntimeError(
+            f"direct reload: post-load processing removed {len(missing)} "
+            f"checkpoint parameters (e.g. {missing[:3]}); "
+            "use VLLM_RELOAD_MODE=layerwise instead"
         )
 
 

@@ -2,6 +2,7 @@
 """V100 (sm_70) native BF16 execution via in-place audited FP16 packing."""
 
 import os
+import sys
 import threading
 import weakref
 from typing import Any
@@ -16,7 +17,10 @@ from vllm.model_executor.utils import set_weight_attrs
 
 logger = init_logger(__name__)
 _OFF_VALUES = frozenset({"0", "false", "no", "off"})
+_ON_VALUES = frozenset({"1", "true", "yes", "on"})
 _audit_lock = threading.Lock()
+_pack_audit_by_key: dict[str, dict[str, Any]] = {}
+_pack_audit_dirty = False
 _pack_audit: dict[str, Any] = {
     "total_layers": 0,
     "tensor_scaled": 0,
@@ -147,13 +151,36 @@ def bf16_fusion_ops_available() -> bool:
     return _has_bf16_fusion_op
 
 
+def _warn_if_volta_bf16_conflict() -> None:
+    if "volta_bf16._C" in sys.modules or (
+        os.environ.get("VOLTA_BF16", "").strip().lower() in _ON_VALUES
+    ):
+        logger.warning_once(
+            "[attpatt V100 BF16] Detected standalone volta_bf16._C or VOLTA_BF16=1 "
+            "in the same process; uninstall standalone volta-bf16 or unset VOLTA_BF16 "
+            "to avoid aten::mm/addmm/bmm override conflicts."
+        )
+
+
 def v100_bf16_enabled(device_capability: Any = None) -> bool:
     raw = os.environ.get("ATTPATT_V100_BF16")
     if raw is not None and raw.strip().lower() in _OFF_VALUES:
         return False
-    if device_capability is not None:
-        return _is_cap_sm70(device_capability) and bf16_ops_available()
-    return _v100_ops.is_sm70() and bf16_ops_available()
+    is_sm70 = (
+        _is_cap_sm70(device_capability)
+        if device_capability is not None
+        else _v100_ops.is_sm70()
+    )
+    if not is_sm70:
+        return False
+    if not bf16_ops_available():
+        logger.warning_once(
+            "[attpatt V100 BF16] Native SM70 BF16 ops unavailable on V100; "
+            "falling back to float16 (set ATTPATT_V100_BF16=0 to silence)."
+        )
+        return False
+    _warn_if_volta_bf16_conflict()
+    return True
 
 
 def sm70_low_prec_dtype_ok(dtype: torch.dtype) -> bool:
@@ -166,7 +193,10 @@ def sm70_low_prec_dtype_ok(dtype: torch.dtype) -> bool:
 
 
 def reset_packing_audit() -> None:
+    global _pack_audit_dirty
     with _audit_lock:
+        _pack_audit_by_key.clear()
+        _pack_audit_dirty = False
         _pack_audit.update(
             total_layers=0,
             tensor_scaled=0,
@@ -183,6 +213,34 @@ def get_packing_audit_summary() -> dict[str, Any]:
         return {**_pack_audit, "layers": list(_pack_audit["layers"])}
 
 
+def _maybe_log_packing_summary() -> None:
+    global _pack_audit_dirty
+    if not _pack_audit_dirty:
+        return
+    with _audit_lock:
+        if not _pack_audit_dirty:
+            return
+        _pack_audit_dirty = False
+        n = _pack_audit["total_layers"]
+        if n <= 0:
+            return
+        n_c = _pack_audit["tensor_scaled"]
+        n_r = _pack_audit["row_scaled"]
+        elems_m = _pack_audit["total_elements"] / 1e6
+        loss = _pack_audit["total_loss_count"]
+        err = _pack_audit["max_abs_err"]
+    logger.info(
+        "[attpatt V100 BF16] packed %d layers (%d coarse, %d per_row, "
+        "%.2fM elems, loss=%d, max_err=%.3e)",
+        n,
+        n_c,
+        n_r,
+        elems_m,
+        loss,
+        err,
+    )
+
+
 def _pack_inplace(
     buf: torch.Tensor,
     coarse: int,
@@ -191,7 +249,9 @@ def _pack_inplace(
     mode_c: str,
     mode_f: str,
     target_exp: int = 15,
+    layer_key: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    global _pack_audit_dirty
     if not buf.is_contiguous():
         buf = buf.contiguous()
     ws = _v100_ops.get_bf16_pack_ws(buf.device, max(1, coarse))
@@ -206,29 +266,34 @@ def _pack_inplace(
         "name": name,
         "shape": tuple(w16.shape),
         "mode": mode,
+        "is_fine": fine_b,
+        "numel": int(w16.numel()),
         "exp_range": (emin, emax),
         "loss_count": loss_i,
         "max_abs_err": err_f,
     }
+    key = layer_key or name or f"<unnamed:{id(buf)}>"
     with _audit_lock:
-        _pack_audit["total_layers"] += 1
-        _pack_audit["row_scaled" if fine_b else "tensor_scaled"] += 1
-        _pack_audit["total_loss_count"] += loss_i
-        _pack_audit["max_abs_err"] = max(_pack_audit["max_abs_err"], err_f)
-        _pack_audit["total_elements"] += int(w16.numel())
-        _pack_audit["layers"].append(entry)
+        _pack_audit_by_key[key] = entry
+        vals = list(_pack_audit_by_key.values())
+        _pack_audit["total_layers"] = len(vals)
+        _pack_audit["row_scaled"] = sum(1 for v in vals if v["is_fine"])
+        _pack_audit["tensor_scaled"] = len(vals) - _pack_audit["row_scaled"]
+        _pack_audit["total_loss_count"] = sum(v["loss_count"] for v in vals)
+        _pack_audit["max_abs_err"] = max((v["max_abs_err"] for v in vals), default=0.0)
+        _pack_audit["total_elements"] = sum(v["numel"] for v in vals)
+        _pack_audit["layers"] = [
+            {k: v for k, v in e.items() if k not in ("is_fine", "numel")} for e in vals
+        ]
+        _pack_audit_dirty = True
     if loss_i > 0:
-        logger.warning(
-            "[attpatt V100 BF16] layer=%s shape=%s mode=%s exp=[%d,%d] "
-            "loss=%d max_err=%.3e",
-            name or "<unnamed>",
-            entry["shape"],
-            mode,
-            emin,
-            emax,
-            loss_i,
-            err_f,
+        msg = (
+            f"[attpatt V100 BF16] layer={name or '<unnamed>'} shape={entry['shape']} "
+            f"mode={mode} exp=[{emin},{emax}] loss={loss_i} max_err={err_f:.3e}"
         )
+        if os.environ.get("ATTPATT_V100_BF16_STRICT", "").strip().lower() in _ON_VALUES:
+            raise RuntimeError(f"{msg} (ATTPATT_V100_BF16_STRICT=1)")
+        logger.warning("%s", msg)
     return w16, ew, fine_b
 
 
@@ -505,10 +570,16 @@ def _pack_2d_layer(
     ):
         return None
     _ensure_custom_ops_registered()
+    n_rows = int(w.shape[0])
+    pfx = getattr(layer, "prefix", "") or default_pfx
+    lkey = getattr(layer, "prefix", "") or f"id:{id(layer)}"
     w16, ew, _ = _pack_inplace(
-        w.data, 1, int(w.shape[0]), getattr(layer, "prefix", default_pfx),
-        "per_tensor", "per_row",
+        w.data, 1, n_rows, pfx, "per_tensor", "per_row", layer_key=lkey
     )
+    # Always allocate fixed per-row shape [N] so layerwise reloads copy in-place
+    # without ever changing pointer or launch mode for captured CUDA graphs.
+    if n_rows > 0 and ew.numel() != n_rows:
+        ew = ew.expand(n_rows).contiguous()
     packed = Parameter(w16, requires_grad=False)
     ew = _attach_packed_2d(layer, packed, ew, tied_partner=tied_partner)
     if not torch.cuda.is_current_stream_capturing():
@@ -518,6 +589,8 @@ def _pack_2d_layer(
 
 
 def _apply_2d(layer, x, bias=None, *, force_f32: bool = False) -> torch.Tensor:
+    if _pack_audit_dirty and not torch.compiler.is_compiling():
+        _maybe_log_packing_summary()
     want_f32 = force_f32 or getattr(layer, "out_dtype", None) == torch.float32
     if not hasattr(layer, "weight_packed"):
         if want_f32:
@@ -663,8 +736,6 @@ def _get_embedding_method_cls() -> type:
                     None,
                 )
                 partner = ref() if ref is not None else None
-                if not is_lm_head and partner is None:
-                    return
                 partner_shared = (
                     partner is not None and getattr(partner, "weight", None) is orig_w
                 )
@@ -889,13 +960,19 @@ def _get_moe_method_cls() -> type:
                 for nm in ("w13_weight", "w2_weight"):
                     w = getattr(layer, nm)
                     r = int(w.shape[1])
+                    lkey = f"{pfx or f'id:{id(layer)}'}.{nm}"
                     w16, ew, fine = _pack_inplace(
                         w.data, e, e * r, f"{pfx}.{nm}" if pfx else nm,
-                        "moe_per_expert", "moe_per_row",
+                        "moe_per_expert", "moe_per_row", layer_key=lkey,
                     )
-                    ew_t = _reconcile_reload_exp_buffer(
-                        layer, f"{nm}_exp", ew.view(e, r) if fine else ew
+                    # Fixed per-row [E, R] shape keeps CUDA Graph addresses & launch
+                    # mode invariant across coarse<->fine layerwise weight reloads.
+                    ew_2d = (
+                        ew.view(e, r)
+                        if fine
+                        else ew.view(e, 1).expand(e, r).contiguous()
                     )
+                    ew_t = _reconcile_reload_exp_buffer(layer, f"{nm}_exp", ew_2d)
                     delattr(layer, nm)
                     layer.register_parameter(
                         f"{nm}_packed", Parameter(w16, requires_grad=False)
@@ -967,6 +1044,25 @@ def _get_moe_method_cls() -> type:
     return _cls_cache["moe"]
 
 
+def _is_lora_enabled() -> bool:
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+
+        vcfg = get_current_vllm_config_or_none()
+        return vcfg is not None and vcfg.lora_config is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def is_volta_bf16_method(method: Any) -> bool:
+    if method is None:
+        return False
+    if isinstance(method, _Volta2DMethodMixin):
+        return True
+    moe_cls = _cls_cache.get("moe")
+    return moe_cls is not None and isinstance(method, moe_cls)
+
+
 def maybe_volta_bf16_linear_method(layer: torch.nn.Module, params_dtype: torch.dtype):
     if (
         params_dtype != torch.bfloat16
@@ -980,13 +1076,25 @@ def maybe_volta_bf16_linear_method(layer: torch.nn.Module, params_dtype: torch.d
 def maybe_volta_bf16_embedding_method(
     layer: torch.nn.Module, params_dtype: torch.dtype
 ):
-    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        VocabParallelEmbedding,
+    )
 
     if (
         params_dtype != torch.bfloat16
-        or not isinstance(layer, ParallelLMHead)
+        or not isinstance(layer, VocabParallelEmbedding)
         or not v100_bf16_enabled()
     ):
+        return None
+    pfx = (getattr(layer, "prefix", "") or "").lower()
+    # Exclude Gemma-4 / Gemma-3n pure-lookup Per-Layer Embedding (PLE) tables.
+    if "per_layer" in pfx:
+        return None
+    if _is_lora_enabled():
+        logger.info_once(
+            "[attpatt V100 BF16] LoRA enabled: keeping embedding/lm_head unpacked "
+            "(.weight) for LoRA wrappers; Linear layers remain packed."
+        )
         return None
     return _get_embedding_method_cls()()
 
@@ -1002,6 +1110,27 @@ def maybe_volta_bf16_moe_method(
     ):
         return None
     return _get_moe_method_cls()(moe_config)
+
+
+def maybe_replace_unquantized_method(
+    layer: torch.nn.Module,
+    quant_method: Any,
+    params_dtype: torch.dtype,
+    *,
+    moe_config: Any = None,
+) -> Any:
+    """Upgrade a resolved Unquantized*Method to native SM70 VoltaBF16 when eligible."""
+    cls_name = type(quant_method).__name__
+    if cls_name == "UnquantizedLinearMethod":
+        return maybe_volta_bf16_linear_method(layer, params_dtype) or quant_method
+    if cls_name == "UnquantizedEmbeddingMethod":
+        return maybe_volta_bf16_embedding_method(layer, params_dtype) or quant_method
+    if cls_name == "UnquantizedFusedMoEMethod" and moe_config is not None:
+        return (
+            maybe_volta_bf16_moe_method(moe_config, params_dtype, layer=layer)
+            or quant_method
+        )
+    return quant_method
 
 
 def _has_forward_hooks(mod: Any) -> bool:
