@@ -231,6 +231,38 @@ def test_embed_tokens_as_lm_head_has_no_bf16_gemm_fallback(tp1) -> None:
 
 @pytest.mark.xfail(
     strict=True,
+    reason="ops.py reserve_* helpers overwrite the (dev, 0) alias with another "
+    "stream's larger buffer without retiring the old one: the default stream's "
+    "buffer is freed (pointer captured by earlier graphs dangles) and both streams "
+    "now share one Stream-K lock workspace.",
+)
+def test_workspace_growth_on_other_stream_keeps_default_stream_buffer(
+    monkeypatch,
+) -> None:
+    import gc
+    import weakref
+
+    from vllm.attpatt_v100 import ops as v100_ops
+
+    monkeypatch.setattr(v100_ops, "_gemm_ws_f32", {})
+    monkeypatch.setattr(v100_ops, "_retired", [])
+    default_key = v100_ops._stream_key(DEV)
+    buf = v100_ops.reserve_gemm_workspace(DEV, 1 << 20)
+    alive = weakref.ref(buf)
+    del buf
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side):
+        v100_ops.reserve_gemm_workspace(DEV, 1 << 22)
+    gc.collect()
+    assert alive() is not None, "default-stream workspace was freed"
+    assert (
+        v100_ops._gemm_ws_f32[default_key]
+        is not v100_ops._gemm_ws_f32[(DEV.index or 0, side.cuda_stream)]
+    ), "two streams now alias one workspace"
+
+
+@pytest.mark.xfail(
+    strict=True,
     reason="linear.py routes to VoltaBF16LinearMethod only when quant_config is "
     "None; a quantized/mixed checkpoint's unquantized BF16 layers get the quant "
     "config's UnquantizedLinearMethod and fall back to emulated BF16 cuBLAS.",

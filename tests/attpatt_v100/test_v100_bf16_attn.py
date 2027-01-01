@@ -1029,6 +1029,35 @@ def _ref_bidir_f64(
     return out
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="Cold path keeps one running e_o per query row, so W_hat = p*2^(e_v-e_o) "
+    "of a visible key whose p*|V| is more than ~2^38 below another key's flushes "
+    "to FP16 0 (v100_bf16_attn_common.cuh e_o state machine, "
+    "bf16_compute_eo_update); decode (pure FP32) keeps it, so prefill and decode "
+    "disagree on the 1e15 + 1.0 case.",
+)
+def test_cold_path_keeps_small_key_next_to_1e15_key_like_decode() -> None:
+    """Row 1 attends equally to V0=[1e15,0..] and V1=[0,1,0..]; ref O[1][1]=0.5."""
+    dev = torch.device("cuda")
+    d, page, seq_l = 128, 16, 2
+    scale = 1.0 / math.sqrt(d)
+    q = torch.full((seq_l, 1, d), 0.1, dtype=torch.bfloat16, device=dev)
+    ks = torch.full((seq_l, 1, d), 0.1, dtype=torch.bfloat16, device=dev)
+    vs = torch.zeros(seq_l, 1, d, dtype=torch.bfloat16, device=dev)
+    vs[0, 0, 0] = 1e15
+    vs[1, 0, 1] = 1.0
+    kc, vc, bt = _make_paged_kv([ks], [vs], page, strided_vllm=True, seed=7)
+    cu = torch.tensor([0, seq_l], dtype=torch.int32, device=dev)
+    sk = torch.tensor([seq_l], dtype=torch.int32, device=dev)
+    out = torch.empty_like(q)
+    v100_ops.sw_prefill_bf16(q, kc, vc, out, bt, cu, sk, seq_l, scale, 0, 0.0)
+    dec = torch.empty_like(q[1:2])
+    v100_ops.decode_attention_bf16(q[1:2], kc, vc, dec, bt, sk, scale)
+    assert float(dec[0, 0, 1]) == 0.5
+    assert float(out[1, 0, 1]) == 0.5
+
+
 @pytest.mark.parametrize("head_dim", [128, 256, 512])
 def test_r6_p0_1_cold_per_row_no_cross_row_zeroing(head_dim: int) -> None:
     """P0-1: 1e15 + 1.0 intra-tile outliers must not zero neighbor rows on cold path."""

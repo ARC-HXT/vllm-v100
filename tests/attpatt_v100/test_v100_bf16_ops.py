@@ -652,6 +652,46 @@ def test_fused_sample_topk_bf16() -> None:
         assert int(sampled_ng[row]) in top10[row].tolist()
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="v100_sample_topk.cu: an all-NaN row pushes no candidate, s_id[0] stays "
+    "INT_MAX and is emitted as the token id; with logprobs the same row reads "
+    "row_ptr + INT_MAX (illegal address, kills the CUDA context, so that variant "
+    "is not run here). Inherited unchanged from the v100.11 FP16 sampler.",
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_fused_sample_topk_all_nan_row_returns_valid_token(dtype) -> None:
+    """One request with NaN logits must not emit an out-of-vocab token id."""
+    dev = torch.device("cuda")
+    b, v = 2, 32768
+    logits = torch.randn(b, v, device=dev, dtype=dtype)
+    logits[0] = float("nan")
+    ones_f = torch.ones(b, dtype=torch.float32, device=dev)
+    mask = torch.zeros((b, (v + 31) // 32), dtype=torch.int32, device=dev)
+    sampled, _, _, _ = v100_ops.fused_sample_topk(
+        logits,
+        torch.arange(b, dtype=torch.int32, device=dev),
+        torch.zeros(b, dtype=torch.int64, device=dev),
+        ones_f,
+        torch.full((b,), 20, dtype=torch.int32, device=dev),
+        ones_f,
+        torch.zeros(b, dtype=torch.float32, device=dev),
+        torch.full((b,), 7, dtype=torch.int64, device=dev),
+        ones_f,
+        torch.zeros(b, dtype=torch.float32, device=dev),
+        mask,
+        mask,
+        max_k=20,
+        num_logprobs=0,
+        want_logprobs=False,
+        raw_logits_mode=False,
+        has_penalties=False,
+        use_fp64=False,
+    )
+    assert 0 <= int(sampled[1]) < v
+    assert 0 <= int(sampled[0]) < v, f"NaN row sampled id {int(sampled[0])}"
+
+
 def test_dlm_argmax_conf_bf16() -> None:
     """dlm_argmax_conf supports BF16 logits for mode 0 (p1) and mode 1 (p1-p2)."""
     dev = torch.device("cuda")
